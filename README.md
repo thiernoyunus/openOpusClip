@@ -6,7 +6,7 @@
 
 <p align="center"><a href="https://github.com/thiernoyunus/openOpusClip/releases/latest">Download</a> · Mac (Apple silicon and Intel) · Windows · Free and open source</p>
 
-![OpenOpusClips editor with a clip open: editable transcript on the left, vertical preview in the middle, timeline below](docs/images/editor.jpg)
+![OpenOpusClips editor: a podcast clip with the guest on top and the host below, big yellow-and-white captions, and caption styles to pick from on the right](docs/images/editor.jpg)
 
 ## Let AI find the best moments
 
@@ -14,11 +14,19 @@ Paste a YouTube link or drop in one or more videos. The app listens to the whole
 
 <p align="center"><img src="docs/images/clips.jpg" width="650" alt="A grid of finished clips, each with a title, a score and its length"></p>
 
-<sub>Example pictures made from NASA's public video "Earthrise: A Conversation with Apollo 8 Astronaut Bill Anders".</sub>
+## Keep both people on screen
 
-## Fix anything the AI got wrong
+In a podcast, the best moments are often the back-and-forth. The editor can stack the guest on top and the host below, show up to four people, or put a screen recording above the speaker. You choose per moment, and you can change it later without starting over.
 
-Open any clip in the editor. Cut words straight from the transcript, clean up pauses and filler words in one click, or extend a clip that ends too soon. Pick who's on screen: one speaker, two stacked, up to four, or a screen recording with the speaker below. Add captions, text, transitions and music, then export.
+## Captions that pop
+
+Turn on captions and pick a style: big bold words, a word-by-word bounce, a typewriter look and many more. Cut words straight from the transcript, clean up pauses in one click, then export.
+
+## Make a trailer for the whole episode
+
+Give it a full episode and it writes one gripping trailer from the best moments, in the style of *The Diary of a CEO*: a strong opening line, the story, and a cliffhanger at the end. Then it opens in the editor so you can fine-tune it.
+
+<p align="center"><img src="docs/images/trailer.jpg" width="650" alt="The Podcast Trailer screen with a box to paste a YouTube link or upload an episode"></p>
 
 ## Post it when you're ready
 
@@ -34,4 +42,4 @@ You'll need Python 3.11, Node.js and FFmpeg. Install with `pip install -r requir
 
 ## Credits
 
-Built on [OpenShorts](https://github.com/mutonby/openshorts). Animated emoji are [Google Noto Emoji](https://googlefonts.github.io/noto-emoji-animation/) (CC BY 4.0). MIT License.
+The example pictures show a clip from *The Diary of a CEO* only to demonstrate the app. Built on [OpenShorts](https://github.com/mutonby/openshorts). Animated emoji are [Google Noto Emoji](https://googlefonts.github.io/noto-emoji-animation/) (CC BY 4.0). MIT License.
