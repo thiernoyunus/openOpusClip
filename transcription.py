@@ -883,21 +883,31 @@ def _gb(n):
     return f"{n / 1024 ** 3:.1f} GB" if n >= 1024 ** 3 else f"{max(1, round(n / 1024 ** 2))} MB"
 
 
-def _download_size(repo, patterns):
-    """Bytes the download needs, from the Hub's file list (None if unknown)."""
+def _remote_files(repo, patterns):
+    """{file name: bytes} of the Hub files this engine needs, or None when
+    the Hub can't be reached (offline)."""
     import fnmatch
 
+    if os.getenv("HF_HUB_OFFLINE", "").lower() in ("1", "true", "yes"):
+        return None
     try:
         from huggingface_hub import HfApi
-        info = HfApi().model_info(repo, files_metadata=True)
+        info = HfApi().model_info(repo, files_metadata=True, timeout=15)
     except Exception:
         return None
-    total = 0
-    for f in info.siblings or []:
-        if patterns and not any(fnmatch.fnmatch(f.rfilename, p) for p in patterns):
-            continue
-        total += f.size or 0
-    return total or None
+    return {f.rfilename: (f.size or 0) for f in info.siblings or []
+            if not patterns or any(fnmatch.fnmatch(f.rfilename, p) for p in patterns)}
+
+
+def _missing_files(folder, files):
+    """The subset of {name: bytes} not fully on disk in the cached folder."""
+    missing = {}
+    for name, size in files.items():
+        path = os.path.join(folder, name) if folder else ""
+        have = os.path.getsize(path) if path and os.path.isfile(path) else -1
+        if have < 0 or (size and have != size) or (not size and have == 0):
+            missing[name] = size
+    return missing
 
 
 def _free_space(path):
@@ -921,13 +931,14 @@ def _disk_full(name, need, free, where):
 
 
 def _snapshot_complete(folder, patterns):
-    """True when a cached model folder holds every file we need. An
-    interrupted download leaves the folder behind with files missing, so the
-    folder existing isn't proof the download finished."""
+    """Offline best guess that a cached model folder is complete: every exact
+    file name is present (config.json always), and every wildcard matches at
+    least one non-empty file. Used only when the Hub can't be asked."""
     import glob
 
     if not folder or not os.path.isdir(folder):
         return False
+
     def present(*globs):
         hits = [p for g in globs for p in glob.glob(os.path.join(folder, g))
                 if os.path.isfile(p)]
@@ -935,7 +946,7 @@ def _snapshot_complete(folder, patterns):
 
     if patterns is None:  # MLX repos: a config plus weights
         return present("config.json") and present("*.safetensors", "*.npz")
-    return all(present(p) for p in patterns)
+    return present("config.json") and all(present(p) for p in patterns)
 
 
 def ensure_model_downloaded(selected, model_size="base"):
@@ -955,14 +966,23 @@ def ensure_model_downloaded(selected, model_size="base"):
         return  # the engine's own loader will report what's missing
     try:
         folder = snapshot_download(repo, allow_patterns=patterns, local_files_only=True)
-        if _snapshot_complete(folder, patterns):
-            return  # already downloaded
     except Exception:
-        pass
+        folder = None
+    files = _remote_files(repo, patterns)
+    if files is None:  # offline: judge from what's on disk
+        if _snapshot_complete(folder, patterns):
+            return
+        need = None
+    else:
+        # Compare against the exact file list, and budget only for what's
+        # still missing (a retry after an interrupted download needs less).
+        missing = _missing_files(folder, files)
+        if not missing:
+            return  # already downloaded
+        need = sum(missing.values()) or None
 
     cache = constants.HF_HUB_CACHE
     print("📍 OPENSHORTS_MODEL_DOWNLOAD:start", flush=True)
-    need = _download_size(repo, patterns)
     free = _free_space(cache)
     if need and free < need + _DISK_HEADROOM:
         raise _disk_full(name, need + _DISK_HEADROOM, free, cache)

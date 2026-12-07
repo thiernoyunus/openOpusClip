@@ -185,9 +185,18 @@ export function stagesFromLogs(logs, status) {
 
 // A plain-language reason when the job failed for a known cause (today: not
 // enough disk space for a model download), else null.
+// Only the error that actually stopped the job: walking back from the end,
+// a later failure with another code, or a switch to a backup engine after a
+// disk-space warning, means the warning isn't why the job stopped.
+const FAILURE_CODE_RE = /OPENSHORTS_FAILURE:[a-z]+:([a-z0-9_]+)/;
+const FALLBACK_RE = /falling back to/i;
 export function friendlyFailureFromLogs(logs) {
   for (let i = (logs || []).length - 1; i >= 0; i--) {
-    const m = String(logs[i] || '').match(DISK_FULL_RE);
+    const line = String(logs[i] || '');
+    const code = line.match(FAILURE_CODE_RE);
+    if (code && code[1] !== 'disk_full') return null;
+    if (FALLBACK_RE.test(line)) return null;
+    const m = line.match(DISK_FULL_RE);
     if (m) return m[1];
   }
   return null;
