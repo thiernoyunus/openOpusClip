@@ -291,7 +291,7 @@ fi
 # launched successfully but crashed only when a feature was exercised.
 log "d2. Verifying Python dependency graph"
 if ! _pip_check_output="$("${EMULATE[@]}" "${PYBIN}" -m pip check 2>&1)"; then
-  # mediapipe 0.10.14 ships a universal2 binary but labels its wheel as
+  # mediapipe 0.10.21 ships a universal2 binary but labels its wheel as
   # x86_64. pip check reports that metadata mismatch on an arm64 interpreter;
   # the import and inference smoke test below verifies the actual binary.
   _unexpected_pip_check="$(printf '%s\n' "${_pip_check_output}" \

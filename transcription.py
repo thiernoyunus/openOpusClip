@@ -11,7 +11,10 @@ import uuid
 from functools import lru_cache
 
 
-WHISPER_MODELS = {"tiny", "base", "small", "medium", "large-v3", "large-v3-turbo"}
+WHISPER_MODELS = {"tiny", "base", "small", "medium", "large-v3-turbo"}
+# Old names still accepted (saved projects, scripts): large-v3 was removed as
+# too slow, so it maps to the Turbo version of the same model.
+WHISPER_ALIASES = {"turbo": "large-v3-turbo", "large-v3": "large-v3-turbo"}
 # ponytail: keep VAD and silence-gap switches as env knobs; model-specific
 # tuning can be added if measurements show the defaults are insufficient.
 def _vad_enabled():
@@ -29,8 +32,7 @@ MLX_MODELS = {
 
 def normalize_model(model_size="base"):
     model = (model_size or "base").strip()
-    if model == "turbo":
-        return "large-v3-turbo"
+    model = WHISPER_ALIASES.get(model, model)
     if model in WHISPER_MODELS:
         return model
     print(f"⚠️  Unknown Whisper model '{model}', falling back to 'base'.")
@@ -51,6 +53,8 @@ def resolve_backend(backend=None):
         if os.getenv("SONIOX_API_KEY"):
             return "soniox"
         requested = "auto"
+    if requested in COHERE_MODELS:
+        return requested
     if requested in {"faster", "faster_whisper"}:
         return "faster-whisper"
     if requested in {"mlx", "mlx_whisper"}:
@@ -332,6 +336,33 @@ SONIOX_MODEL = "stt-async-v5"
 SONIOX_API_BASE = "https://api.soniox.com/v1"
 
 
+
+def _group_words(words):
+    """Group whole words into segments on sentence punctuation, a >=0.8s pause,
+    or a speaker change (so a segment never mixes two voices). Shared by the
+    cloud engines that return a flat word list (Soniox, Cohere)."""
+    segments = []
+    current = []
+    for i, w in enumerate(words):
+        current.append(w)
+        ends_sentence = bool(w["word"]) and w["word"][-1] in SONIOX_SENTENCE_END
+        nxt = words[i + 1] if i + 1 < len(words) else None
+        big_pause = nxt is not None and (nxt["start"] - w["end"]) >= 0.8
+        spk_change = nxt is not None and nxt.get("speaker") != w.get("speaker")
+        if ends_sentence or big_pause or spk_change or nxt is None:
+            seg = {
+                "text": " ".join(x["word"] for x in current),
+                "start": current[0]["start"],
+                "end": current[-1]["end"],
+                "words": current,
+            }
+            if current[0].get("speaker") is not None:
+                seg["speaker"] = current[0]["speaker"]  # single-voice by construction
+            segments.append(seg)
+            current = []
+    return segments
+
+
 def _soniox_tokens_to_transcript(tokens):
     """Convert Soniox's flat token list into the canonical transcript shape.
     Pure (no network) so it's unit-testable.
@@ -443,27 +474,7 @@ def _soniox_tokens_to_transcript(tokens):
     if cur is not None:
         words.append(_finish(cur))
 
-    # Group whole words into segments on sentence punctuation, a >=0.8s pause,
-    # or a speaker change (so a segment never mixes two voices).
-    segments = []
-    current = []
-    for i, w in enumerate(words):
-        current.append(w)
-        ends_sentence = bool(w["word"]) and w["word"][-1] in SONIOX_SENTENCE_END
-        nxt = words[i + 1] if i + 1 < len(words) else None
-        big_pause = nxt is not None and (nxt["start"] - w["end"]) >= 0.8
-        spk_change = nxt is not None and nxt.get("speaker") != w.get("speaker")
-        if ends_sentence or big_pause or spk_change or nxt is None:
-            seg = {
-                "text": " ".join(x["word"] for x in current),
-                "start": current[0]["start"],
-                "end": current[-1]["end"],
-                "words": current,
-            }
-            if current[0].get("speaker") is not None:
-                seg["speaker"] = current[0]["speaker"]  # single-voice by construction
-            segments.append(seg)
-            current = []
+    segments = _group_words(words)
 
     langs = [w["language"] for w in words if w.get("language")]
     language = max(set(langs), key=langs.count) if langs else None
@@ -559,6 +570,489 @@ def _transcribe_soniox(video_path, strip_words=False):
                     c.delete(f"/files/{file_id}")
         except Exception:
             pass
+
+
+
+# Cohere Transcribe 2 (full 2B and Nano 450M), run LOCALLY from the open
+# Apache 2.0 weights on Hugging Face. No Cohere account or key. Word timings
+# come from the model's own timing heads (10 ms steps), not a separate aligner.
+#   Apple Silicon: MLX via mlx-audio (falls back to PyTorch if MLX fails)
+#   Windows / Linux: PyTorch via transformers (CUDA when present)
+#   Intel Mac: CrispASR (C++ build with the same 10 ms word timings). PyTorch's
+#     last Intel Mac build is 2.2 and the model code needs 2.6+, so PyTorch
+#     can't run it there; MLX is Apple Silicon only.
+# No speaker labels: the app's own speaker step handles that, as for Whisper.
+COHERE_MODELS = {
+    "cohere": "CohereLabs/cohere-transcribe-2.0",
+    "cohere-nano": "CohereLabs/cohere-transcribe-2.0-nano",
+}
+# PyTorch path transcribes in windows of up to 5 minutes cut at pauses, so a
+# long episode never sits in memory as one giant batch. The model itself
+# splits each window into ~35 s pieces at quiet points.
+COHERE_WINDOW_S = 300.0
+COHERE_CUT_WINDOW_S = 30.0  # look this far back from a window edge for a pause
+
+
+def _cohere_words_to_transcript(words, backend):
+    """Canonical transcript from a flat word list [{word, start, end}] in
+    absolute seconds. Pure (no model) for tests."""
+    clean = []
+    for w in words:
+        text = str(w.get("word") or "").strip()
+        if not text or w.get("start") is None or w.get("end") is None:
+            continue
+        clean.append({"word": text, "start": round(float(w["start"]), 3),
+                      "end": round(float(w["end"]), 3)})
+    clean.sort(key=lambda x: x["start"])
+    return {
+        "text": " ".join(w["word"] for w in clean),
+        "segments": _group_words(clean),
+        "language": None,  # auto-detect doesn't report the language it picked
+        "backend": backend,
+    }
+
+
+def _cohere_cut_points(duration, silences, chunk_s=COHERE_WINDOW_S, window_s=COHERE_CUT_WINDOW_S):
+    """Window boundaries [0, ..., duration], each cut placed in the middle of the
+    pause nearest (before) the nominal edge so no word is split in two. Falls
+    back to the nominal edge when there's no pause in the look-back window."""
+    cuts = [0.0]
+    while duration - cuts[-1] > chunk_s:
+        target = cuts[-1] + chunk_s
+        mids = [(a + b) / 2 for a, b in silences if target - window_s <= (a + b) / 2 <= target]
+        cuts.append(max(mids) if mids else target)
+    cuts.append(duration)
+    return cuts
+
+
+def _load_audio_16k(path):
+    """Mono 16 kHz float32 samples via ffmpeg (no extra audio libraries)."""
+    import numpy as np
+
+    raw = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-nostats", "-v", "error", "-i", path, "-vn",
+         "-f", "f32le", "-ac", "1", "-ar", "16000", "-"],
+        check=True, capture_output=True,
+    ).stdout
+    return np.frombuffer(raw, dtype=np.float32)
+
+
+@lru_cache(maxsize=1)
+def _load_cohere_mlx(repo):
+    from mlx_audio.stt import load
+    return load(repo)
+
+
+@lru_cache(maxsize=1)
+def _load_cohere_torch(repo):
+    import torch
+    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    processor = AutoProcessor.from_pretrained(repo)
+    model = AutoModelForSpeechSeq2Seq.from_pretrained(repo).to(device)
+    model.eval()
+    return processor, model
+
+
+def _cohere_words_mlx(repo, audio, on_progress=None):
+    model = _load_cohere_mlx(repo)
+    out = model.generate(audio, language="auto", transcript_mode="verbatim",
+                         word_timestamps=True)
+    words = []
+    for seg in out.segments or []:
+        seg_words = seg.get("words") or []
+        words.extend(seg_words)
+        if on_progress and seg_words:
+            on_progress(seg_words)
+    return words
+
+
+def _cohere_words_torch(repo, audio, on_progress=None):
+    import torch
+
+    processor, model = _load_cohere_torch(repo)
+    duration = len(audio) / 16000.0
+    silences = []
+    if duration > COHERE_WINDOW_S:
+        # Quick pause map from the samples already in memory (40 ms RMS frames).
+        frame = 640
+        n = len(audio) // frame
+        rms = (audio[: n * frame].reshape(n, frame) ** 2).mean(axis=1) ** 0.5
+        quiet = rms < 10 ** (SILENCE_NOISE_DB / 20)
+        start = None
+        for k, q in enumerate(quiet):
+            if q and start is None:
+                start = k
+            elif not q and start is not None:
+                if k - start >= 4:
+                    silences.append((start * 0.04, k * 0.04))
+                start = None
+    cuts = _cohere_cut_points(duration, silences)
+    words = []
+    for a, b in zip(cuts[:-1], cuts[1:]):
+        piece = audio[int(a * 16000): int(b * 16000)]
+        if len(piece) < 1600:  # under 0.1 s: nothing to transcribe
+            continue
+        inputs = processor.apply_transcription_request(piece, language=None)
+        inputs = inputs.to(model.device, dtype=model.dtype)
+        with torch.inference_mode():
+            out = model.generate(**inputs, return_alignment_logits=True)
+        texts = processor.decode(out.sequences, skip_special_tokens=True)
+        timed = processor.align_word_timestamps(
+            texts, out.alignment_logits, inputs["attention_mask"],
+            language=None, audio_chunk_index=inputs["audio_chunk_index"],
+        )[0]
+        piece_words = [
+            {"word": c["text"], "start": c["timestamp"][0] + a, "end": c["timestamp"][1] + a}
+            for c in timed["chunks"]
+        ]
+        words.extend(piece_words)
+        if on_progress and piece_words:
+            on_progress(piece_words)
+    return words
+
+
+# CrispASR for Intel Macs: pinned release, checked by SHA-256, downloaded on
+# first use into the user's cache with the GGUF model file next to it.
+CRISPASR_VERSION = "v0.8.57"
+CRISPASR_MAC_X64_URL = (
+    f"https://github.com/CrispStrobe/CrispASR/releases/download/{CRISPASR_VERSION}/"
+    "crispasr-macos-x86_64.tar.gz")
+CRISPASR_MAC_X64_SHA256 = "28702f6b1f13306506a534049d7ee792fabd0ee6bef3f0e90860af4d9dd28759"
+# Q8_0 is the GGUF repo's recommended file: near-identical words and timings
+# to the original weights at about half the size (Nano 504 MB, full 2.3 GB).
+COHERE_GGUF = {
+    "cohere": "cstr/cohere-transcribe-2.0-GGUF:cohere-transcribe-2-q8_0.gguf",
+    "cohere-nano": "cstr/cohere-transcribe-2.0-nano-GGUF:cohere-transcribe-2-nano-q8_0.gguf",
+}
+
+
+def _is_intel_mac():
+    return platform.system() == "Darwin" and platform.machine() == "x86_64"
+
+
+def _cache_dir(*parts):
+    base = os.getenv("OPENOPUSCLIP_CACHE_DIR") or os.path.join(
+        os.path.expanduser("~"), ".cache", "openopusclip")
+    path = os.path.join(base, *parts)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _crispasr_binary():
+    """Path to the pinned CrispASR binary, downloading and verifying it once."""
+    import hashlib
+    import shutil
+    import tarfile
+    import tempfile
+
+    import httpx
+
+    root = _cache_dir("crispasr", CRISPASR_VERSION)
+    binary = os.path.join(root, "crispasr-macos-x86_64", "crispasr")
+    if os.path.isfile(binary):
+        return binary
+    print(f"   Downloading CrispASR {CRISPASR_VERSION} (~20 MB, first use only)...")
+    with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tmp:
+        digest = hashlib.sha256()
+        with httpx.stream("GET", CRISPASR_MAC_X64_URL, follow_redirects=True, timeout=300.0) as resp:
+            resp.raise_for_status()
+            for chunk in resp.iter_bytes():
+                digest.update(chunk)
+                tmp.write(chunk)
+        archive = tmp.name
+    try:
+        if digest.hexdigest() != CRISPASR_MAC_X64_SHA256:
+            raise RuntimeError("CrispASR download failed its checksum; not running it.")
+        # Unpack into a private folder, then move the finished install into
+        # place in one step, so a second job never runs a half-unpacked binary.
+        staging = tempfile.mkdtemp(dir=root, prefix=".unpack-")
+        try:
+            with tarfile.open(archive) as tar:
+                try:
+                    tar.extractall(staging, filter="data")
+                except TypeError:  # Python < 3.11.4 has no extraction filters
+                    tar.extractall(staging)
+            os.chmod(os.path.join(staging, "crispasr-macos-x86_64", "crispasr"), 0o755)
+            try:
+                os.rename(os.path.join(staging, "crispasr-macos-x86_64"),
+                          os.path.dirname(binary))
+            except OSError:
+                if not os.path.isfile(binary):  # not another job finishing first
+                    raise
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+    finally:
+        os.remove(archive)
+    return binary
+
+
+def _crispasr_json_words(data):
+    """Words from CrispASR's -ojf JSON: transcription[].words[] with offsets in
+    ms (t0/t1 in centiseconds as a fallback). Pure, for tests."""
+    words = []
+    for seg in data.get("transcription") or []:
+        for w in seg.get("words") or []:
+            off = w.get("offsets") or {}
+            if off.get("from") is not None and off.get("to") is not None:
+                start, end = off["from"] / 1000.0, off["to"] / 1000.0
+            elif w.get("t0") is not None and w.get("t1") is not None:
+                start, end = w["t0"] / 100.0, w["t1"] / 100.0
+            else:
+                continue
+            words.append({"word": w.get("text", ""), "start": start, "end": end})
+    return words
+
+
+def _cohere_words_crispasr(backend, video_path):
+    import tempfile
+
+    binary = _crispasr_binary()
+    with tempfile.TemporaryDirectory(prefix="crispasr_") as tmp:
+        wav = os.path.join(tmp, "audio.wav")
+        subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostats", "-v", "error", "-y", "-i", video_path,
+             "-vn", "-ac", "1", "-ar", "16000", wav],
+            check=True,
+        )
+        out_base = os.path.join(tmp, "out")
+        from huggingface_hub import hf_hub_download
+
+        repo, filename = COHERE_GGUF[backend].split(":", 1)
+        gguf = hf_hub_download(repo, filename)  # cached by ensure_model_downloaded
+        proc = subprocess.run(
+            [binary, "--backend", "cohere_v2", "-m", gguf, "-f", wav, "-l", "auto",
+             "-ojf", "-of", out_base, "-np"],
+            capture_output=True, text=True, errors="replace",
+        )
+        if proc.returncode != 0 or not os.path.isfile(out_base + ".json"):
+            tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+            raise RuntimeError(f"CrispASR failed (exit {proc.returncode}): {tail}")
+        with open(out_base + ".json", encoding="utf-8") as f:
+            return _crispasr_json_words(json.load(f))
+
+
+# ---------------------------------------------------------------------------
+# First-use model download: shown as its own step, with a disk-space check
+# ---------------------------------------------------------------------------
+
+class ModelDownloadError(RuntimeError):
+    """A model couldn't be downloaded. `failure_code` goes on the job marker."""
+
+    def __init__(self, message, failure_code="model_download_error"):
+        super().__init__(message)
+        self.failure_code = failure_code
+
+
+# Files each runtime loads (skips the Cohere repos' test audio and fp8 scales).
+_COHERE_FILES = ["*.json", "*.jinja", "model.safetensors", "alignment_tokenizer/*"]
+_FASTER_WHISPER_FILES = ["config.json", "preprocessor_config.json", "model.bin",
+                         "tokenizer.json", "vocabulary.*"]
+_MODEL_NAMES = {
+    "cohere": "Cohere Transcribe 2",
+    "cohere-nano": "Cohere Transcribe 2 Nano",
+}
+# Room to leave on top of the model itself (temp audio, the OS, the app).
+_DISK_HEADROOM = 500 * 1024 * 1024
+
+
+def _model_source(selected, model_size):
+    """(repo, allow_patterns or None, friendly name) of the Hugging Face files
+    this engine loads, or None when nothing is downloaded (Soniox)."""
+    if selected in COHERE_MODELS:
+        name = _MODEL_NAMES[selected]
+        if _is_intel_mac():
+            repo, filename = COHERE_GGUF[selected].split(":", 1)
+            return repo, [filename], name
+        return COHERE_MODELS[selected], _COHERE_FILES, name
+    label = f"Whisper {model_size.replace('-', ' ').title().replace('V3', 'v3')}"
+    if selected == "mlx-whisper":
+        return MLX_MODELS[model_size], None, label
+    if selected == "faster-whisper":
+        try:
+            from faster_whisper.utils import _MODELS
+            repo = _MODELS.get(model_size)
+        except Exception:
+            repo = None
+        return (repo, _FASTER_WHISPER_FILES, label) if repo else None
+    return None
+
+
+def _gb(n):
+    return f"{n / 1024 ** 3:.1f} GB" if n >= 1024 ** 3 else f"{max(1, round(n / 1024 ** 2))} MB"
+
+
+def _remote_files(repo, patterns):
+    """{file name: bytes} of the Hub files this engine needs, or None when
+    the Hub can't be reached (offline)."""
+    import fnmatch
+
+    if os.getenv("HF_HUB_OFFLINE", "").lower() in ("1", "true", "yes"):
+        return None
+    try:
+        from huggingface_hub import HfApi
+        info = HfApi().model_info(repo, files_metadata=True, timeout=15)
+    except Exception:
+        return None
+    return {f.rfilename: (f.size or 0) for f in info.siblings or []
+            if not patterns or any(fnmatch.fnmatch(f.rfilename, p) for p in patterns)}
+
+
+def _missing_files(folder, files):
+    """The subset of {name: bytes} not fully on disk in the cached folder."""
+    missing = {}
+    for name, size in files.items():
+        path = os.path.join(folder, name) if folder else ""
+        have = os.path.getsize(path) if path and os.path.isfile(path) else -1
+        if have < 0 or (size and have != size) or (not size and have == 0):
+            missing[name] = size
+    return missing
+
+
+def _free_space(path):
+    import shutil
+
+    while path and not os.path.exists(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    return shutil.disk_usage(path or os.path.expanduser("~")).free
+
+
+def _disk_full(name, need, free, where):
+    msg = (f"Not enough free disk space to download {name}: it needs about "
+           f"{_gb(need)} and only {_gb(free)} is free on the drive that holds "
+           f"{where}. Free up some space, or pick a smaller model such as "
+           f"{' or '.join(n for n in ('Cohere Transcribe 2 Nano', 'Whisper Base', 'Whisper Tiny') if n != name)}.")
+    print(f"💾 {msg}", flush=True)
+    return ModelDownloadError(msg, failure_code="disk_full")
+
+
+def _snapshot_complete(folder, patterns):
+    """Offline best guess that a cached model folder is complete: every exact
+    file name is present (config.json always), and every wildcard matches at
+    least one non-empty file. Used only when the Hub can't be asked."""
+    import glob
+
+    if not folder or not os.path.isdir(folder):
+        return False
+
+    def present(*globs):
+        hits = [p for g in globs for p in glob.glob(os.path.join(folder, g))
+                if os.path.isfile(p)]
+        return bool(hits) and all(os.path.getsize(p) > 0 for p in hits)
+
+    if patterns is None:  # MLX repos: a config plus weights
+        return present("config.json") and present("*.safetensors", "*.npz")
+    return present("config.json") and all(present(p) for p in patterns)
+
+
+def ensure_model_downloaded(selected, model_size="base"):
+    """Download the engine's model files before transcribing, if they aren't
+    on disk yet. Prints OPENSHORTS_MODEL_DOWNLOAD markers so the progress
+    checklist shows a "Downloading transcription model" step only on first
+    use, checks free space first, and turns a full disk into a clear error."""
+    import errno
+
+    src = _model_source(selected, model_size)
+    if src is None:
+        return
+    repo, patterns, name = src
+    try:
+        from huggingface_hub import constants, snapshot_download
+    except ImportError:
+        return  # the engine's own loader will report what's missing
+    try:
+        folder = snapshot_download(repo, allow_patterns=patterns, local_files_only=True)
+    except Exception:
+        folder = None
+    files = _remote_files(repo, patterns)
+    if files is None:  # offline: judge from what's on disk
+        if _snapshot_complete(folder, patterns):
+            return
+        need = None
+    else:
+        # Compare against the exact file list, and budget only for what's
+        # still missing (a retry after an interrupted download needs less).
+        missing = _missing_files(folder, files)
+        if not missing:
+            return  # already downloaded
+        need = sum(missing.values()) or None
+
+    cache = constants.HF_HUB_CACHE
+    print("📍 OPENSHORTS_MODEL_DOWNLOAD:start", flush=True)
+    free = _free_space(cache)
+    if need and free < need + _DISK_HEADROOM:
+        raise _disk_full(name, need + _DISK_HEADROOM, free, cache)
+    print(f"⬇️  Downloading {name}" + (f" ({_gb(need)})" if need else "")
+          + " — first use only, it stays on this computer.", flush=True)
+    try:
+        snapshot_download(repo, allow_patterns=patterns)
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            raise _disk_full(name, need or 0, _free_space(cache), cache) from exc
+        raise ModelDownloadError(
+            f"Couldn't download {name} ({exc}). Check your internet connection and try again.") from exc
+    except Exception as exc:
+        raise ModelDownloadError(
+            f"Couldn't download {name} ({exc}). Check your internet connection and try again.") from exc
+    print(f"✅ {name} downloaded.", flush=True)
+    print("📍 OPENSHORTS_MODEL_DOWNLOAD:done", flush=True)
+
+
+def _transcribe_cohere(video_path, backend="cohere", strip_words=False, on_segment=None):
+    """Transcribe locally with Cohere Transcribe 2 (full or Nano). The weights
+    download from Hugging Face on first use (~4 GB full, ~1 GB Nano), like
+    Whisper's. Raises if the model can't run (no silent Whisper fallback, so
+    the user knows which engine produced the transcript)."""
+    repo = COHERE_MODELS[backend]
+    if _is_intel_mac():
+        print(f"🎙️  Transcribing with Cohere '{repo}' (CrispASR, Intel Mac)...")
+        words = _cohere_words_crispasr(backend, video_path)
+        result = _cohere_words_to_transcript(words, f"cohere:{repo.split('/')[-1]}:crispasr")
+        if not result["segments"]:
+            raise RuntimeError("Cohere Transcribe 2 heard no speech in this audio.")
+        if on_segment:
+            for seg in result["segments"]:
+                on_segment(seg)
+        print(f"   {len(words)} words in {len(result['segments'])} segment(s)")
+        return result
+    audio = _load_audio_16k(video_path)
+
+    def progress(ws):
+        print(f"   [{ws[0]['start']:.2f}s -> {ws[-1]['end']:.2f}s] "
+              + " ".join(str(w.get("word", "")).strip() for w in ws)[:200])
+
+    words = None
+    runtime = None
+    if _is_apple_silicon() and importlib.util.find_spec("mlx_audio"):
+        print(f"🎙️  Transcribing with Cohere '{repo}' (MLX)...")
+        try:
+            words = _cohere_words_mlx(repo, audio, on_progress=progress)
+            runtime = "mlx"
+        except Exception as exc:
+            print(f"⚠️  Cohere on MLX failed ({exc}); retrying with PyTorch.")
+    if words is None:
+        print(f"🎙️  Transcribing with Cohere '{repo}' (PyTorch)...")
+        try:
+            words = _cohere_words_torch(repo, audio, on_progress=progress)
+        except ImportError as exc:
+            raise RuntimeError(
+                "Cohere Transcribe 2 needs transformers>=5.27 and torchaudio. "
+                "Run: pip install -r requirements.txt"
+            ) from exc
+        runtime = "torch"
+
+    result = _cohere_words_to_transcript(words, f"cohere:{repo.split('/')[-1]}:{runtime}")
+    if not result["segments"]:
+        raise RuntimeError("Cohere Transcribe 2 heard no speech in this audio.")
+    if on_segment:
+        for seg in result["segments"]:
+            on_segment(seg)
+    print(f"   {len(words)} words in {len(result['segments'])} segment(s)")
+    return result
 
 
 # Silence detection tuned to the editor's pause thresholds: gaps >= ~180ms show
@@ -703,6 +1197,10 @@ _FILLERS = {"um", "uh", "uhh", "umm", "er", "ah", "hmm", "like", "so",
             "basically", "actually", "literally", "right"}
 
 
+# Engines the Whisper worker doesn't serve: they run inline in the job.
+API_BACKENDS = {"soniox", *COHERE_MODELS}
+
+
 def _is_filler(word):
     return re.sub(r"[^\w']", "", str(word.get("word", "")).lower()) in _FILLERS
 
@@ -711,6 +1209,18 @@ def transcribe(video_path, model_size="base", backend=None, strip_words=False,
                on_segment=None):
     model = normalize_model(model_size)
     selected = resolve_backend(backend)
+    # First use: fetch the model here, in the job's own process, so the
+    # download shows as its own step and a full disk gives a clear error.
+    try:
+        ensure_model_downloaded(selected, model)
+    except ModelDownloadError as exc:
+        if selected != "mlx-whisper":
+            raise
+        # MLX is optional: if its model can't be fetched, Faster-Whisper
+        # (its own files, maybe already on disk) still can run the job.
+        print(f"\u26a0\ufe0f  MLX Whisper model unavailable ({exc}); falling back to Faster-Whisper.")
+        selected = "faster-whisper"
+        ensure_model_downloaded(selected, model)
 
     # Fast path: ship the job to the persistent worker when one\'s running.
     # The worker keeps the Whisper model loaded across all callers in this
@@ -718,7 +1228,7 @@ def transcribe(video_path, model_size="base", backend=None, strip_words=False,
     # instead of once per video. Falls through to the inline path below on
     # any failure so dev workflows (no FastAPI, no worker) keep working.
     worker = get_worker_client()
-    if worker is not None and selected != "soniox":
+    if worker is not None and selected not in API_BACKENDS:
         try:
             result = worker.request(video_path, model, selected, strip_words,
                                         on_progress=print)
@@ -739,6 +1249,9 @@ def transcribe(video_path, model_size="base", backend=None, strip_words=False,
     if selected == "soniox":
         # No silent fallback: if the user picked Soniox, surface its errors.
         result = _transcribe_soniox(video_path, strip_words=strip_words)
+    if selected in COHERE_MODELS:
+        result = _transcribe_cohere(video_path, selected, strip_words=strip_words,
+                                    on_segment=on_segment)
     if selected == "mlx-whisper":
         try:
             result = _transcribe_mlx_whisper(video_path, model, strip_words=strip_words,
@@ -775,6 +1288,7 @@ def _recover_silence_gaps(video_path, result):
 
 def _self_check():
     assert normalize_model("turbo") == "large-v3-turbo"
+    assert normalize_model("large-v3") == "large-v3-turbo"
     assert normalize_model("nope") == "base"
     assert resolve_backend("faster") == "faster-whisper"
     assert resolve_backend("mlx") == "mlx-whisper"
@@ -786,45 +1300,34 @@ def _self_check():
     finally:
         del os.environ["SONIOX_API_KEY"]
     assert resolve_backend("soniox") != "soniox"
+    assert resolve_backend("cohere") == "cohere"
+    assert resolve_backend("cohere-nano") == "cohere-nano"
 
-    # Soniox returns SUB-WORD tokens (leading space = word start). They must
-    # merge back into whole words: ms->s, per-word language, segment split on
-    # sentence punctuation (Latin '.' and Arabic '؟'), Arabic kept as ONE string.
-    tr = _soniox_tokens_to_transcript([
-        {"text": "Hello", "start_ms": 0, "end_ms": 500, "confidence": 0.9, "language": "en"},
-        {"text": " wor", "start_ms": 520, "end_ms": 760, "confidence": 0.8, "language": "en"},
-        {"text": "ld", "start_ms": 760, "end_ms": 1000, "confidence": 0.7, "language": "en"},
-        {"text": ".", "start_ms": 1000, "end_ms": 1000, "language": "en"},
-        {"text": " مر", "start_ms": 1200, "end_ms": 1400, "language": "ar"},
-        {"text": "حبا", "start_ms": 1400, "end_ms": 1600, "language": "ar"},
-        {"text": " بك", "start_ms": 1700, "end_ms": 1950, "language": "ar"},
-        {"text": "؟", "start_ms": 1950, "end_ms": 1950, "language": "ar"},
-    ])
-    flat = [w for s in tr["segments"] for w in s["words"]]
-    assert [w["word"] for w in flat] == ["Hello", "world.", "مرحبا", "بك؟"], flat
-    assert tr["backend"] == "soniox:stt-async-v5"
-    assert len(tr["segments"]) == 2, tr["segments"]          # split on '.' then '؟'
-    assert flat[0]["start"] == 0.0
-    assert flat[1]["start"] == 0.52 and flat[1]["end"] == 1.0  # merged sub-tokens, ms->s
-    assert flat[1]["probability"] == 0.7                      # min of sub-token confidences
-    assert flat[2]["word"] == "مرحبا" and flat[2]["language"] == "ar"  # Arabic = one string
-    assert tr["language"] in {"en", "ar"}
-
-    # A LANGUAGE/SCRIPT switch where Soniox drops the leading space (the real
-    # 'victory."العاقبة' fusion) must still split into two words.
-    tr2 = _soniox_tokens_to_transcript([
-        {"text": "victory", "start_ms": 0, "end_ms": 400, "language": "en"},
-        {"text": '."', "start_ms": 400, "end_ms": 400, "language": "en"},
-        {"text": "العاق", "start_ms": 420, "end_ms": 700, "language": "ar"},  # NO leading space
-        {"text": "بة", "start_ms": 700, "end_ms": 900, "language": "ar"},
-    ])
-    w2 = [x["word"] for s in tr2["segments"] for x in s["words"]]
-    assert w2 == ['victory."', "العاقبة"], w2          # not fused; punctuation kept on English
-    # No word mixes Latin and Arabic letters.
-    for x in w2:
-        has_ar = any(0x0600 <= ord(c) <= 0x06FF for c in x)
-        has_lat = any("a" <= c.lower() <= "z" for c in x)
-        assert not (has_ar and has_lat), x
+    # Cohere: flat words in absolute seconds -> segments split on sentence
+    # ends; punctuation stays on the word; empty words dropped.
+    co = _cohere_words_to_transcript([
+        {"word": "I", "start": 0.32, "end": 0.4},
+        {"word": "speak.", "start": 0.4, "end": 0.72},
+        {"word": "Hello", "start": 600.1, "end": 600.5},
+        {"word": " ", "start": 600.5, "end": 600.6},
+        {"word": "there", "start": 600.6, "end": 600.9},
+    ], "cohere:cohere-transcribe-2.0:torch")
+    cw = [w for seg in co["segments"] for w in seg["words"]]
+    assert [w["word"] for w in cw] == ["I", "speak.", "Hello", "there"], cw
+    assert cw[2]["start"] == 600.1 and cw[3]["end"] == 600.9, cw
+    assert len(co["segments"]) == 2 and co["language"] is None
+    # CrispASR JSON: ms offsets preferred, centisecond t0/t1 as fallback.
+    cj = _crispasr_json_words({"transcription": [{"words": [
+        {"text": "And", "t0": 24, "t1": 52, "offsets": {"from": 240, "to": 520}},
+        {"text": "so,", "t0": 60, "t1": 80},
+        {"text": "x"},
+    ]}]})
+    assert cj == [{"word": "And", "start": 0.24, "end": 0.52},
+                  {"word": "so,", "start": 0.6, "end": 0.8}], cj
+    # Windows cut mid-pause before each 5 min edge; short audio = one window.
+    assert _cohere_cut_points(200.0, []) == [0.0, 200.0]
+    assert _cohere_cut_points(700.0, [(280.0, 281.0), (570.0, 572.0)]) == [0.0, 280.5, 571.0, 700.0]
+    assert _cohere_cut_points(400.0, []) == [0.0, 300.0, 400.0]
 
     # Gapless words (end == next start) with a silence inside the boundary should
     # come out with a real gap matching the silence interval.

@@ -19,7 +19,7 @@ import yt_dlp
 from google.genai import types
 from dotenv import load_dotenv
 import json
-from transcription import WHISPER_MODELS, SONIOX_MODEL, resolve_backend, transcribe
+from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, resolve_backend, transcribe
 from ffmpeg_utils import video_codec_args
 from gemini_models import DEFAULT_GEMINI_MODEL
 import llm
@@ -44,6 +44,7 @@ PIPELINE_STAGES = frozenset({
 })
 PIPELINE_FAILURE_CODES = frozenset({
     'input_missing', 'download_error', 'transcription_error',
+    'disk_full', 'model_download_error',
     'provider_missing_credentials', 'provider_request_error',
     'provider_invalid_json', 'provider_invalid_response',
     'provider_rate_limited', 'provider_timeout', 'provider_error',
@@ -1927,7 +1928,12 @@ def transcription_diagnostic_context(whisper_model):
         provider = resolve_backend()
     except Exception:
         provider = 'transcription'
-    model = SONIOX_MODEL if provider == 'soniox' else whisper_model
+    if provider == 'soniox':
+        model = SONIOX_MODEL
+    elif provider in COHERE_MODELS:
+        model = COHERE_MODELS[provider].split('/')[-1]
+    else:
+        model = whisper_model
     return provider, model
 
 class ClipAnalysisError(Exception):
@@ -3223,7 +3229,7 @@ if __name__ == '__main__':
     parser.add_argument('-o', '--output', type=str, help="Output directory for the generated clip artifacts (mp4 + source + framing/metadata json). Don't-clip mode also writes editable clip artifacts here, not a single file.")
     parser.add_argument('--keep-original', action='store_true', help="Keep the downloaded YouTube video.")
     parser.add_argument('--skip-analysis', action='store_true', help="Skip AI viral detection; process the whole video (or --trim range) as one clip.")
-    parser.add_argument('--whisper-model', choices=sorted(WHISPER_MODELS), default='base', help="Faster-Whisper model to use for transcription.")
+    parser.add_argument('--whisper-model', choices=sorted(WHISPER_MODELS | {'large-v3'}), default='base', help="Faster-Whisper model to use for transcription.")
     parser.add_argument('--min-clip-length', type=int, default=15, help="Minimum clip length in seconds (AI mode).")
     parser.add_argument('--max-clip-length', type=int, default=60, help="Maximum clip length in seconds (AI mode).")
     parser.add_argument('--moment-prompt', type=str, default="", help="Free-text instruction: what moments the AI should prioritise.")
@@ -3327,10 +3333,10 @@ if __name__ == '__main__':
         print(f"🔊 Transcribing audio ({transcription_model}) with {transcription_provider}...")
         try:
             transcript = transcribe_video(input_video, args.whisper_model)
-        except Exception:
+        except Exception as exc:
             report_failure(
                 'transcribe',
-                'transcription_error',
+                getattr(exc, 'failure_code', 'transcription_error'),
                 transcription_provider,
                 transcription_model,
             )
@@ -3493,7 +3499,8 @@ if __name__ == '__main__':
             print(f"✂️  Capped {over} returned moment(s) to the {args.num_clips} requested (kept the highest-scoring).")
 
         print(f"🔥 Found {len(clips_data['shorts'])} viral clips!")
-        report_stage("analyze", "done")
+        if not args.skip_analysis:
+            report_stage("analyze", "done")
 
         # Save metadata
         clips_data['transcript'] = transcript # Save full transcript for subtitles

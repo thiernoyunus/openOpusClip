@@ -5,15 +5,7 @@ import { CAPTION_TEMPLATES } from '@remotion-src/lib/captionTemplates';
 import { useTourActive } from '../lib/useTourActive.js';
 import { saveDefaultCaptionStyle, loadDefaultCaptionStyle } from './editor/useEditorState';
 import CaptionPreview from './editor/CaptionPreview';
-
-const WHISPER_MODELS = [
-    { value: 'tiny', label: 'Tiny', help: 'Fastest, lowest accuracy' },
-    { value: 'base', label: 'Base', help: 'Current default' },
-    { value: 'small', label: 'Small', help: 'Better accuracy, slower' },
-    { value: 'medium', label: 'Medium', help: 'Strong accuracy, much slower' },
-    { value: 'large-v3-turbo', label: 'Large v3 Turbo', help: 'Near-best accuracy, faster than Large v3 but still slow' },
-    { value: 'large-v3', label: 'Large v3', help: 'Best accuracy, slowest' },
-];
+import { TRANSCRIPTION_GROUPS, DEFAULT_ENGINE, transcriptionValue, parseTranscriptionValue } from '../lib/transcriptionModels';
 
 // Opus-style clip-length buckets. `auto` sends nothing → backend keeps its
 // default 15–60s range and lets Gemini decide.
@@ -111,8 +103,8 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
     const [acknowledged, setAcknowledged] = useState(false);
     const [submitting, setSubmitting] = useState(false);
     const [whisperModel, setWhisperModel] = useState('base');
-    // 'whisper' = built-in (free, on-server) | 'soniox' = cloud API (multilingual)
-    const [transcriptionEngine, setTranscriptionEngine] = useState('whisper');
+    // 'cohere-nano' (default) | 'cohere' | 'whisper' = built-in (free, local) | 'soniox' = cloud API
+    const [transcriptionEngine, setTranscriptionEngine] = useState(DEFAULT_ENGINE);
 
     // Clip controls
     const [clipMode, setClipMode] = useState('ai'); // 'ai' | 'none'
@@ -530,28 +522,23 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
                 <label data-tour="transcription-engine" className="block mt-5">
                     <span className="block text-xs font-medium text-zinc-400 mb-2">Transcription</span>
                     <select
-                        value={transcriptionEngine === 'soniox' ? 'soniox' : `whisper:${whisperModel}`}
+                        value={transcriptionValue(transcriptionEngine, whisperModel)}
                         onChange={(e) => {
-                            const v = e.target.value;
-                            if (v === 'soniox') {
-                                setTranscriptionEngine('soniox');
-                            } else {
-                                setTranscriptionEngine('whisper');
-                                setWhisperModel(v.split(':')[1]);
-                            }
+                            const next = parseTranscriptionValue(e.target.value, whisperModel);
+                            setTranscriptionEngine(next.engine);
+                            setWhisperModel(next.whisperModel);
                         }}
                         className="input-field cursor-pointer"
                     >
-                        <optgroup label="Built-in · runs free on the server">
-                            {WHISPER_MODELS.map((model) => (
-                                <option key={model.value} value={`whisper:${model.value}`}>
-                                    {model.label} - {model.help}
-                                </option>
-                            ))}
-                        </optgroup>
-                        <optgroup label="Soniox · best for mixed-language speech · needs API key">
-                            <option value="soniox">Soniox v5 - best when speakers switch between languages</option>
-                        </optgroup>
+                        {TRANSCRIPTION_GROUPS.map((group) => (
+                            <optgroup key={group.label} label={group.label}>
+                                {group.options.map((opt) => (
+                                    <option key={opt.value} value={opt.value}>
+                                        {opt.label} - {opt.help}
+                                    </option>
+                                ))}
+                            </optgroup>
+                        ))}
                     </select>
                     {transcriptionEngine === 'soniox' && !hasSonioxKey && (
                         <span className="block text-[11px] text-amber-400/90 mt-2">

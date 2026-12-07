@@ -47,7 +47,7 @@ uvicorn app:app --host 0.0.0.0 --port 8000
 
 ### Core Processing Pipeline
 1. **Ingest** - YouTube download (yt-dlp) or local upload
-2. **Transcription** - faster-whisper with word-level timestamps
+2. **Transcription** - word-level timestamps from local Whisper (faster-whisper / MLX), local Cohere Transcribe 2 (MLX on Apple Silicon, transformers elsewhere, CrispASR on Intel Macs), or Soniox (API key)
 3. **Scene Detection** - PySceneDetect for segment boundaries
 4. **AI Analysis** - Gemini identifies 3-15 viral moments (15-60 sec each)
 5. **FFmpeg Extraction** - Precise clip cutting

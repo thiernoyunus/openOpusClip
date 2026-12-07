@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from s3_uploader import upload_job_artifacts, delete_job_files, upload_job_file
 import transcription
-from transcription import WHISPER_MODELS
+from transcription import WHISPER_ALIASES, WHISPER_MODELS
 from gemini_models import DEFAULT_GEMINI_MODEL, get_gemini_model
 import llm
 import chatgpt_auth
@@ -70,6 +70,7 @@ PIPELINE_STAGES = frozenset({
 })
 PIPELINE_FAILURE_CODES = frozenset({
     "input_missing", "download_error", "transcription_error",
+    "disk_full", "model_download_error",
     "provider_missing_credentials", "provider_request_error",
     "provider_invalid_json", "provider_invalid_response",
     "provider_rate_limited", "provider_timeout", "provider_error",
@@ -979,7 +980,7 @@ async def process_endpoint(
 
     # Cast first: a JSON body may send a non-string (int/bool) for the engine.
     transcription_engine = str(transcription_engine or "whisper").strip().lower()
-    if transcription_engine not in {"whisper", "soniox"}:
+    if transcription_engine not in {"whisper", "soniox", "cohere", "cohere-nano"}:
         raise HTTPException(status_code=400, detail="Invalid transcription engine")
 
     soniox_key = request.headers.get("X-Soniox-Key")
@@ -987,12 +988,13 @@ async def process_endpoint(
         raise HTTPException(status_code=400, detail="Missing X-Soniox-Key header")
 
     if transcription_engine == "whisper":
+        whisper_model = WHISPER_ALIASES.get(whisper_model, whisper_model)
         if whisper_model not in WHISPER_MODELS:
             raise HTTPException(status_code=400, detail="Invalid Whisper model")
     else:
-        # Soniox ignores the Whisper model, but main.py's argparse still validates
+        # Soniox/Cohere ignore the Whisper model, but main.py's argparse still validates
         # --whisper-model against its choices — coerce to a valid placeholder so a
-        # junk/legacy value can't make the job exit before Soniox runs.
+        # junk/legacy value can't make the job exit before the engine runs.
         whisper_model = "base"
 
     if not url and not file:
@@ -1035,6 +1037,9 @@ async def process_endpoint(
         # bring-your-own and only lives in this subprocess env, never on disk.
         env["WHISPER_BACKEND"] = "soniox"
         env["SONIOX_API_KEY"] = soniox_key
+    elif transcription_engine in {"cohere", "cohere-nano"}:
+        # Local Cohere Transcribe 2 (open weights, no key).
+        env["WHISPER_BACKEND"] = transcription_engine
 
     if url:
         cmd.extend(["-u", url])

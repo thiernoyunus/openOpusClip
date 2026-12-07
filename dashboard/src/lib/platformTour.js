@@ -191,7 +191,7 @@ const appSteps = [
     popover: {
       title: 'Transcription',
       description:
-        "Before making clips, the app writes out everything said in the video — that's the transcript. Captions and the editor's text come from it. Built-in transcription is free; Soniox is better for mixed-language speech, such as Arabic and English in one video.",
+        "Before making clips, the app writes out everything said in the video — that's the transcript. Captions and the editor's text come from it. Built-in transcription (Whisper or Cohere Transcribe 2) is free and runs on your computer; Soniox is better for mixed-language speech, such as Arabic and English in one video.",
       side: 'bottom',
     },
   },
