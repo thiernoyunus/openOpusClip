@@ -3499,7 +3499,8 @@ if __name__ == '__main__':
             print(f"✂️  Capped {over} returned moment(s) to the {args.num_clips} requested (kept the highest-scoring).")
 
         print(f"🔥 Found {len(clips_data['shorts'])} viral clips!")
-        report_stage("analyze", "done")
+        if not args.skip_analysis:
+            report_stage("analyze", "done")
 
         # Save metadata
         clips_data['transcript'] = transcript # Save full transcript for subtitles

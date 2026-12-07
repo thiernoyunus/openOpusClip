@@ -743,6 +743,7 @@ def _cache_dir(*parts):
 def _crispasr_binary():
     """Path to the pinned CrispASR binary, downloading and verifying it once."""
     import hashlib
+    import shutil
     import tarfile
     import tempfile
 
@@ -764,12 +765,24 @@ def _crispasr_binary():
     try:
         if digest.hexdigest() != CRISPASR_MAC_X64_SHA256:
             raise RuntimeError("CrispASR download failed its checksum; not running it.")
-        with tarfile.open(archive) as tar:
+        # Unpack into a private folder, then move the finished install into
+        # place in one step, so a second job never runs a half-unpacked binary.
+        staging = tempfile.mkdtemp(dir=root, prefix=".unpack-")
+        try:
+            with tarfile.open(archive) as tar:
+                try:
+                    tar.extractall(staging, filter="data")
+                except TypeError:  # Python < 3.11.4 has no extraction filters
+                    tar.extractall(staging)
+            os.chmod(os.path.join(staging, "crispasr-macos-x86_64", "crispasr"), 0o755)
             try:
-                tar.extractall(root, filter="data")
-            except TypeError:  # Python < 3.11.4 has no extraction filters
-                tar.extractall(root)
-        os.chmod(binary, 0o755)
+                os.rename(os.path.join(staging, "crispasr-macos-x86_64"),
+                          os.path.dirname(binary))
+            except OSError:
+                if not os.path.isfile(binary):  # not another job finishing first
+                    raise
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
     finally:
         os.remove(archive)
     return binary
@@ -907,6 +920,24 @@ def _disk_full(name, need, free, where):
     return ModelDownloadError(msg, failure_code="disk_full")
 
 
+def _snapshot_complete(folder, patterns):
+    """True when a cached model folder holds every file we need. An
+    interrupted download leaves the folder behind with files missing, so the
+    folder existing isn't proof the download finished."""
+    import glob
+
+    if not folder or not os.path.isdir(folder):
+        return False
+    def present(*globs):
+        hits = [p for g in globs for p in glob.glob(os.path.join(folder, g))
+                if os.path.isfile(p)]
+        return bool(hits) and all(os.path.getsize(p) > 0 for p in hits)
+
+    if patterns is None:  # MLX repos: a config plus weights
+        return present("config.json") and present("*.safetensors", "*.npz")
+    return all(present(p) for p in patterns)
+
+
 def ensure_model_downloaded(selected, model_size="base"):
     """Download the engine's model files before transcribing, if they aren't
     on disk yet. Prints OPENSHORTS_MODEL_DOWNLOAD markers so the progress
@@ -923,8 +954,9 @@ def ensure_model_downloaded(selected, model_size="base"):
     except ImportError:
         return  # the engine's own loader will report what's missing
     try:
-        snapshot_download(repo, allow_patterns=patterns, local_files_only=True)
-        return  # already downloaded
+        folder = snapshot_download(repo, allow_patterns=patterns, local_files_only=True)
+        if _snapshot_complete(folder, patterns):
+            return  # already downloaded
     except Exception:
         pass
 
@@ -1159,7 +1191,16 @@ def transcribe(video_path, model_size="base", backend=None, strip_words=False,
     selected = resolve_backend(backend)
     # First use: fetch the model here, in the job's own process, so the
     # download shows as its own step and a full disk gives a clear error.
-    ensure_model_downloaded(selected, model)
+    try:
+        ensure_model_downloaded(selected, model)
+    except ModelDownloadError as exc:
+        if selected != "mlx-whisper":
+            raise
+        # MLX is optional: if its model can't be fetched, Faster-Whisper
+        # (its own files, maybe already on disk) still can run the job.
+        print(f"\u26a0\ufe0f  MLX Whisper model unavailable ({exc}); falling back to Faster-Whisper.")
+        selected = "faster-whisper"
+        ensure_model_downloaded(selected, model)
 
     # Fast path: ship the job to the persistent worker when one\'s running.
     # The worker keeps the Whisper model loaded across all callers in this
