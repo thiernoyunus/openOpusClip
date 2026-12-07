@@ -505,7 +505,8 @@ function applyWordMotion(
   gateOpacity: number | null,
   stackEmphasis: boolean,
   key: number,
-  space: { after: number; y: number } = { after: 0, y: 0 }
+  space: { after: number; y: number } = { after: 0, y: 0 },
+  rtl = false
 ): React.ReactNode {
   const padded = space.after > 0 || space.y > 0;
   if (motion == null && gateOpacity == null && !padded) {
@@ -522,7 +523,11 @@ function applyWordMotion(
   }
   // Room for a spoken word that scales up / a thick outline (captionWordSpacing).
   if (padded) {
-    style.marginInlineEnd = space.after;
+    // Physical side from the BLOCK's direction: the wrapper's own dir="auto"
+    // can differ (an English word inside an Arabic line), and the space must
+    // land between this word and the next one in the line's flow.
+    if (rtl) style.marginLeft = space.after;
+    else style.marginRight = space.after;
     style.paddingBlock = space.y;
   }
   return <span key={key} dir="auto" style={style}>{rendered}</span>;
@@ -765,7 +770,13 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
     // once per line in the emoji row below, so the word renders plain here.
     return firstOfSpan[i] && emojiPlacement === "inline" ? `${text} ${word.emoji}` : text;
   });
-  const spacing = captionWordSpacing(template, wordTexts, style, uppercase);
+  const spacing = captionWordSpacing(
+    template,
+    wordTexts,
+    style,
+    uppercase,
+    block.words.map((w) => w.highlight === true)
+  );
 
   // Only the explicit fade preset fades out at the tail. Other Submagic-style
   // choices keep their settled pose until the next caption block replaces them.
@@ -879,7 +890,8 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
             stackEmphasis,
             i,
             // a column stack has no side-by-side neighbours to make room for
-            { after: columnStack ? 0 : spacing.after[i], y: spacing.y }
+            { after: columnStack ? 0 : spacing.after[i], y: spacing.y },
+            blockDir === "rtl"
           );
         })}
         {lineEmojis.length > 0 && (

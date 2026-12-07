@@ -108,7 +108,8 @@ function boxStyle(style: SubtitleStyle): React.CSSProperties {
  * neighbours. The flex gap is the base space; when a template scales the
  * spoken word up (pop, Hormozi, MrBeast...) or draws a thick outline, part of
  * that gap gets painted over. For each pair of neighbours this works out how
- * much is painted over (by whichever of the two grows more) and returns the
+ * much is painted over (by whichever of the two grows more, or both when one
+ * is a highlighted keyword that stays big) and returns the
  * missing px as a margin after the first word. It is the same whichever word
  * is being spoken, so the line never shifts as the highlight moves. All zeros
  * for templates that don't need it.
@@ -120,7 +121,9 @@ export function captionWordSpacing(
   template: CaptionTemplate,
   texts: string[],
   style: SubtitleStyle,
-  uppercase: boolean
+  uppercase: boolean,
+  /** Words that stay big after they're spoken (keyword highlights). */
+  staysBig: boolean[] = []
 ): { after: number[]; y: number } {
   const fs = style.fontSize;
   const scale = template.activeScale ?? 1;
@@ -129,11 +132,14 @@ export function captionWordSpacing(
   const stroke = Math.max(0, style.borderWidth || 0) + (template.spreadPx ?? 0);
   const minSpace = fs * 0.15; // visible space we always want between two words
   const gap = fs * 0.28 * (style.wordSpacing ?? 1);
-  const after = texts.map((_, i) =>
-    i + 1 < texts.length
-      ? Math.max(0, Math.round(Math.max(grow[i], grow[i + 1]) + 2 * stroke + minSpace - gap))
-      : 0
-  );
+  const after = texts.map((_, i) => {
+    if (i + 1 >= texts.length) return 0;
+    // Usually only one of the pair is big at a time. A highlighted keyword
+    // stays big though, so next to one both words can be big at once.
+    const both = staysBig[i] || staysBig[i + 1];
+    const reach = both ? grow[i] + grow[i + 1] : Math.max(grow[i], grow[i + 1]);
+    return Math.max(0, Math.round(reach + 2 * stroke + minSpace - gap));
+  });
   // Rows: the grown word's top/bottom reach into the line above/below.
   const y = Math.max(0, Math.round((((scale - 1) / 2) * fs * 0.8 - fs * 0.12) / 2));
   return { after, y };
@@ -745,7 +751,8 @@ const TikTokBounceWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps
 // typewriter — characters type out per word with a blinking cursor
 const TypewriterWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, wordStartFrame, wordEndFrame, style, fontStack }) => {
   const t = frame - wordStartFrame;
-  if (t < 0) return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 700, opacity: 0, display: "inline-block" }}>{word}</span>;
+  // hidden words keep the cursor's space too, so the line width never changes
+  if (t < 0) return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 700, opacity: 0, display: "inline-block" }}>{word}<span style={{ fontWeight: 400 }}>|</span></span>;
   const dur = Math.max(1, wordEndFrame - wordStartFrame);
   const speed = style.effectParams?.typeSpeed ?? 1;
   // Split by code point so emojis / surrogate pairs aren't sliced in half.
