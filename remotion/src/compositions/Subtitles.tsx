@@ -13,7 +13,7 @@ import type { SubtitleConfig, SubtitleStyle } from "../lib/types";
 import { groupCaptionsIntoBlocks, getActiveWordIndex } from "../lib/captions";
 import { dominantDir } from "../lib/rtl";
 import { getFontStack, captionFontFaces, BUNDLED_CAPTION_FONTS } from "../lib/fonts";
-import { getCaptionTemplate, resolveTemplateId } from "../lib/captionTemplates";
+import { getCaptionTemplate, resolveTemplateId, captionWordSpacing } from "../lib/captionTemplates";
 import { Lottie, type LottieAnimationData } from "@remotion/lottie";
 import { animatedSlug, lottieUrl } from "../lib/animatedEmoji.ts";
 
@@ -504,9 +504,12 @@ function applyWordMotion(
   motion: React.CSSProperties | null,
   gateOpacity: number | null,
   stackEmphasis: boolean,
-  key: number
+  key: number,
+  space: { after: number; y: number } = { after: 0, y: 0 },
+  rtl = false
 ): React.ReactNode {
-  if (motion == null && gateOpacity == null) {
+  const padded = space.after > 0 || space.y > 0;
+  if (motion == null && gateOpacity == null && !padded) {
     return <span key={key} dir="auto" style={{ display: "contents" }}>{rendered}</span>;
   }
   const style: React.CSSProperties = { display: "inline-block" };
@@ -517,6 +520,15 @@ function applyWordMotion(
   if (stackEmphasis) {
     style.flexBasis = "100%";
     style.textAlign = "center";
+  }
+  // Room for a spoken word that scales up / a thick outline (captionWordSpacing).
+  if (padded) {
+    // Physical side from the BLOCK's direction: the wrapper's own dir="auto"
+    // can differ (an English word inside an Arabic line), and the space must
+    // land between this word and the next one in the line's flow.
+    if (rtl) style.marginLeft = space.after;
+    else style.marginRight = space.after;
+    style.paddingBlock = space.y;
   }
   return <span key={key} dir="auto" style={style}>{rendered}</span>;
 }
@@ -746,6 +758,26 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
       .filter(Boolean)
       .join(" ") || undefined;
 
+  // Text as drawn (punctuation stripped unless enabled, inline emoji added).
+  const wordTexts = block.words.map((word, i) => {
+    const text =
+      // Off by default: captions read cleaner without trailing periods and
+      // commas, and that is what people want the moment they turn them on.
+      style.punctuation !== true
+        ? word.text.replace(/[.,!?;:…؟،؛۔]+$/u, "")
+        : word.text;
+    // Inline keeps the emoji baked into the word; above/below are rendered
+    // once per line in the emoji row below, so the word renders plain here.
+    return firstOfSpan[i] && emojiPlacement === "inline" ? `${text} ${word.emoji}` : text;
+  });
+  const spacing = captionWordSpacing(
+    template,
+    wordTexts,
+    style,
+    uppercase,
+    block.words.map((w) => w.highlight === true)
+  );
+
   // Only the explicit fade preset fades out at the tail. Other Submagic-style
   // choices keep their settled pose until the next caption block replaces them.
   const fade = Math.min(FADE_FRAMES, Math.floor((durationFrames - 1) / 2));
@@ -810,16 +842,7 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
           // always wins so its live animation is never overridden.
           const highlighted = word.highlight === true;
           const forceHighlight = highlighted && !isActive && frame >= wordStartFrame;
-          const text =
-            // Off by default: captions read cleaner without trailing periods and
-            // commas, and that is what people want the moment they turn them on.
-            style.punctuation !== true
-              ? word.text.replace(/[.,!?;:…؟،؛۔]+$/u, "")
-              : word.text;
-          // Inline keeps the emoji baked into the word; above/below are rendered
-          // once per line in the emoji row below, so the word renders plain here.
-          const renderedText =
-            firstOfSpan[i] && emojiPlacement === "inline" ? `${text} ${word.emoji}` : text;
+          const renderedText = wordTexts[i];
           const renderedWord = template.renderWord({
             word: renderedText,
             isActive: isActive || forceHighlight,
@@ -860,7 +883,16 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
             i === emphasisIndex &&
             style.verticalStack !== false;
 
-          return applyWordMotion(renderedWord, motion, gate, stackEmphasis, i);
+          return applyWordMotion(
+            renderedWord,
+            motion,
+            gate,
+            stackEmphasis,
+            i,
+            // a column stack has no side-by-side neighbours to make room for
+            { after: columnStack ? 0 : spacing.after[i], y: spacing.y },
+            blockDir === "rtl"
+          );
         })}
         {lineEmojis.length > 0 && (
           <div style={emojiRowStyle(style, emojiPlacement as "above-word" | "below-word")}>
