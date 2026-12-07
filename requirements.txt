@@ -17,7 +17,7 @@ onnxruntime==1.19.2
 numpy==1.26.4
 google-genai==1.75.0
 python-dotenv==1.2.2
-mediapipe==0.10.14
+mediapipe==0.10.21
 boto3==1.43.4
 
 # Auto-installs only on Apple Silicon for fast local transcription;
