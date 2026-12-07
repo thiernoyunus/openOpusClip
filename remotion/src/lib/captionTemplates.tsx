@@ -60,6 +60,15 @@ export interface CaptionTemplate {
    * emphasis-aware 3-line look; everything else uses the generic column stack.
    */
   selfStacks?: boolean;
+  /**
+   * The biggest scale a word reaches when it is spoken (spring overshoot
+   * included). A CSS scale doesn't push its neighbours away, so without room
+   * reserved for it the spoken word grows into the words next to it. See
+   * captionWordSpacing().
+   */
+  activeScale?: number;
+  /** Extra px a word's paint reaches past its box on each side (e.g. a 3D extrusion). */
+  spreadPx?: number;
   renderWord: (args: WordRenderArgs) => React.ReactNode;
 }
 
@@ -94,6 +103,42 @@ function boxStyle(style: SubtitleStyle): React.CSSProperties {
   };
 }
 
+/**
+ * Extra space to put after each word so the spoken word never touches its
+ * neighbours. The flex gap is the base space; when a template scales the
+ * spoken word up (pop, Hormozi, MrBeast...) or draws a thick outline, part of
+ * that gap gets painted over. For each pair of neighbours this works out how
+ * much is painted over (by whichever of the two grows more) and returns the
+ * missing px as a margin after the first word. It is the same whichever word
+ * is being spoken, so the line never shifts as the highlight moves. All zeros
+ * for templates that don't need it.
+ *
+ * Word width is estimated from its length (we can't measure inside a
+ * deterministic render); the estimate leans wide, so it errs on more space.
+ */
+export function captionWordSpacing(
+  template: CaptionTemplate,
+  texts: string[],
+  style: SubtitleStyle,
+  uppercase: boolean
+): { after: number[]; y: number } {
+  const fs = style.fontSize;
+  const scale = template.activeScale ?? 1;
+  const em = (uppercase ? 0.64 : 0.55) + (style.letterSpacing ?? 0);
+  const grow = texts.map((t) => ((scale - 1) / 2) * Array.from(t).length * fs * em);
+  const stroke = Math.max(0, style.borderWidth || 0) + (template.spreadPx ?? 0);
+  const minSpace = fs * 0.15; // visible space we always want between two words
+  const gap = fs * 0.28 * (style.wordSpacing ?? 1);
+  const after = texts.map((_, i) =>
+    i + 1 < texts.length
+      ? Math.max(0, Math.round(Math.max(grow[i], grow[i + 1]) + 2 * stroke + minSpace - gap))
+      : 0
+  );
+  // Rows: the grown word's top/bottom reach into the line above/below.
+  const y = Math.max(0, Math.round((((scale - 1) / 2) * fs * 0.8 - fs * 0.12) / 2));
+  return { after, y };
+}
+
 // --- classic word (none / pop / karaoke / word-highlight) -------------------
 
 const ClassicWord: React.FC<WordRenderArgs & { animation: SubtitleAnimation }> = ({
@@ -109,7 +154,10 @@ const ClassicWord: React.FC<WordRenderArgs & { animation: SubtitleAnimation }> =
 }) => {
   let color = isActive ? style.highlightColor : style.fontColor;
   let transform = "";
-  let extra: React.CSSProperties = {};
+  // Karaoke pads every word (not just the spoken one) so the pill appearing
+  // doesn't push the rest of the line sideways as the highlight moves.
+  let extra: React.CSSProperties =
+    animation === "karaoke" ? { padding: "0 8px", borderRadius: 6 } : {};
   let glow = "";
 
   if (isActive) {
@@ -123,10 +171,9 @@ const ClassicWord: React.FC<WordRenderArgs & { animation: SubtitleAnimation }> =
       transform = `scale(${interpolate(s, [0, 1], [1, 1.2])})`;
     } else if (animation === "karaoke") {
       extra = {
+        ...extra,
         backgroundColor: style.highlightColor,
         color: style.bgColor || "#000000",
-        borderRadius: 6,
-        padding: "0 8px",
       };
       color = extra.color as string;
     } else if (animation === "word-highlight") {
@@ -192,6 +239,7 @@ function classicTemplate(
       ...extra,
     },
     containerStyle: boxStyle,
+    activeScale: animation === "pop" ? 1.24 : 1,
     renderWord: (args) => <ClassicWord {...args} animation={animation} />,
   };
 }
@@ -711,7 +759,8 @@ const TypewriterWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, 
   return (
     <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 700, display: "inline-block", color: isActive ? style.highlightColor : style.fontColor, textShadow: "0 3px 10px rgba(0,0,0,0.5)" }}>
       {chars.slice(0, shown).join("")}
-      {isActive ? <span style={{ opacity: blink ? 1 : 0.15, fontWeight: 400 }}>|</span> : null}
+      {/* cursor always takes its space (hidden when idle) so words don't shift as it moves */}
+      <span style={{ opacity: isActive ? (blink ? 1 : 0.15) : 0, fontWeight: 400 }}>|</span>
     </span>
   );
 };
@@ -838,6 +887,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     uppercase: true,
     grouping: { maxWords: 4, maxChars: 22 },
     defaultStyle: { template: "hormozi", animation: "none", captionAnimation: "pop-in", wordAnimation: "none", emojiAnimation: "bounce-in", fontFamily: "Montserrat", fontSize: 74, fontColor: "#FFFFFF", highlightColor: "#FFE000", borderColor: "#000000", borderWidth: 7, bgColor: "#000000", bgOpacity: 0, letterSpacing: 0.05 },
+    activeScale: 1.2,
     renderWord: (args) => <HormoziWord {...args} />,
   },
   {
@@ -847,6 +897,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     font: "Inter",
     grouping: { maxWords: 4, maxChars: 24 },
     defaultStyle: { template: "tiktok-bounce", animation: "none", captionAnimation: "scale-bounce", wordAnimation: "none", emojiAnimation: "bounce-in-wiggle", fontFamily: "Inter", fontSize: 64, fontColor: "#FFFFFF", highlightColor: "#3DD68C", borderColor: "#000000", borderWidth: 4, bgColor: "#000000", bgOpacity: 0 },
+    activeScale: 1.1,
     renderWord: (args) => <TikTokBounceWord {...args} />,
   },
   {
@@ -867,6 +918,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     uppercase: true,
     grouping: { maxWords: 3, maxChars: 20 },
     defaultStyle: { template: "mrbeast", animation: "none", captionAnimation: "scale-bounce", wordAnimation: "none", emojiAnimation: "bounce-in", fontFamily: "Gabarito", fontSize: 74, fontColor: "#FFFFFF", highlightColor: "#FFE000", borderColor: "#000000", borderWidth: 7, bgColor: "#000000", bgOpacity: 0 },
+    activeScale: 1.32,
     renderWord: (args) => <MrBeastWord {...args} />,
   },
   {
@@ -876,6 +928,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     font: "Inter",
     grouping: { maxWords: 5, maxChars: 30 },
     defaultStyle: { template: "dynamic-minimal", animation: "none", captionAnimation: "fade-in", wordAnimation: "none", emojiAnimation: "scale", fontFamily: "Inter", fontSize: 60, fontColor: "#FFFFFF", highlightColor: "#FFFFFF", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
+    activeScale: 1.07,
     renderWord: (args) => <MinimalWord {...args} />,
   },
   {
@@ -906,6 +959,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     uppercase: true,
     grouping: { maxWords: 3, maxChars: 20 },
     defaultStyle: { template: "glossy-gradient", animation: "none", captionAnimation: "fade-in", wordAnimation: "none", emojiAnimation: "scale", fontFamily: "Montserrat", fontSize: 78, fontColor: "#FFFFFF", highlightColor: "#EAF2FF", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
+    activeScale: 1.06,
     renderWord: (args) => <GlossyGradientWord {...args} />,
   },
   {
@@ -916,6 +970,8 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     uppercase: true,
     grouping: { maxWords: 3, maxChars: 18 },
     defaultStyle: { template: "extrude-3d", animation: "none", captionAnimation: "pop-in", wordAnimation: "none", emojiAnimation: "pop-in", fontFamily: "Anton", fontSize: 84, fontColor: "#FFFFFF", highlightColor: "#FFE45C", borderColor: "#141414", borderWidth: 2, bgColor: "#000000", bgOpacity: 0 },
+    activeScale: 1.09,
+    spreadPx: 8,
     renderWord: (args) => <Extrude3DWord {...args} />,
   },
   {
@@ -945,6 +1001,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     uppercase: true,
     grouping: { maxWords: 3, maxChars: 18 },
     defaultStyle: { template: "zoom-rush", animation: "none", captionAnimation: "zoom-in", wordAnimation: "none", emojiAnimation: "pop-in", fontFamily: "Anton", fontSize: 84, fontColor: "#FFFFFF", highlightColor: "#00E0FF", borderColor: "#0A0A0A", borderWidth: 2, bgColor: "#000000", bgOpacity: 0 },
+    activeScale: 1.07,
     renderWord: (args) => <ZoomRushWord {...args} />,
   },
   {
@@ -954,6 +1011,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     font: "Gabarito",
     grouping: { maxWords: 3, maxChars: 20 },
     defaultStyle: { template: "squash-pop", animation: "none", captionAnimation: "scale-bounce", wordAnimation: "none", emojiAnimation: "bounce-in", fontFamily: "Gabarito", fontSize: 70, fontColor: "#FFFFFF", highlightColor: "#FFD23F", borderColor: "#1B1B1B", borderWidth: 3, bgColor: "#000000", bgOpacity: 0 },
+    activeScale: 1.18,
     renderWord: (args) => <SquashPopWord {...args} />,
   },
   {
@@ -964,6 +1022,8 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     uppercase: true,
     grouping: { maxWords: 3, maxChars: 18 },
     defaultStyle: { template: "chrome-shine", animation: "none", captionAnimation: "fade-in", wordAnimation: "none", emojiAnimation: "scale", fontFamily: "Anton", fontSize: 84, fontColor: "#FFFFFF", highlightColor: "#FFFFFF", borderColor: "#111111", borderWidth: 2, bgColor: "#000000", bgOpacity: 0 },
+    activeScale: 1.08,
+    spreadPx: 1,
     renderWord: (args) => <ChromeShineWord {...args} />,
   },
   {
@@ -1036,6 +1096,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
       bgColor: "#000000",
       bgOpacity: 0,
     },
+    activeScale: 1.14,
     renderWord: (args) => <ParticleWord {...args} />,
   },
   {
@@ -1055,6 +1116,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     font: "Montserrat",
     grouping: { maxWords: 3, maxChars: 20 },
     defaultStyle: { template: "gradient-fill", animation: "none", captionAnimation: "fade-in", wordAnimation: "none", emojiAnimation: "scale", fontFamily: "Montserrat", fontSize: 72, fontColor: "#FFFFFF", highlightColor: "#FF2063", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
+    activeScale: 1.09,
     renderWord: (args) => <GradientFillWord {...args} />,
   },
   {
@@ -1075,6 +1137,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     uppercase: true,
     grouping: { maxWords: 4, maxChars: 22 },
     defaultStyle: { template: "neon-accent", animation: "none", captionAnimation: "fade-in", wordAnimation: "none", emojiAnimation: "pop-in", fontFamily: "Montserrat", fontSize: 64, fontColor: "#FFFFFF", highlightColor: "#53FF01", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
+    activeScale: 1.11,
     renderWord: (args) => <NeonAccentWord {...args} />,
   },
   {
@@ -1084,6 +1147,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     font: "Montserrat",
     grouping: { maxWords: 4, maxChars: 24 },
     defaultStyle: { template: "weight-shift", animation: "none", captionAnimation: "fade-in", wordAnimation: "none", emojiAnimation: "scale", fontFamily: "Montserrat", fontSize: 64, fontColor: "#FFFFFF", highlightColor: "#FFDD00", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
+    activeScale: 1.06,
     renderWord: (args) => <WeightShiftWord {...args} />,
   },
   {
@@ -1093,6 +1157,8 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     font: "Inter",
     grouping: { maxWords: 4, maxChars: 26 },
     defaultStyle: { template: "editorial-emphasis", animation: "none", captionAnimation: "fade-in", wordAnimation: "none", emojiAnimation: "fade-in", fontFamily: "Inter", fontSize: 64, fontColor: "#F5F0D0", highlightColor: "#FFFFFF", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
+    // grows from its left edge only, so it needs double the room on the right
+    activeScale: 1.32,
     renderWord: (args) => <EditorialWord {...args} />,
   },
   {
@@ -1103,6 +1169,8 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     uppercase: true,
     grouping: { maxWords: 3, maxChars: 20 },
     defaultStyle: { template: "emoji-pop", animation: "none", captionAnimation: "pop-in", wordAnimation: "none", emojiAnimation: "bounce-in-wiggle", fontFamily: "Gabarito", fontSize: 64, fontColor: "#FFFFFF", highlightColor: "#FF76FF", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
+    activeScale: 1.16,
+    spreadPx: 2,
     renderWord: (args) => <EmojiPopWord {...args} />,
   },
   {
@@ -1133,6 +1201,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     uppercase: true,
     grouping: { maxWords: 3, maxChars: 20 },
     defaultStyle: { template: "blend-difference", animation: "none", captionAnimation: "fade-in", wordAnimation: "none", emojiAnimation: "scale", fontFamily: "Montserrat", fontSize: 72, fontColor: "#FFFFFF", highlightColor: "#FFFFFF", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
+    activeScale: 1.09,
     renderWord: (args) => <BlendDifferenceWord {...args} />,
   },
   {

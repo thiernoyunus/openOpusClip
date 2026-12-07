@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
     getCaptionTemplate,
     resolveTemplateId,
+    captionWordSpacing,
 } from '@remotion-src/lib/captionTemplates';
 import { getFontStack, captionFontFaces } from '@remotion-src/lib/fonts';
 
@@ -108,6 +109,8 @@ export default function CaptionPreview({ templateId, animate = false, words = SA
     const uppercase = style.uppercase ?? template.uppercase ?? false;
     const containerStyle = template.containerStyle?.(style) ?? {};
 
+    const spacing = captionWordSpacing(template, words, style, uppercase);
+
     // Even per-word timing so the highlight walks the line while animating.
     const wordStart = (i) => i * WORD_SECONDS * FPS;
     const activeIndex = animate
@@ -149,8 +152,12 @@ export default function CaptionPreview({ templateId, animate = false, words = SA
                     ...containerStyle,
                 }}
             >
-                {words.map((word, i) => (
-                    <React.Fragment key={i}>
+                {words.map((word, i) => {
+                    // Same room the export reserves so a growing spoken word
+                    // doesn't run into its neighbours (see captionWordSpacing).
+                    const after = spacing.after[i];
+                    return (
+                    <span key={i} style={after || spacing.y ? { display: 'inline-block', marginInlineEnd: after, paddingBlock: spacing.y } : { display: 'contents' }}>
                         {template.renderWord({
                             word,
                             isActive: i === activeIndex,
@@ -165,8 +172,9 @@ export default function CaptionPreview({ templateId, animate = false, words = SA
                             seed: i * 17 + 3,
                             isEmphasis: i === emphasisIndex,
                         })}
-                    </React.Fragment>
-                ))}
+                    </span>
+                    );
+                })}
             </span>
         </div>
     );
