@@ -2,22 +2,25 @@
 // One <select> value per option: 'whisper:<size>' for Whisper, otherwise the
 // engine id the backend takes as `transcription_engine`.
 
+// Cohere Transcribe 2 Nano is the default: fast, very accurate, free, local.
+export const DEFAULT_ENGINE = 'cohere-nano';
+
 export const TRANSCRIPTION_GROUPS = [
   {
-    label: 'Whisper · built-in · free',
+    label: 'Cohere Transcribe 2 · built-in · free · English, French, German, Italian, Spanish, Portuguese, Greek, Dutch, Polish, Chinese (Mandarin), Japanese, Korean, Vietnamese, Arabic',
     options: [
-      { value: 'whisper:tiny', label: 'Whisper Tiny', help: 'Fastest, lowest accuracy' },
-      { value: 'whisper:base', label: 'Whisper Base', help: 'Fast, the default' },
-      { value: 'whisper:small', label: 'Whisper Small', help: 'Better accuracy, slower' },
-      { value: 'whisper:medium', label: 'Whisper Medium', help: 'Strong accuracy, much slower' },
-      { value: 'whisper:large-v3-turbo', label: 'Whisper Large v3 Turbo', help: 'Best Whisper accuracy, slow' },
+      { value: 'cohere-nano', label: 'Cohere Transcribe 2 Nano', help: 'Fast and very accurate (default)' },
+      { value: 'cohere', label: 'Cohere Transcribe 2', help: 'Most accurate, slower' },
     ],
   },
   {
-    label: 'Cohere Transcribe 2 · built-in · free · 14 languages',
+    label: 'Whisper · built-in · free · 99 languages',
     options: [
-      { value: 'cohere-nano', label: 'Cohere Transcribe 2 Nano', help: 'Fast and very accurate, about 1 GB download on first use' },
-      { value: 'cohere', label: 'Cohere Transcribe 2', help: 'Most accurate, slower, about 4 GB download on first use' },
+      { value: 'whisper:tiny', label: 'Whisper Tiny', help: 'Fastest, lowest accuracy' },
+      { value: 'whisper:base', label: 'Whisper Base', help: 'Fast, basic accuracy' },
+      { value: 'whisper:small', label: 'Whisper Small', help: 'Better accuracy, slower' },
+      { value: 'whisper:medium', label: 'Whisper Medium', help: 'Strong accuracy, much slower' },
+      { value: 'whisper:large-v3-turbo', label: 'Whisper Large v3 Turbo', help: 'Best Whisper accuracy, slow' },
     ],
   },
   {

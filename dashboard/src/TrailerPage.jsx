@@ -15,7 +15,7 @@ import {
 import { getApiUrl } from './config';
 import { getStoredGeminiModel } from './lib/geminiModels';
 import { aiHeaders, hasAiKey } from './lib/aiSettings';
-import { TRANSCRIPTION_GROUPS, transcriptionValue, parseTranscriptionValue } from './lib/transcriptionModels';
+import { TRANSCRIPTION_GROUPS, DEFAULT_ENGINE, transcriptionValue, parseTranscriptionValue } from './lib/transcriptionModels';
 
 // Transcription choices live in lib/transcriptionModels.js (shared with
 // MediaInput). Soniox is only usable with a key saved in Settings on the main
@@ -94,7 +94,7 @@ export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGem
   const [pace, setPace] = useState('standard');
   const [smartPlacement, setSmartPlacement] = useState(false);
   const [whisperModel, setWhisperModel] = useState('base');
-  const [transcriptionEngine, setTranscriptionEngine] = useState('whisper');
+  const [transcriptionEngine, setTranscriptionEngine] = useState(DEFAULT_ENGINE);
   const [acknowledged, setAcknowledged] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 

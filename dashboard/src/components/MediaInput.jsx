@@ -5,7 +5,7 @@ import { CAPTION_TEMPLATES } from '@remotion-src/lib/captionTemplates';
 import { useTourActive } from '../lib/useTourActive.js';
 import { saveDefaultCaptionStyle, loadDefaultCaptionStyle } from './editor/useEditorState';
 import CaptionPreview from './editor/CaptionPreview';
-import { TRANSCRIPTION_GROUPS, transcriptionValue, parseTranscriptionValue } from '../lib/transcriptionModels';
+import { TRANSCRIPTION_GROUPS, DEFAULT_ENGINE, transcriptionValue, parseTranscriptionValue } from '../lib/transcriptionModels';
 
 // Opus-style clip-length buckets. `auto` sends nothing → backend keeps its
 // default 15–60s range and lets Gemini decide.
@@ -103,8 +103,8 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
     const [acknowledged, setAcknowledged] = useState(false);
     const [submitting, setSubmitting] = useState(false);
     const [whisperModel, setWhisperModel] = useState('base');
-    // 'whisper' | 'cohere' | 'cohere-nano' = built-in (free, local) | 'soniox' = cloud API
-    const [transcriptionEngine, setTranscriptionEngine] = useState('whisper');
+    // 'cohere-nano' (default) | 'cohere' | 'whisper' = built-in (free, local) | 'soniox' = cloud API
+    const [transcriptionEngine, setTranscriptionEngine] = useState(DEFAULT_ENGINE);
 
     // Clip controls
     const [clipMode, setClipMode] = useState('ai'); // 'ai' | 'none'
