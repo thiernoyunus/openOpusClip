@@ -3,6 +3,8 @@ ultralytics
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch
 torchvision
+# torchaudio: word-timing alignment for Cohere Transcribe 2 (forced_align).
+torchaudio
 tqdm
 yt-dlp
 faster-whisper==1.2.1
@@ -21,6 +23,12 @@ boto3==1.43.4
 # Auto-installs only on Apple Silicon for fast local transcription;
 # pip skips it on Docker/Linux/Intel (no mlx wheels there), so the build never breaks.
 mlx-whisper; sys_platform == "darwin" and platform_machine == "arm64"
+
+# Cohere Transcribe 2 (full + Nano), run locally from the open weights with
+# word timings. transformers 5.27 is the first release with the model; MLX
+# (mlx-audio) is used on Apple Silicon, PyTorch everywhere else.
+transformers>=5.27,<6
+mlx-audio>=0.6.10; sys_platform == "darwin" and platform_machine == "arm64"
 
 fastapi==0.136.1
 uvicorn==0.46.0

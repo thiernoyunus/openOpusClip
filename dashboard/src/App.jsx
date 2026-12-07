@@ -858,7 +858,7 @@ function App() {
       id: newId,
       title: titleFromPayload(data),
       type: data.type,
-      model: data.whisperModel,
+      model: data.transcriptionEngine && data.transcriptionEngine !== 'whisper' ? data.transcriptionEngine : data.whisperModel,
       thumb: thumbFromPayload(data),
       startedAt: Date.now(),
       src: data.type === 'url' ? data.payload : null,
