@@ -44,6 +44,7 @@ PIPELINE_STAGES = frozenset({
 })
 PIPELINE_FAILURE_CODES = frozenset({
     'input_missing', 'download_error', 'transcription_error',
+    'disk_full', 'model_download_error',
     'provider_missing_credentials', 'provider_request_error',
     'provider_invalid_json', 'provider_invalid_response',
     'provider_rate_limited', 'provider_timeout', 'provider_error',
@@ -3332,10 +3333,10 @@ if __name__ == '__main__':
         print(f"🔊 Transcribing audio ({transcription_model}) with {transcription_provider}...")
         try:
             transcript = transcribe_video(input_video, args.whisper_model)
-        except Exception:
+        except Exception as exc:
             report_failure(
                 'transcribe',
-                'transcription_error',
+                getattr(exc, 'failure_code', 'transcription_error'),
                 transcription_provider,
                 transcription_model,
             )

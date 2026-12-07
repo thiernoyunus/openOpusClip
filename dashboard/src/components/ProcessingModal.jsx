@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { X, ArrowDown, Check, ChevronRight, Loader2, Youtube } from 'lucide-react';
-import { PHASE_LABELS, phaseIndexFromLogs } from '../lib/projectHistory';
+import { stagesFromLogs, friendlyFailureFromLogs } from '../lib/projectHistory';
 
 // Colorize a log line the way Opus does: highlight quoted strings, dim routine
 // lines, green for success/progress, red for errors.
@@ -99,15 +99,11 @@ export default function ProcessingModal({
 
   const done = status === 'complete';
   const failed = status === 'error';
-  const current = phaseIndexFromLogs(logs);
-
-  // done → every stage complete; failed → the reached stage is the one that
-  // broke; running → stages before `current` done, `current` active, rest wait.
-  const stageState = (i) => {
-    if (done) return 'done';
-    if (failed) return i < current ? 'done' : i === current ? 'failed' : 'pending';
-    return i < current ? 'done' : i === current ? 'active' : 'pending';
-  };
+  // Rows follow the backend's stage markers; steps a mode never runs (e.g.
+  // finding moments in the captions tool) show as skipped, not done.
+  const stages = stagesFromLogs(logs, status);
+  const activeStage = stages.find((s) => s.state === 'active');
+  const friendlyFailure = failed ? friendlyFailureFromLogs(logs) : null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-sm p-4" onClick={onClose}>
@@ -136,10 +132,9 @@ export default function ProcessingModal({
         <div className="px-5">
           {/* Friendly stage checklist — the primary, plain-language view. */}
           <ul className="bg-canvas border border-edge rounded-lg p-4 space-y-0.5">
-            {PHASE_LABELS.map((label, i) => {
-              const state = stageState(i);
+            {stages.map(({ key, label, state }) => {
               return (
-                <li key={label} className="flex items-center gap-2.5 py-1">
+                <li key={key} className="flex items-center gap-2.5 py-1">
                   <span className="shrink-0 w-4 h-4 flex items-center justify-center">
                     {state === 'done' && (
                       <span className="w-4 h-4 rounded-full bg-viral flex items-center justify-center">
@@ -153,6 +148,7 @@ export default function ProcessingModal({
                       </span>
                     )}
                     {state === 'pending' && <span className="w-2 h-2 rounded-full border border-edge" />}
+                    {state === 'skipped' && <span className="w-2 h-px bg-edge" />}
                   </span>
                   <span
                     className={
@@ -166,11 +162,19 @@ export default function ProcessingModal({
                     }
                   >
                     {label}
+                    {state === 'skipped' && <span className="text-muted/50"> · skipped</span>}
                   </span>
                 </li>
               );
             })}
           </ul>
+
+          {friendlyFailure && (
+            <div className="mt-4 p-4 rounded-lg border border-amber-500/30 bg-amber-500/10" role="alert">
+              <p className="text-sm text-fg font-medium">Not enough disk space</p>
+              <p className="text-xs text-muted mt-1 leading-relaxed">{friendlyFailure}</p>
+            </div>
+          )}
 
           {failed && youtubeAuthRequired && (
             <div className="mt-4 p-4 rounded-lg border border-amber-500/30 bg-amber-500/10" role="alert">
@@ -225,7 +229,7 @@ export default function ProcessingModal({
                     <span className="w-1.5 h-1.5 rounded-full bg-viral animate-pulse" />
                     {/* Use the monotonic active stage so this agrees with the
                         checklist above rather than the newest raw log line. */}
-                    {(current >= 0 ? PHASE_LABELS[current] : phase) || 'Processing'}…
+                    {(activeStage ? activeStage.label : phase) || 'Processing'}…
                   </div>
                 )}
                 <div ref={endRef} />

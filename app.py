@@ -70,6 +70,7 @@ PIPELINE_STAGES = frozenset({
 })
 PIPELINE_FAILURE_CODES = frozenset({
     "input_missing", "download_error", "transcription_error",
+    "disk_full", "model_download_error",
     "provider_missing_credentials", "provider_request_error",
     "provider_invalid_json", "provider_invalid_response",
     "provider_rate_limited", "provider_timeout", "provider_error",

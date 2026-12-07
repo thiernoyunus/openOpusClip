@@ -83,74 +83,121 @@ export function removeProject(id) {
   return save(getProjects().filter((p) => p.id !== id));
 }
 
-// Derive a human-readable phase from the latest processing logs.
-const PHASES = [
-  { re: /(download|fetch|yt-dlp|ingest)/i, label: 'Downloading video' },
-  { re: /(transcrib|whisper|word-level)/i, label: 'Transcribing audio' },
-  { re: /(scene|pyscenedetect|bound<|segment)/i, label: 'Detecting scenes' },
-  { re: /(gemini|analy|viral|moment|curation)/i, label: 'Analyzing for viral moments' },
-  { re: /(ffmpeg|extract|cut|clip)/i, label: 'Extracting clips' },
-  { re: /(crop|reframe|track|mediapipe|yolo)/i, label: 'Reframing to vertical' },
-  { re: /(subtitle|caption|burn)/i, label: 'Adding subtitles' },
-  { re: /(render|compil|upload|s3)/i, label: 'Finalizing' },
+// Processing checklist, driven by the backend's explicit stage markers
+// (main.py report_stage -> "OPENSHORTS_STAGE:<name>:start|done"). The rows
+// follow the order the pipeline really runs in. Cutting and reframing happen
+// per clip, interleaved, so they share one row. Model download only shows up
+// when transcription.py has to fetch a model ("OPENSHORTS_MODEL_DOWNLOAD").
+const STAGES = [
+  { key: 'download', label: 'Loading video', re: /(download|fetch|yt-dlp|ingest)/i },
+  { key: 'model', label: 'Downloading transcription model (first use only)', optional: true },
+  { key: 'transcribe', label: 'Transcribing audio', re: /(transcrib|whisper|cohere|word-level)/i },
+  { key: 'analyze', label: 'Finding the best moments', re: /(gemini|analy|viral|moment|curation)/i },
+  { key: 'extract', label: 'Cutting and reframing clips', re: /(ffmpeg|extract|cut|clip|crop|reframe|track|mediapipe|yolo|scene)/i },
+  { key: 'finalize', label: 'Finalizing', re: /(subtitle|caption|render|compil|upload|s3|total execution)/i },
 ];
+const STAGE_RE = /OPENSHORTS_STAGE:([a-z]+):(start|done)/i;
+const MODEL_RE = /OPENSHORTS_MODEL_DOWNLOAD:(start|done)/i;
+const DISK_FULL_RE = /^💾\s*(.+)$/u;
 
+function scanLogs(logs) {
+  const started = new Set();
+  const done = new Set();
+  let reframed = 0;
+  let openReframes = 0;
+  let explicit = false;
+  for (const raw of logs || []) {
+    const line = String(raw || '');
+    const m = line.match(STAGE_RE);
+    if (m) {
+      explicit = true;
+      let key = m[1].toLowerCase();
+      const state = m[2].toLowerCase();
+      if (key === 'reframe') {
+        // Reframing runs once per clip inside the cutting step (trailers
+        // reframe once, right after cutting): it keeps that row open.
+        if (state === 'done') {
+          reframed += 1;
+          openReframes = Math.max(0, openReframes - 1);
+        } else {
+          openReframes += 1;
+          started.add('extract');
+        }
+        continue;
+      }
+      (state === 'done' ? done : started).add(key);
+      continue;
+    }
+    const mm = line.match(MODEL_RE);
+    if (mm) {
+      explicit = true;
+      (mm[1].toLowerCase() === 'done' ? done : started).add('model');
+    }
+  }
+  if (openReframes > 0) done.delete('extract');
+  // The model download runs inside the transcribe step (after its start
+  // marker): until it finishes, it is the step in progress.
+  if (started.has('model') && !done.has('model')) started.delete('transcribe');
+  return { started, done, reframed, explicit };
+}
+
+// The rows to show, each with a state: done | active | pending | skipped |
+// failed. `status` is the job status ('complete' | 'error' | anything else).
+export function stagesFromLogs(logs, status) {
+  const { started, done, reframed, explicit } = scanLogs(logs);
+  const rows = STAGES.filter((s) => !s.optional || started.has(s.key)).map((s) => ({ ...s }));
+
+  if (!explicit) {
+    // Old jobs without markers: fall back to keyword matching on log lines.
+    let reached = -1;
+    for (const line of logs || []) {
+      rows.forEach((r, i) => { if (r.re && r.re.test(line || '') && i > reached) reached = i; });
+    }
+    rows.forEach((r, i) => {
+      r.state = status === 'complete' || i < reached ? 'done'
+        : i === reached ? (status === 'error' ? 'failed' : 'active') : 'pending';
+    });
+    return rows;
+  }
+
+  // The furthest row the job has touched.
+  let reached = -1;
+  rows.forEach((r, i) => { if (started.has(r.key) || done.has(r.key)) reached = i; });
+  rows.forEach((r, i) => {
+    const touched = started.has(r.key) || done.has(r.key);
+    if (status === 'complete') r.state = touched ? 'done' : 'skipped';
+    else if (done.has(r.key)) r.state = 'done';
+    else if (i < reached) r.state = touched ? 'done' : 'skipped';
+    else if (i === reached) r.state = status === 'error' ? 'failed' : 'active';
+    else r.state = 'pending';
+  });
+  // Between steps (one finished, the next not started yet): the next row is
+  // the one in progress, or the one that broke.
+  if (status !== 'complete' && reached >= 0 && rows[reached].state === 'done' && rows[reached + 1]) {
+    rows[reached + 1].state = status === 'error' ? 'failed' : 'active';
+  }
+  const clips = rows.find((r) => r.key === 'extract');
+  if (clips && reframed > 0 && clips.state === 'active') {
+    clips.label = `${clips.label} (${reframed} done)`;
+  }
+  return rows;
+}
+
+// A plain-language reason when the job failed for a known cause (today: not
+// enough disk space for a model download), else null.
+export function friendlyFailureFromLogs(logs) {
+  for (let i = (logs || []).length - 1; i >= 0; i--) {
+    const m = String(logs[i] || '').match(DISK_FULL_RE);
+    if (m) return m[1];
+  }
+  return null;
+}
+
+// Short label for the step in progress (project cards, Trailer page).
 export function phaseFromLogs(logs) {
   if (!logs || logs.length === 0) return 'Starting up';
-  const explicit = explicitPhaseIndex(logs);
-  if (explicit !== null) return PHASE_LABELS[Math.min(explicit, PHASE_LABELS.length - 1)] || 'Processing';
-  for (let i = logs.length - 1; i >= 0; i--) {
-    const line = logs[i] || '';
-    const match = PHASES.find((p) => p.re.test(line));
-    if (match) return match.label;
-  }
-  return 'Processing';
-}
-
-// Ordered, friendly stage labels for the processing checklist.
-export const PHASE_LABELS = PHASES.map((p) => p.label);
-
-const EXPLICIT_STAGE_INDEX = {
-  download: 0,
-  transcribe: 1,
-  scenes: 2,
-  analyze: 3,
-  extract: 4,
-  reframe: 5,
-  subtitles: 6,
-  finalize: 7,
-};
-const EXPLICIT_STAGE_RE = /OPENSHORTS_STAGE:([a-z]+):(start|done)/i;
-
-function explicitPhaseIndex(logs) {
-  let reached = -1;
-  let found = false;
-  for (const line of logs || []) {
-    const match = String(line || '').match(EXPLICIT_STAGE_RE);
-    if (!match) continue;
-    const index = EXPLICIT_STAGE_INDEX[match[1].toLowerCase()];
-    if (index === undefined) continue;
-    found = true;
-    reached = Math.max(reached, match[2].toLowerCase() === 'done' ? index + 1 : index);
-  }
-  return found ? Math.min(reached, PHASE_LABELS.length - 1) : null;
-}
-
-// Index of the furthest stage the logs have reached (-1 = not started yet).
-// Uses the MAX matched index, not the newest match: the per-clip pipeline
-// re-logs "Step 1: Detecting scenes…" for every clip during extraction, so a
-// newest-match would make the checklist jump backwards mid-run. Progress is
-// monotonic, so take the highest stage any line has reached.
-export function phaseIndexFromLogs(logs) {
-  if (!logs || logs.length === 0) return -1;
-  const explicit = explicitPhaseIndex(logs);
-  if (explicit !== null) return explicit;
-  let max = -1;
-  for (const line of logs) {
-    const idx = PHASES.findIndex((p) => p.re.test(line || ''));
-    if (idx > max) max = idx;
-  }
-  return max;
+  const active = stagesFromLogs(logs).find((r) => r.state === 'active');
+  return active ? active.label : 'Processing';
 }
 
 // A short, friendly fallback title from the submit payload.

@@ -804,9 +804,12 @@ def _cohere_words_crispasr(backend, video_path):
             check=True,
         )
         out_base = os.path.join(tmp, "out")
+        from huggingface_hub import hf_hub_download
+
+        repo, filename = COHERE_GGUF[backend].split(":", 1)
+        gguf = hf_hub_download(repo, filename)  # cached by ensure_model_downloaded
         proc = subprocess.run(
-            [binary, "--backend", "cohere_v2", "--hf-repo", COHERE_GGUF[backend],
-             "--cache-dir", _cache_dir("models"), "-f", wav, "-l", "auto",
+            [binary, "--backend", "cohere_v2", "-m", gguf, "-f", wav, "-l", "auto",
              "-ojf", "-of", out_base, "-np"],
             capture_output=True, text=True, errors="replace",
         )
@@ -815,6 +818,136 @@ def _cohere_words_crispasr(backend, video_path):
             raise RuntimeError(f"CrispASR failed (exit {proc.returncode}): {tail}")
         with open(out_base + ".json", encoding="utf-8") as f:
             return _crispasr_json_words(json.load(f))
+
+
+# ---------------------------------------------------------------------------
+# First-use model download: shown as its own step, with a disk-space check
+# ---------------------------------------------------------------------------
+
+class ModelDownloadError(RuntimeError):
+    """A model couldn't be downloaded. `failure_code` goes on the job marker."""
+
+    def __init__(self, message, failure_code="model_download_error"):
+        super().__init__(message)
+        self.failure_code = failure_code
+
+
+# Files each runtime loads (skips the Cohere repos' test audio and fp8 scales).
+_COHERE_FILES = ["*.json", "*.jinja", "model.safetensors", "alignment_tokenizer/*"]
+_FASTER_WHISPER_FILES = ["config.json", "preprocessor_config.json", "model.bin",
+                         "tokenizer.json", "vocabulary.*"]
+_MODEL_NAMES = {
+    "cohere": "Cohere Transcribe 2",
+    "cohere-nano": "Cohere Transcribe 2 Nano",
+}
+# Room to leave on top of the model itself (temp audio, the OS, the app).
+_DISK_HEADROOM = 500 * 1024 * 1024
+
+
+def _model_source(selected, model_size):
+    """(repo, allow_patterns or None, friendly name) of the Hugging Face files
+    this engine loads, or None when nothing is downloaded (Soniox)."""
+    if selected in COHERE_MODELS:
+        name = _MODEL_NAMES[selected]
+        if _is_intel_mac():
+            repo, filename = COHERE_GGUF[selected].split(":", 1)
+            return repo, [filename], name
+        return COHERE_MODELS[selected], _COHERE_FILES, name
+    label = f"Whisper {model_size.replace('-', ' ').title().replace('V3', 'v3')}"
+    if selected == "mlx-whisper":
+        return MLX_MODELS[model_size], None, label
+    if selected == "faster-whisper":
+        try:
+            from faster_whisper.utils import _MODELS
+            repo = _MODELS.get(model_size)
+        except Exception:
+            repo = None
+        return (repo, _FASTER_WHISPER_FILES, label) if repo else None
+    return None
+
+
+def _gb(n):
+    return f"{n / 1024 ** 3:.1f} GB" if n >= 1024 ** 3 else f"{max(1, round(n / 1024 ** 2))} MB"
+
+
+def _download_size(repo, patterns):
+    """Bytes the download needs, from the Hub's file list (None if unknown)."""
+    import fnmatch
+
+    try:
+        from huggingface_hub import HfApi
+        info = HfApi().model_info(repo, files_metadata=True)
+    except Exception:
+        return None
+    total = 0
+    for f in info.siblings or []:
+        if patterns and not any(fnmatch.fnmatch(f.rfilename, p) for p in patterns):
+            continue
+        total += f.size or 0
+    return total or None
+
+
+def _free_space(path):
+    import shutil
+
+    while path and not os.path.exists(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    return shutil.disk_usage(path or os.path.expanduser("~")).free
+
+
+def _disk_full(name, need, free, where):
+    msg = (f"Not enough free disk space to download {name}: it needs about "
+           f"{_gb(need)} and only {_gb(free)} is free on the drive that holds "
+           f"{where}. Free up some space, or pick a smaller model such as "
+           f"{' or '.join(n for n in ('Cohere Transcribe 2 Nano', 'Whisper Base', 'Whisper Tiny') if n != name)}.")
+    print(f"💾 {msg}", flush=True)
+    return ModelDownloadError(msg, failure_code="disk_full")
+
+
+def ensure_model_downloaded(selected, model_size="base"):
+    """Download the engine's model files before transcribing, if they aren't
+    on disk yet. Prints OPENSHORTS_MODEL_DOWNLOAD markers so the progress
+    checklist shows a "Downloading transcription model" step only on first
+    use, checks free space first, and turns a full disk into a clear error."""
+    import errno
+
+    src = _model_source(selected, model_size)
+    if src is None:
+        return
+    repo, patterns, name = src
+    try:
+        from huggingface_hub import constants, snapshot_download
+    except ImportError:
+        return  # the engine's own loader will report what's missing
+    try:
+        snapshot_download(repo, allow_patterns=patterns, local_files_only=True)
+        return  # already downloaded
+    except Exception:
+        pass
+
+    cache = constants.HF_HUB_CACHE
+    print("📍 OPENSHORTS_MODEL_DOWNLOAD:start", flush=True)
+    need = _download_size(repo, patterns)
+    free = _free_space(cache)
+    if need and free < need + _DISK_HEADROOM:
+        raise _disk_full(name, need + _DISK_HEADROOM, free, cache)
+    print(f"⬇️  Downloading {name}" + (f" ({_gb(need)})" if need else "")
+          + " — first use only, it stays on this computer.", flush=True)
+    try:
+        snapshot_download(repo, allow_patterns=patterns)
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            raise _disk_full(name, need or 0, _free_space(cache), cache) from exc
+        raise ModelDownloadError(
+            f"Couldn't download {name} ({exc}). Check your internet connection and try again.") from exc
+    except Exception as exc:
+        raise ModelDownloadError(
+            f"Couldn't download {name} ({exc}). Check your internet connection and try again.") from exc
+    print(f"✅ {name} downloaded.", flush=True)
+    print("📍 OPENSHORTS_MODEL_DOWNLOAD:done", flush=True)
 
 
 def _transcribe_cohere(video_path, backend="cohere", strip_words=False, on_segment=None):
@@ -1024,6 +1157,9 @@ def transcribe(video_path, model_size="base", backend=None, strip_words=False,
                on_segment=None):
     model = normalize_model(model_size)
     selected = resolve_backend(backend)
+    # First use: fetch the model here, in the job's own process, so the
+    # download shows as its own step and a full disk gives a clear error.
+    ensure_model_downloaded(selected, model)
 
     # Fast path: ship the job to the persistent worker when one\'s running.
     # The worker keeps the Whisper model loaded across all callers in this
