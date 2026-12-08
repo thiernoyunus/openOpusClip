@@ -337,6 +337,7 @@ def _persist_result(job_id: str) -> None:
             "failure_provider": job.get("failure_provider"),
             "failure_model": job.get("failure_model"),
             "failure_exit_code": job.get("failure_exit_code"),
+            "retry_spec": job.get("retry_spec") if job.get("status") == "failed" else None,
         }
         with open(tmp, 'w') as f:
             json.dump(snapshot, f)
@@ -356,6 +357,28 @@ def _load_persisted_result(job_id: str):
     except Exception:
         return None
     return None
+
+def _job_from_snapshot(snap: dict) -> dict:
+    """Rebuild an in-memory job from its result.json snapshot (after a restart)."""
+    return {
+        "status": snap.get("status", "completed"),
+        "source_type": snap.get("source_type"),
+        "logs": [],
+        "current_stage": None,
+        "last_stage": None,
+        "last_started_stage": None,
+        "failure_stage": snap.get("failure_stage"),
+        "failure_code": snap.get("failure_code"),
+        "failure_provider": snap.get("failure_provider"),
+        "failure_model": snap.get("failure_model"),
+        "failure_exit_code": snap.get("failure_exit_code"),
+        "created_at": snap.get("created_at"),
+        "started_at": snap.get("started_at"),
+        "completed_at": snap.get("completed_at"),
+        "duration_seconds": snap.get("duration_seconds"),
+        "result": snap.get("result"),
+        "retry_spec": snap.get("retry_spec"),
+    }
 
 async def cleanup_jobs():
     """Background task to remove old raw uploads and (optionally) old projects.
@@ -862,6 +885,7 @@ async def run_job(job_id, job_data):
                  jobs[job_id]['duration_seconds'] = jobs[job_id]['completed_at'] - jobs[job_id].get('started_at', jobs[job_id]['completed_at'])
                  _set_job_failure(jobs[job_id], stage='finalize', code='metadata_missing')
                  jobs[job_id]['logs'].append("No metadata file generated.")
+                 _keep_source_for_retry(job_id)
                  _persist_result(job_id)
         else:
             jobs[job_id]['status'] = 'failed'
@@ -869,6 +893,7 @@ async def run_job(job_id, job_data):
             jobs[job_id]['duration_seconds'] = jobs[job_id]['completed_at'] - jobs[job_id].get('started_at', jobs[job_id]['completed_at'])
             _set_job_failure(jobs[job_id], exit_code=returncode)
             jobs[job_id]['logs'].append(f"Process failed with exit code {returncode}")
+            _keep_source_for_retry(job_id)
             _persist_result(job_id)
 
     except Exception as e:
@@ -879,6 +904,7 @@ async def run_job(job_id, job_data):
         jobs[job_id]['duration_seconds'] = jobs[job_id]['completed_at'] - jobs[job_id].get('started_at', jobs[job_id].get('created_at', jobs[job_id]['completed_at']))
         _set_job_failure(jobs[job_id], code='backend_execution_error')
         jobs[job_id]['logs'].append(f"Execution error: {str(e)}")
+        _keep_source_for_retry(job_id)
         _persist_result(job_id)
 
 @app.get("/api/config")
@@ -915,6 +941,111 @@ async def save_mcp_credentials(x_gemini_key: Optional[str] = Header(None, alias=
     except Exception:
         raise HTTPException(status_code=503, detail="Local credential storage is unavailable")
     return {"saved": True}
+
+def _job_env(ai, transcription_engine, soniox_key=None):
+    """Subprocess env for a main.py run: AI key/model, cookies, transcriber."""
+    env = os.environ.copy()
+    llm.settings_to_env(ai, env)  # Override with the key/model from the request
+    if YOUTUBE_COOKIES_FILE:
+        env["YOUTUBE_COOKIES_FILE"] = YOUTUBE_COOKIES_FILE
+    else:
+        env.pop("YOUTUBE_COOKIES_FILE", None)
+    if transcription_engine == "soniox":
+        # transcription.resolve_backend() reads WHISPER_BACKEND; Soniox key is
+        # bring-your-own and only lives in this subprocess env, never on disk.
+        env["WHISPER_BACKEND"] = "soniox"
+        if soniox_key:
+            env["SONIOX_API_KEY"] = soniox_key
+    elif transcription_engine in {"cohere", "cohere-nano"}:
+        # Local Cohere Transcribe 2 (open weights, no key).
+        env["WHISPER_BACKEND"] = transcription_engine
+    return env
+
+
+# --- Retry a failed job from where it stopped --------------------------------
+# main.py writes resume.json into the job folder: the source video it already
+# has on disk and, once transcription is done, the saved transcript. Retry
+# reruns main.py on those, so a failed AI step does not download or
+# transcribe the video again.
+RESUME_FILE = "resume.json"
+
+
+def _read_resume(output_dir: str) -> dict:
+    try:
+        with open(os.path.join(output_dir, RESUME_FILE)) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _inside(root: str, path: str) -> bool:
+    root, path = os.path.abspath(root), os.path.abspath(path)
+    return os.path.commonpath([root, path]) == root
+
+
+def _resume_source(output_dir: str, resume: dict):
+    """The kept source video, only if it still exists inside the job folder."""
+    video = resume.get("input_video")
+    if isinstance(video, str) and _inside(output_dir, video) and os.path.isfile(video):
+        return video
+    return None
+
+
+def _resume_transcript(output_dir: str, resume: dict):
+    name = resume.get("transcript")
+    if not isinstance(name, str) or os.path.basename(name) != name:
+        return None
+    path = os.path.join(output_dir, name)
+    return path if os.path.isfile(path) else None
+
+
+def _retry_point(job_id: str, job: dict):
+    """Which stage Retry would start from, or None if it cannot retry.
+
+    'analyze'    video + transcript kept: only the AI step and later rerun
+    'transcribe' video kept: transcribe again, no download
+    'download'   nothing kept, but the job came from a URL: start over
+    """
+    spec = job.get("retry_spec")
+    if not spec or not _safe_job_id(job_id):
+        return None
+    output_dir = os.path.join(OUTPUT_DIR, job_id)
+    resume = _read_resume(output_dir)
+    if _resume_source(output_dir, resume):
+        return "analyze" if _resume_transcript(output_dir, resume) else "transcribe"
+    if (spec.get("input_args") or [None])[0] == "-u":
+        return "download"
+    return None
+
+
+def _keep_source_for_retry(job_id: str) -> None:
+    """Move a failed job's uploaded video into its folder.
+
+    Raw uploads are pruned after UPLOAD_RETENTION_SECONDS; a failed job's
+    upload is the only copy Retry can use, so it moves next to the job's
+    other files (and resume.json is pointed at it). Best-effort.
+    """
+    job = jobs.get(job_id) or {}
+    upload = (job.get("retry_spec") or {}).get("upload_path")
+    if not upload or not os.path.isfile(upload) or not _inside(UPLOAD_DIR, upload):
+        return
+    output_dir = os.path.join(OUTPUT_DIR, job_id)
+    if not os.path.isdir(output_dir):
+        return
+    dest = os.path.join(output_dir, os.path.basename(upload))
+    try:
+        shutil.move(upload, dest)
+        resume = _read_resume(output_dir)
+        resume["input_video"] = os.path.abspath(dest)
+        resume["input_owned"] = True
+        tmp = os.path.join(output_dir, RESUME_FILE + ".tmp")
+        with open(tmp, "w") as f:
+            json.dump(resume, f)
+        os.replace(tmp, os.path.join(output_dir, RESUME_FILE))
+    except (OSError, ValueError) as e:
+        print(f"⚠️ Could not keep the upload for retry ({job_id}): {e}")
+
 
 @app.post("/api/process")
 async def process_endpoint(
@@ -1026,20 +1157,8 @@ async def process_endpoint(
 
     # Prepare Command
     cmd = [sys.executable, "-u", "main.py"] # -u for unbuffered
-    env = os.environ.copy()
-    llm.settings_to_env(ai, env)  # Override with the key/model from the request
-    if YOUTUBE_COOKIES_FILE:
-        env["YOUTUBE_COOKIES_FILE"] = YOUTUBE_COOKIES_FILE
-    else:
-        env.pop("YOUTUBE_COOKIES_FILE", None)
-    if transcription_engine == "soniox":
-        # transcription.resolve_backend() reads WHISPER_BACKEND; Soniox key is
-        # bring-your-own and only lives in this subprocess env, never on disk.
-        env["WHISPER_BACKEND"] = "soniox"
-        env["SONIOX_API_KEY"] = soniox_key
-    elif transcription_engine in {"cohere", "cohere-nano"}:
-        # Local Cohere Transcribe 2 (open weights, no key).
-        env["WHISPER_BACKEND"] = transcription_engine
+    env = _job_env(ai, transcription_engine, soniox_key)
+    input_path = None
 
     if url:
         cmd.extend(["-u", url])
@@ -1090,6 +1209,16 @@ async def process_endpoint(
 
     print(f"[attestation] job={job_id} ip={attestation['ip']} source={attestation['source']} ack=true")
 
+    # What Retry needs to rebuild this command later with fresh keys. cmd is
+    # [python, -u, main.py, <-u url | -i path>, ...options..., -o dir]. No
+    # secrets here: keys only ever travel in env.
+    retry_spec = {
+        "input_args": cmd[3:5],
+        "option_args": cmd[5:-2],
+        "transcription_engine": transcription_engine,
+        "upload_path": input_path,
+    }
+
     # Enqueue Job
     jobs[job_id] = {
         'status': 'queued',
@@ -1108,6 +1237,7 @@ async def process_endpoint(
         'output_dir': job_output_dir,
         'attestation': attestation,
         'created_at': time.time(),
+        'retry_spec': retry_spec,
     }
 
     await job_queue.put(job_id)
@@ -1122,24 +1252,7 @@ async def get_all_status():
             continue
         snap = _load_persisted_result(job_id)
         if snap is not None:
-            jobs[job_id] = {
-                "status": snap.get("status", "completed"),
-                "source_type": snap.get("source_type"),
-                "logs": [],
-                "current_stage": None,
-                "last_stage": None,
-                "last_started_stage": None,
-                "failure_stage": snap.get("failure_stage"),
-                "failure_code": snap.get("failure_code"),
-                "failure_provider": snap.get("failure_provider"),
-                "failure_model": snap.get("failure_model"),
-                "failure_exit_code": snap.get("failure_exit_code"),
-                "created_at": snap.get("created_at"),
-                "started_at": snap.get("started_at"),
-                "completed_at": snap.get("completed_at"),
-                "duration_seconds": snap.get("duration_seconds"),
-                "result": snap.get("result"),
-            }
+            jobs[job_id] = _job_from_snapshot(snap)
 
     projects = []
     for job_id, job in jobs.items():
@@ -1167,24 +1280,7 @@ async def get_status(job_id: str):
         snap = _load_persisted_result(job_id)
         if snap is None:
             raise HTTPException(status_code=404, detail="Job not found")
-        jobs[job_id] = {
-            "status": snap.get("status", "completed"),
-            "source_type": snap.get("source_type"),
-            "logs": [],
-            "current_stage": None,
-            "last_stage": None,
-            "last_started_stage": None,
-            "failure_stage": snap.get("failure_stage"),
-            "failure_code": snap.get("failure_code"),
-            "failure_provider": snap.get("failure_provider"),
-            "failure_model": snap.get("failure_model"),
-            "failure_exit_code": snap.get("failure_exit_code"),
-            "created_at": snap.get("created_at"),
-            "started_at": snap.get("started_at"),
-            "completed_at": snap.get("completed_at"),
-            "duration_seconds": snap.get("duration_seconds"),
-            "result": snap.get("result"),
-        }
+        jobs[job_id] = _job_from_snapshot(snap)
 
     job = jobs[job_id]
     now = time.time()
@@ -1208,6 +1304,7 @@ async def get_status(job_id: str):
         "failure_provider": job.get("failure_provider"),
         "failure_model": job.get("failure_model"),
         "failure_exit_code": job.get("failure_exit_code"),
+        "retry_from": _retry_point(job_id, job) if job['status'] == 'failed' else None,
     }
 
 def _group_alive(pgid: int) -> bool:
@@ -1624,6 +1721,95 @@ async def _run_more_clips_task(job_id: str, count, ai: "llm.LLMSettings"):
         await loop.run_in_executor(
             None, _more_clips_worker, job_id, count, ai
         )
+
+
+RETRY_STAGE_LABELS = {
+    "analyze": "Retrying from clip detection (reusing the downloaded video and transcript)...",
+    "transcribe": "Retrying from transcription (reusing the downloaded video)...",
+    "download": "Retrying from the start (the video was not downloaded yet)...",
+}
+
+
+@app.post("/api/jobs/{job_id}/retry")
+async def retry_job(job_id: str, request: Request):
+    """Rerun a FAILED job from the stage it reached, with the AI key/model in
+    this request's headers (so a fixed key or a different model applies).
+    Returns 202-style {status: queued}; the frontend polls /api/status."""
+    if not _safe_job_id(job_id):
+        raise HTTPException(status_code=400, detail="Invalid job id")
+    ai = _request_ai(request)
+    output_dir = os.path.join(OUTPUT_DIR, job_id)
+    if not os.path.isdir(output_dir):
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    job = jobs.get(job_id)
+    if job is None:
+        await get_status(job_id)  # rehydrates jobs[job_id] from result.json
+        job = jobs[job_id]
+    if job.get("status") in ("queued", "processing"):
+        raise HTTPException(status_code=409, detail="This project is already processing.")
+    if job.get("status") != "failed":
+        raise HTTPException(status_code=400, detail="Only a failed project can be retried.")
+
+    point = _retry_point(job_id, job)
+    if point is None:
+        raise HTTPException(status_code=400, detail="This project can't be retried: its video is no longer on this computer. Start a new job instead.")
+
+    spec = job["retry_spec"]
+    engine = spec.get("transcription_engine") or "whisper"
+    soniox_key = request.headers.get("X-Soniox-Key")
+    if point != "analyze" and engine == "soniox" and not soniox_key:
+        raise HTTPException(status_code=400, detail="Missing X-Soniox-Key header")
+
+    cmd = [sys.executable, "-u", "main.py"]
+    if point == "download":
+        cmd.extend(spec["input_args"])
+    else:
+        resume = _read_resume(output_dir)
+        cmd.extend(["-i", _resume_source(output_dir, resume)])
+        if resume.get("video_title"):
+            cmd.extend(["--video-title", str(resume["video_title"])])
+        if resume.get("input_owned"):
+            cmd.append("--input-owned")
+        if point == "analyze":
+            cmd.extend(["--transcript-file", _resume_transcript(output_dir, resume)])
+    cmd.extend(spec.get("option_args") or [])
+    cmd.extend(["-o", output_dir])
+
+    # A failed run can leave partial clips and metadata behind; the poller
+    # would show them as results of the new run. Clear them (the kept video,
+    # transcript and resume.json are kept).
+    keep = {os.path.abspath(p) for p in cmd if isinstance(p, str) and _inside(output_dir, p)}
+    for pattern in ("*_metadata.json", "*_clip_*", "result.json", "ai_reply_attempt_*.txt"):
+        for path in glob.glob(os.path.join(output_dir, pattern)):
+            try:
+                if os.path.isfile(path) and os.path.abspath(path) not in keep:
+                    os.remove(path)
+            except OSError:
+                pass
+
+    job.update({
+        "status": "queued",
+        "logs": [RETRY_STAGE_LABELS[point]],
+        "result": None,
+        "current_stage": None,
+        "last_stage": None,
+        "last_started_stage": None,
+        "failure_stage": None,
+        "failure_code": None,
+        "failure_provider": None,
+        "failure_model": None,
+        "failure_exit_code": None,
+        "cmd": cmd,
+        "env": _job_env(ai, engine, soniox_key),
+        "output_dir": output_dir,
+        "created_at": job.get("created_at") or time.time(),
+        "started_at": None,
+        "completed_at": None,
+        "duration_seconds": None,
+    })
+    await job_queue.put(job_id)
+    return {"job_id": job_id, "status": "queued", "retry_from": point}
 
 
 @app.post("/api/jobs/{job_id}/more-clips")
