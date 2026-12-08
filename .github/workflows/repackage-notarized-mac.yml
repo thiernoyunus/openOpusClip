@@ -27,9 +27,18 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      # The repository contains an old gitlink without a .gitmodules entry.
+      # checkout's credential cleanup runs `git submodule foreach` and fails
+      # on that entry, even when submodules were not requested. A GitHub
+      # archive contains the same tracked files without visiting gitlinks.
+      - name: Get source at this workflow's commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == 'thiernoyunus/openOpusClip' ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/archive/${GITHUB_SHA}.tar.gz" -o "$RUNNER_TEMP/source.tar.gz"
+          tar -xzf "$RUNNER_TEMP/source.tar.gz" -C "$GITHUB_WORKSPACE" --strip-components=1
 
       - uses: actions/setup-node@v4
         with:
