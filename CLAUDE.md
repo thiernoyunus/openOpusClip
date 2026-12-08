@@ -79,6 +79,7 @@ uvicorn app:app --host 0.0.0.0 --port 8000
 |--------|-------|---------|
 | POST | `/api/process` | Submit video for processing |
 | GET | `/api/status/{job_id}` | Poll job status and logs |
+| POST | `/api/jobs/{job_id}/retry` | Rerun a failed job from where it stopped (reuses the kept video + transcript via `resume.json`) |
 | POST | `/api/social/post` | Publish/schedule a clip via Zernio |
 | GET | `/api/social/accounts` | List connected social accounts (Zernio) |
 | GET | `/api/social/connect/{platform}` | Get OAuth URL to connect an account |

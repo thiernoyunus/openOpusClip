@@ -2065,9 +2065,123 @@ def filter_excluded_overlaps(shorts, exclude_ranges, overlap_threshold=0.2):
     return kept, dropped
 
 
+class ClipReplyShapeError(ValueError):
+    """The model answered with JSON, but not JSON that holds clips."""
+
+
+_CLIP_LIST_KEYS = ("shorts", "clips", "moments", "viral_moments", "viral_clips", "results", "items", "data")
+
+
+def _looks_like_clip(item):
+    return isinstance(item, dict) and "start" in item and "end" in item
+
+
+def _find_clip_list(value, depth=0):
+    """Return the first list of clip-shaped dicts found in value, or None.
+
+    Models sometimes rename the top-level key ("clips", "moments"), wrap the
+    object one level deeper ({"result": {"shorts": [...]}}), or return the
+    bare list. All of those carry the same information, so accept them.
+    """
+    if depth > 3:
+        return None
+    if isinstance(value, list):
+        if value and all(_looks_like_clip(v) for v in value):
+            return value
+        # A one-element list wrapping the real object: [{"shorts": [...]}]
+        if len(value) == 1 and isinstance(value[0], (dict, list)):
+            return _find_clip_list(value[0], depth + 1)
+        return None
+    if isinstance(value, dict):
+        if _looks_like_clip(value):
+            return [value]
+        for key in _CLIP_LIST_KEYS:
+            if key in value:
+                found = _find_clip_list(value[key], depth + 1)
+                if found is not None:
+                    return found
+        for v in value.values():
+            if isinstance(v, (dict, list)):
+                found = _find_clip_list(v, depth + 1)
+                if found is not None:
+                    return found
+    return None
+
+
+def _decode_first_json(text):
+    """Parse the JSON in a model reply, tolerating code fences, <think> blocks
+    and prose before/after it. Raises json.JSONDecodeError if none parses."""
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL).strip()
+    fence = re.search(r"```(?:json|JSON)?\s*(.*?)```", text, flags=re.DOTALL)
+    if fence:
+        text = fence.group(1).strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as first_error:
+        decoder = json.JSONDecoder()
+        for i, ch in enumerate(text):
+            if ch in "{[":
+                try:
+                    value, _ = decoder.raw_decode(text, i)
+                    return value
+                except json.JSONDecodeError:
+                    continue
+        raise first_error
+
+
+def parse_clip_response(text):
+    """Turn a model reply into {"shorts": [...]} or raise.
+
+    Raises json.JSONDecodeError when there is no JSON at all, and ValueError
+    when the JSON holds no usable clips (ClipReplyShapeError). Clips missing a numeric start/end
+    are dropped rather than failing the whole run.
+    """
+    value = _decode_first_json(text)
+    clips = _find_clip_list(value)
+    if clips is None:
+        shape = type(value).__name__
+        if isinstance(value, dict):
+            shape += " with keys " + ", ".join(sorted(map(str, value.keys()))[:8])
+        raise ClipReplyShapeError(f"no clip list found in the reply (got {shape})")
+    usable = []
+    for clip in clips:
+        try:
+            start, end = float(clip["start"]), float(clip["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if end <= start:
+            continue
+        usable.append({**clip, "start": start, "end": end})
+    if not usable:
+        raise ClipReplyShapeError(f"the reply listed {len(clips)} clip(s) but none had a valid start/end")
+    result = dict(value) if isinstance(value, dict) else {}
+    result["shorts"] = usable
+    return result
+
+
+def _save_raw_reply(debug_dir, attempt, text):
+    """Keep a failed model reply on disk and show its start in the log."""
+    preview = (text or "").strip().replace("\n", " ")
+    print(f"   Raw reply (first 400 chars): {preview[:400]}")
+    if not debug_dir:
+        return
+    try:
+        path = os.path.join(debug_dir, f"ai_reply_attempt_{attempt}.txt")
+        with open(path, "w") as f:
+            f.write(text or "")
+        print(f"   Full raw reply saved to {path}")
+    except OSError as e:
+        print(f"   (Could not save the raw reply: {e})")
+
+
 def get_viral_clips(transcript_result, video_duration, max_retries=3,
-                    min_clip_length=15, max_clip_length=60, moment_prompt=""):
-    """Ask the selected AI model to identify timestamped viral moments."""
+                    min_clip_length=15, max_clip_length=60, moment_prompt="",
+                    debug_dir=None):
+    """Ask the selected AI model to identify timestamped viral moments.
+
+    A reply that is not usable JSON is retried (it is usually a one-off), and
+    each bad reply is saved to debug_dir so the cause can be checked later.
+    """
     provider = VIRAL_ANALYSIS_PROVIDER
     model_name = VIRAL_ANALYSIS_MODEL
     # The request boundary validates the setting; this keeps direct CLI runs
@@ -2134,6 +2248,7 @@ def get_viral_clips(transcript_result, video_duration, max_retries=3,
             latency_ms = int(round((time.perf_counter() - call_started) * 1000))
 
             # --- Cost Calculation ---
+            cost_analysis = None
             try:
                 usage = response.usage_metadata
                 if usage:
@@ -2165,24 +2280,12 @@ def get_viral_clips(transcript_result, video_duration, max_retries=3,
                 cost_analysis = None
             # ------------------------
 
-            # Clean response if it contains markdown code blocks
-            text = response.text.strip()
-            if text.startswith("```json"):
-                text = text[7:]
-            elif text.startswith("```"):
-                text = text[3:]
-            if text.endswith("```"):
-                text = text[:-3]
-            text = text.strip()
-
-            result_json = json.loads(text)
-            if not isinstance(result_json, dict):
-                raise ClipAnalysisError(
-                    "Model returned JSON in an unexpected shape.",
-                    'provider_invalid_response',
-                    provider=provider,
-                    model=model_name,
-                )
+            text = response.text or ""
+            try:
+                result_json = parse_clip_response(text)
+            except (json.JSONDecodeError, ClipReplyShapeError):
+                _save_raw_reply(debug_dir, attempt, text)
+                raise
             if cost_analysis:
                 result_json['cost_analysis'] = cost_analysis
 
@@ -2191,11 +2294,14 @@ def get_viral_clips(transcript_result, video_duration, max_retries=3,
             last_error = e
             last_failure_code = 'provider_invalid_json'
             print(f"❌ AI attempt {attempt}/{max_retries} returned invalid JSON: {e}")
-            break
+        except ClipReplyShapeError as e:
+            last_error = f"Model returned JSON in an unexpected shape: {e}"
+            last_failure_code = 'provider_invalid_response'
+            print(f"❌ AI attempt {attempt}/{max_retries} returned JSON in an unexpected shape: {e}")
         except ClipAnalysisError as e:
             last_error = e
             last_failure_code = e.code
-            print(f"❌ AI attempt {attempt}/{max_retries} returned an invalid response: {e}")
+            print(f"❌ AI attempt {attempt}/{max_retries} failed: {e}")
             break
         except Exception as e:
             last_error = e
@@ -2208,6 +2314,10 @@ def get_viral_clips(transcript_result, video_duration, max_retries=3,
                 wait_seconds = get_gemini_retry_delay(e, fallback_wait)
                 print(f"⏳ AI retry {attempt + 1}/{max_retries} in {wait_seconds}s...")
                 time.sleep(wait_seconds)
+            continue
+        # A malformed reply: ask again right away (same prompt, new sample).
+        if attempt < max_retries:
+            print(f"🔁 Asking the model again ({attempt + 1}/{max_retries})...")
 
     raise ClipAnalysisError(
         "The AI model could not identify clips after retrying. "
@@ -3219,6 +3329,43 @@ def assemble_trailer(input_video, output_dir, video_title, transcript, duration,
     print(f"   ✅ Trailer ready: {final_output}")
     return metadata
 
+RESUME_FILE = "resume.json"
+RESUME_TRANSCRIPT_FILE = "resume_transcript.json"
+
+
+def write_resume_checkpoint(output_dir, **fields):
+    """Record what a failed job can reuse on Retry (see app.py retry_job).
+
+    resume.json lists the source video already on disk and, once
+    transcription finishes, the saved transcript. Best-effort: a checkpoint
+    that cannot be written only means Retry starts further back.
+    """
+    if not output_dir:
+        return
+    path = os.path.join(output_dir, RESUME_FILE)
+    try:
+        data = {}
+        if os.path.isfile(path):
+            with open(path) as f:
+                data = json.load(f)
+        data.update(fields)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except (OSError, ValueError) as e:
+        print(f"⚠️  Could not write resume checkpoint: {e}")
+
+
+def clear_resume_checkpoint(output_dir):
+    """A finished job needs no checkpoint; the transcript lives in metadata."""
+    for name in (RESUME_FILE, RESUME_TRANSCRIPT_FILE):
+        try:
+            os.remove(os.path.join(output_dir, name))
+        except OSError:
+            pass
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="AutoCrop-Vertical with Viral Clip Detection.")
     
@@ -3242,6 +3389,8 @@ if __name__ == '__main__':
 
     parser.add_argument('--transcript-file', type=str, default=None, help="More-clips mode: load the transcript from this JSON file instead of transcribing (requires -i). Skips download + transcription; re-runs viral detection on a completed job's saved transcript.")
     parser.add_argument('--exclude-ranges', type=str, default=None, help="More-clips mode: path to a JSON file holding [[start,end],...] ranges already turned into clips. New moments must not overlap these.")
+    parser.add_argument('--video-title', type=str, default=None, help="Retry mode: name to give the clips instead of deriving it from the -i file name.")
+    parser.add_argument('--input-owned', action='store_true', help="Retry mode: the -i video belongs to this job (an earlier download), so move it into place on success instead of copying.")
     parser.add_argument('--num-clips', type=int, default=None, help="More-clips mode: OPTIONAL cap on how many new moments to request. Default: the AI decides (like the normal pipeline).")
 
     parser.add_argument('--analyze-start', type=int, default=None, help="Analysis-only mode: first frame of the window to reframe (requires -i, --analyze-end, --analysis-out).")
@@ -3297,7 +3446,7 @@ if __name__ == '__main__':
         # artifacts are named from video_title and served over /videos/..., so an
         # unsanitized '?' would truncate the path and 404. The YouTube branch
         # already sanitizes (download_youtube_video); mirror it here.
-        video_title = sanitize_filename(os.path.splitext(os.path.basename(input_video))[0])
+        video_title = sanitize_filename(args.video_title or os.path.splitext(os.path.basename(input_video))[0])
         
         if args.output and not args.skip_analysis:
             # For multi-clip runs, treat --output as an OUTPUT DIRECTORY (create it if needed).
@@ -3316,6 +3465,16 @@ if __name__ == '__main__':
         report_failure('download', 'input_missing', 'filesystem', 'input')
         exit(1)
     report_stage("download", "done")
+    # Owned = the source lives in the job folder (a download, or a retried
+    # job's kept copy), so finishing moves it rather than copying it.
+    source_owned = bool(args.url) or args.input_owned
+    if not args.transcript_file:
+        write_resume_checkpoint(
+            output_dir,
+            input_video=os.path.abspath(input_video),
+            video_title=video_title,
+            input_owned=source_owned,
+        )
 
     # 2. Transcribe (captions need word-level timestamps in BOTH modes).
     #    "More clips" mode instead reuses a completed job's SAVED transcript:
@@ -3325,7 +3484,9 @@ if __name__ == '__main__':
     if args.transcript_file:
         with open(args.transcript_file) as f:
             transcript = json.load(f)
-        print(f"📄 More-clips mode: loaded transcript from {args.transcript_file} (skipped download + transcription).")
+        report_stage("transcribe", "start")
+        print(f"📄 Reusing saved transcript from {args.transcript_file} (skipped transcription).")
+        report_stage("transcribe", "done")
     else:
         report_stage("transcribe", "start")
         transcribe_start = time.monotonic()
@@ -3345,6 +3506,14 @@ if __name__ == '__main__':
               f"lang={transcript.get('language', 'unknown')}, "
               f"elapsed={time.monotonic() - transcribe_start:.2f}s.")
         report_stage("transcribe", "done")
+        try:
+            transcript_path = os.path.join(output_dir, RESUME_TRANSCRIPT_FILE)
+            with open(transcript_path + ".tmp", "w") as f:
+                json.dump(transcript, f)
+            os.replace(transcript_path + ".tmp", transcript_path)
+            write_resume_checkpoint(output_dir, transcript=RESUME_TRANSCRIPT_FILE)
+        except OSError as e:
+            print(f"⚠️  Could not save transcript for retry: {e}")
 
     # Get duration (guard against a corrupt/unreadable video reporting fps 0)
     cap = cv2.VideoCapture(input_video)
@@ -3390,7 +3559,8 @@ if __name__ == '__main__':
 
         # Retain the full original (or clean it up) for the editor's Extend feature.
         report_stage("finalize", "start")
-        retain_or_cleanup_original(input_video, output_dir, bool(args.url), args.keep_original)
+        retain_or_cleanup_original(input_video, output_dir, source_owned, args.keep_original)
+        clear_resume_checkpoint(output_dir)
 
         total_time = time.time() - script_start_time
         print(f"\n⏱️  Total execution time: {total_time:.2f}s")
@@ -3435,6 +3605,7 @@ if __name__ == '__main__':
                 min_clip_length=args.min_clip_length,
                 max_clip_length=args.max_clip_length,
                 moment_prompt=moment_prompt,
+                debug_dir=output_dir,
             )
         except ClipAnalysisError as e:
             report_failure(
@@ -3713,7 +3884,8 @@ if __name__ == '__main__':
 
     report_stage("finalize", "start")
     # Retain the full original (or clean it up) for the editor's Extend feature.
-    retain_or_cleanup_original(input_video, output_dir, bool(args.url), args.keep_original)
+    retain_or_cleanup_original(input_video, output_dir, source_owned, args.keep_original)
+    clear_resume_checkpoint(output_dir)
 
     total_time = time.time() - script_start_time
     print(f"\n⏱️  Total execution time: {total_time:.2f}s")

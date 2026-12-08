@@ -196,6 +196,11 @@ function App() {
   const [youtubeAuthBusy, setYoutubeAuthBusy] = useState(false);
   const [youtubeAuthError, setYoutubeAuthError] = useState(null);
   const [youtubeAuthRequired, setYoutubeAuthRequired] = useState(false);
+  // Stage a failed job can resume from ('analyze' | 'transcribe' | 'download'),
+  // or null when it can't be retried (see /api/jobs/{id}/retry).
+  const [retryFrom, setRetryFrom] = useState(null);
+  const [retryBusy, setRetryBusy] = useState(false);
+  const [retryError, setRetryError] = useState(null);
   const youtubeBridgeAvailable = Boolean(window.openOpusYouTube?.signIn);
   // dashboard, settings, trailer.
   // #trailer is a legacy deep link from when the trailer tool was its own page.
@@ -397,6 +402,7 @@ function App() {
             if (session.activeTab) setActiveTab(session.activeTab);
             setStatus(data.status === 'completed' ? 'complete' : data.status === 'failed' ? 'error' : 'processing');
             setYoutubeAuthRequired(data.status === 'failed' && isYouTubeAuthFailure(data));
+            setRetryFrom(data.status === 'failed' ? (data.retry_from || null) : null);
             const recoveredDone = data.status === 'completed' || data.status === 'failed';
             setProjects(updateProject(session.jobId, {
               durationSeconds: data.duration_seconds ?? (recoveredDone ? fallbackDurationSeconds(session.jobId) : null),
@@ -691,6 +697,7 @@ function App() {
             if (id === jobId) {
               setStatus('error');
               setYoutubeAuthRequired(isYouTubeAuthFailure(data));
+              setRetryFrom(data.retry_from || null);
               setGeneratingMore(false);
               const errorMsg = data.error || (data.logs && data.logs.length > 0 ? data.logs[data.logs.length - 1] : "Process failed");
               setLogs(prev => [...prev, "Error: " + errorMsg]);
@@ -932,6 +939,8 @@ function App() {
       return;
     }
     setYoutubeAuthRequired(false);
+    setRetryFrom(null);
+    setRetryError(null);
     track('process_started', {
       source_category: data.type === 'url' ? 'remote_video' : data.type === 'files' ? 'local_files' : 'local_file',
       operation_category: data.tool || 'clip_generation',
@@ -984,6 +993,45 @@ function App() {
       captureError(e, { area: 'process_start' });
       setLogs(l => [...l, `Error starting job: ${e.message}`]);
       return false;
+    }
+  };
+
+  // Rerun a failed job from where it stopped, with the AI key/model currently
+  // in Settings — so a fixed key or a different model applies to the retry.
+  const handleRetryJob = async (id = jobId) => {
+    if (!id || retryBusy) return;
+    if (!aiReady) {
+      setShowKeyModal(true);
+      return;
+    }
+    setRetryBusy(true);
+    setRetryError(null);
+    try {
+      const headers = { ...aiHeaders(), 'X-Gemini-Key': apiKey, 'X-Gemini-Model': geminiModel };
+      if (sonioxKey) headers['X-Soniox-Key'] = sonioxKey;
+      const res = await fetch(getApiUrl(`/api/jobs/${id}/retry`), { method: 'POST', headers });
+      if (!res.ok) {
+        let detail = 'Could not retry this job.';
+        try { detail = (await res.json()).detail || detail; } catch { /* non-JSON body */ }
+        throw new Error(detail);
+      }
+      const data = await res.json();
+      track('process_retried', { failure_stage: data.retry_from });
+      processingOperations.current.set(id, { type: 'retry', run: `${id}:${Date.now()}` });
+      setProjects(updateProject(id, { status: 'processing', durationSeconds: null, elapsedSeconds: null }));
+      setProcessingJobIds((ids) => (ids.includes(id) ? ids : [...ids, id]));
+      if (id === jobId) {
+        setStatus('processing');
+        setResults(null);
+        setLogs(['Retrying...']);
+        setYoutubeAuthRequired(false);
+        setRetryFrom(null);
+      }
+    } catch (e) {
+      captureError(e, { area: 'process_retry' });
+      setRetryError(e.message || 'Could not retry this job.');
+    } finally {
+      setRetryBusy(false);
     }
   };
 
@@ -1071,6 +1119,7 @@ function App() {
           } else if (data.status === 'failed') {
             setStatus('error');
             setYoutubeAuthRequired(isYouTubeAuthFailure(data));
+            setRetryFrom(data.retry_from || null);
             setProjects(updateProject(p.id, {
               status: 'failed',
               durationSeconds: data.duration_seconds ?? (p.createdAt ? (Date.now() - p.createdAt) / 1000 : null),
@@ -1116,6 +1165,19 @@ function App() {
           durationSeconds: data.duration_seconds ?? p.durationSeconds ?? fallbackDurationSeconds(p.id),
           elapsedSeconds: data.elapsed_seconds ?? p.elapsedSeconds ?? null,
         }));
+      } else if (data.status === 'failed') {
+        // Show the failure (and Retry, when the job can resume) instead of an
+        // empty results grid.
+        setResults(null);
+        setStatus('error');
+        setLogs(data.logs?.length ? data.logs : ['This job failed.']);
+        setYoutubeAuthRequired(isYouTubeAuthFailure(data));
+        setRetryFrom(data.retry_from || null);
+        setRetryError(null);
+        setProcessingMedia(null);
+        setViewingResults(false);
+        setShowProcessingModal(true);
+        setProjects(updateProject(p.id, { status: 'failed' }));
       } else if (data.status === 'processing' || data.status === 'queued') {
         setStatus('processing');
         setLogs(data.logs || []);
@@ -1828,6 +1890,10 @@ function App() {
           youtubeAuthBusy={youtubeAuthBusy}
           youtubeAuthError={youtubeAuthError}
           onYouTubeSignIn={() => handleYouTubeSignIn({ retry: processingMedia?.type === 'url' })}
+          retryFrom={retryFrom}
+          retryBusy={retryBusy}
+          retryError={retryError}
+          onRetry={() => handleRetryJob(jobId)}
           onViewClips={() => { setShowProcessingModal(false); setViewingResults(true); }}
         />
       )}

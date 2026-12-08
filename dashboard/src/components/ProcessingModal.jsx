@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { X, ArrowDown, Check, ChevronRight, Loader2, Youtube } from 'lucide-react';
+import { X, ArrowDown, Check, ChevronRight, Loader2, RotateCcw, Youtube } from 'lucide-react';
 import { stagesFromLogs, friendlyFailureFromLogs } from '../lib/projectHistory';
 
 // Colorize a log line the way Opus does: highlight quoted strings, dim routine
@@ -11,6 +11,22 @@ function logColor(line) {
   if (l.startsWith('fetching') || l.includes('starting') || l.includes('job started')) return 'text-fg';
   return 'text-muted';
 }
+
+// What Retry reuses, by the stage it restarts from (app.py _retry_point).
+const RETRY_COPY = {
+  analyze: {
+    title: 'Retry from finding clips',
+    body: 'The video and transcript are saved, so this skips the download and transcription.',
+  },
+  transcribe: {
+    title: 'Retry from transcription',
+    body: 'The video is saved, so this skips the download.',
+  },
+  download: {
+    title: 'Try again',
+    body: 'The video was not downloaded yet, so this starts from the beginning.',
+  },
+};
 
 export default function ProcessingModal({
   open,
@@ -25,6 +41,10 @@ export default function ProcessingModal({
   youtubeAuthBusy = false,
   youtubeAuthError = null,
   onYouTubeSignIn,
+  retryFrom = null,
+  retryBusy = false,
+  retryError = null,
+  onRetry,
   onViewClips,
 }) {
   const endRef = useRef(null);
@@ -196,6 +216,31 @@ export default function ProcessingModal({
               >
                 {youtubeAuthBusy ? <Loader2 size={15} className="animate-spin" /> : <Youtube size={15} />}
                 {youtubeAuthBusy ? 'YouTube sign-in in progress…' : canRetryYouTube ? 'Sign in & retry' : 'Sign in to YouTube'}
+              </button>
+            </div>
+          )}
+
+          {failed && !youtubeAuthRequired && retryFrom && onRetry && (
+            <div className="mt-4 p-4 rounded-lg border border-edge bg-canvas" role="region" aria-label="Retry">
+              <div className="flex items-start gap-3">
+                <RotateCcw size={18} className="text-fg shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-sm text-fg font-medium">{RETRY_COPY[retryFrom]?.title || 'Try again'}</p>
+                  <p className="text-xs text-muted mt-1 leading-relaxed">
+                    {RETRY_COPY[retryFrom]?.body}{' '}
+                    If the AI step failed, you can change your API key or model in Settings first.
+                  </p>
+                </div>
+              </div>
+              {retryError && <p className="text-xs text-red-400 mt-3" aria-live="polite">{retryError}</p>}
+              <button
+                type="button"
+                onClick={onRetry}
+                disabled={retryBusy}
+                className="mt-3 px-3 py-2 rounded-lg text-sm font-medium bg-fg text-[#18181b] hover:bg-white active:scale-[0.99] transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
+              >
+                {retryBusy ? <Loader2 size={15} className="animate-spin" /> : <RotateCcw size={15} />}
+                {retryBusy ? 'Starting…' : 'Retry'}
               </button>
             </div>
           )}
