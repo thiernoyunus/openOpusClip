@@ -32,7 +32,8 @@ def test_reply_shapes_are_accepted():
 
 
 def test_bad_clips_are_dropped_and_empty_is_an_error():
-    out = main.parse_clip_response(json.dumps({"shorts": [CLIP, {"start": "x", "end": 3}, {"start": 5, "end": 2}]}))
+    bad = [{"start": "x", "end": 3}, {"start": 5, "end": 2}, {"start": 50}, {"start": "NaN", "end": 40}, "junk"]
+    out = main.parse_clip_response(json.dumps({"shorts": [CLIP] + bad}))
     assert len(out["shorts"]) == 1
     for text in ("[]", '{"error": "no"}', '"just a string"'):
         try:

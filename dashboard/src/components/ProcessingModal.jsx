@@ -220,7 +220,7 @@ export default function ProcessingModal({
             </div>
           )}
 
-          {failed && !youtubeAuthRequired && retryFrom && onRetry && (
+          {failed && retryFrom && onRetry && !(youtubeAuthRequired && canRetryYouTube) && (
             <div className="mt-4 p-4 rounded-lg border border-edge bg-canvas" role="region" aria-label="Retry">
               <div className="flex items-start gap-3">
                 <RotateCcw size={18} className="text-fg shrink-0 mt-0.5" />

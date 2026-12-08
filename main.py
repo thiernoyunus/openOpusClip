@@ -1,3 +1,4 @@
+import math
 import time
 import cv2
 import scenedetect
@@ -2086,8 +2087,10 @@ def _find_clip_list(value, depth=0):
     if depth > 3:
         return None
     if isinstance(value, list):
-        if value and all(_looks_like_clip(v) for v in value):
-            return value
+        # Any clip-shaped entry makes this the clip list; parse_clip_response
+        # then drops the entries that lack a usable start/end.
+        if any(_looks_like_clip(v) for v in value):
+            return [v for v in value if isinstance(v, dict)]
         # A one-element list wrapping the real object: [{"shorts": [...]}]
         if len(value) == 1 and isinstance(value[0], (dict, list)):
             return _find_clip_list(value[0], depth + 1)
@@ -2149,7 +2152,7 @@ def parse_clip_response(text):
             start, end = float(clip["start"]), float(clip["end"])
         except (KeyError, TypeError, ValueError):
             continue
-        if end <= start:
+        if not (math.isfinite(start) and math.isfinite(end)) or end <= start:
             continue
         usable.append({**clip, "start": start, "end": end})
     if not usable:

@@ -148,6 +148,9 @@ function App() {
   const [uiScale, setUiScale] = useState(() => Number(localStorage.getItem('ui_scale_v1')) || 1);
   const [showKeyModal, setShowKeyModal] = useState(false);
   const [jobId, setJobId] = useState(null);
+  // Latest open project, for async handlers that finish after a switch.
+  const currentJobIdRef = useRef(null);
+  currentJobIdRef.current = jobId;
   const [status, setStatus] = useState('idle'); // idle, processing, complete, error
   const [results, setResults] = useState(null);
   // Per-clip notes for the open project: already sent to the scheduler,
@@ -1020,7 +1023,7 @@ function App() {
       processingOperations.current.set(id, { type: 'retry', run: `${id}:${Date.now()}` });
       setProjects(updateProject(id, { status: 'processing', durationSeconds: null, elapsedSeconds: null }));
       setProcessingJobIds((ids) => (ids.includes(id) ? ids : [...ids, id]));
-      if (id === jobId) {
+      if (id === currentJobIdRef.current) {
         setStatus('processing');
         setResults(null);
         setLogs(['Retrying...']);
