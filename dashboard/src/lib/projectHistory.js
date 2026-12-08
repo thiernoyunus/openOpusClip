@@ -260,35 +260,175 @@ export async function fetchVideoTitle(data) {
   return null;
 }
 
-// Grab a single frame from a local video File and return a small JPEG dataURL.
-export function captureVideoFrame(file) {
+// Average brightness (0-255) and contrast of what's drawn on `canvas`,
+// read from a tiny copy so it stays cheap.
+function frameStats(source, w, h) {
+  const c = document.createElement('canvas');
+  c.width = 32;
+  c.height = 18;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(source, 0, 0, w, h, 0, 0, 32, 18);
+  const { data } = ctx.getImageData(0, 0, 32, 18);
+  let sum = 0;
+  let sq = 0;
+  const n = data.length / 4;
+  for (let i = 0; i < data.length; i += 4) {
+    const y = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    sum += y;
+    sq += y * y;
+  }
+  const mean = sum / n;
+  return { mean, std: Math.sqrt(Math.max(0, sq / n - mean * mean)) };
+}
+
+// A frame is good enough as a cover when it's neither near-black (fade-in,
+// dark intro) nor one flat colour (title card).
+const GOOD_MEAN = 70;
+const GOOD_STD = 30;
+
+// Grab a cover frame out of a video (a local File, or a URL on this app's
+// server) and return a small JPEG dataURL. Tries a few points through the
+// video and keeps the first bright, detailed one, else the brightest, so
+// uploads don't end up with a black thumbnail from a fade-in.
+export function captureVideoFrame(fileOrUrl) {
   return new Promise((resolve) => {
+    let finished = false;
+    let objectUrl = null;
+    const video = document.createElement('video');
+    const done = (value) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      video.removeAttribute('src');
+      try { video.load(); } catch { /* ignore */ }
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      resolve(value);
+    };
+    const timer = setTimeout(() => done(best?.dataUrl || null), 20000);
+    let best = null;
+    let times = [];
+    let step = 0;
     try {
-      const url = URL.createObjectURL(file);
-      const video = document.createElement('video');
-      video.preload = 'metadata';
+      const src = typeof fileOrUrl === 'string' ? fileOrUrl : (objectUrl = URL.createObjectURL(fileOrUrl));
+      video.preload = 'auto';
       video.muted = true;
-      video.src = url;
-      const cleanup = () => URL.revokeObjectURL(url);
-      video.onloadeddata = () => {
-        try { video.currentTime = Math.min(1, (video.duration || 2) / 2); } catch { /* */ }
+      video.playsInline = true;
+      video.crossOrigin = 'anonymous';
+      video.src = src;
+      video.onloadedmetadata = () => {
+        const d = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 2;
+        times = [0.15, 0.3, 0.45, 0.6, 0.75, 0.05].map((f) => Math.min(d - 0.05, Math.max(0, d * f)));
+        video.currentTime = times[0];
       };
       video.onseeked = () => {
         try {
-          const w = video.videoWidth || 480;
-          const scale = Math.min(1, 480 / w);
-          const canvas = document.createElement('canvas');
-          canvas.width = w * scale;
-          canvas.height = (video.videoHeight || 270) * scale;
-          canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
-          const dataUrl = canvas.toDataURL('image/jpeg', 0.6);
-          cleanup();
-          resolve(dataUrl);
-        } catch { cleanup(); resolve(null); }
+          const vw = video.videoWidth || 480;
+          const vh = video.videoHeight || 270;
+          const { mean, std } = frameStats(video, vw, vh);
+          const score = Math.min(mean, 140) + std;
+          if (!best || score > best.score) {
+            const scale = Math.min(1, 480 / vw);
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.round(vw * scale);
+            canvas.height = Math.round(vh * scale);
+            canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+            best = { score, dataUrl: canvas.toDataURL('image/jpeg', 0.7) };
+          }
+          if (mean >= GOOD_MEAN && std >= GOOD_STD) return done(best.dataUrl);
+        } catch {
+          return done(best?.dataUrl || null);
+        }
+        step += 1;
+        if (step < times.length) video.currentTime = times[step];
+        else done(best?.dataUrl || null);
       };
-      video.onerror = () => { cleanup(); resolve(null); };
+      video.onerror = () => done(best?.dataUrl || null);
     } catch {
-      resolve(null);
+      done(null);
     }
   });
+}
+
+// True when a saved cover image is almost black (old uploads got a frame from
+// the first second, often a fade-in). Resolves false if it can't be read.
+export function isDarkImage(src) {
+  return new Promise((resolve) => {
+    if (!src || !String(src).startsWith('data:')) return resolve(false);
+    const img = new Image();
+    img.onload = () => {
+      try { resolve(frameStats(img, img.naturalWidth, img.naturalHeight).mean < 40); }
+      catch { resolve(false); }
+    };
+    img.onerror = () => resolve(false);
+    img.src = src;
+  });
+}
+
+// How far along a running job is, 0..1, for the thumbnail fill. Each step
+// counts by roughly how long it takes; the step in progress counts half.
+const STAGE_WEIGHT = { download: 1, model: 1, transcribe: 3, analyze: 2, extract: 4, finalize: 0.5 };
+export function progressFromLogs(logs, status) {
+  if (status === 'complete' || status === 'completed') return 1;
+  if (!logs || logs.length === 0) return 0.03;
+  const rows = stagesFromLogs(logs, status);
+  let total = 0;
+  let got = 0;
+  for (const r of rows) {
+    const w = STAGE_WEIGHT[r.key] || 1;
+    total += w;
+    if (r.state === 'done' || r.state === 'skipped') got += w;
+    else if (r.state === 'active') got += w / 2;
+  }
+  return total ? Math.max(0.03, Math.min(0.97, got / total)) : 0.03;
+}
+
+// Drop saved projects the server no longer has (their folder was deleted
+// outside the app). Only trusts a real answer from the server: if it can't be
+// reached, nothing is removed. Projects started in the last two minutes are
+// kept, in case the server hasn't listed them yet. Returns the new list, or
+// null when nothing changed.
+export async function pruneMissingProjects(apiUrl, keepIds = []) {
+  let known;
+  try {
+    const res = await fetch(apiUrl('/api/status/all'));
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!Array.isArray(data?.jobs)) return null;
+    known = new Set(data.jobs.map((j) => j.job_id));
+  } catch {
+    return null;
+  }
+  const keep = new Set(keepIds.filter(Boolean));
+  const now = Date.now();
+  const list = getProjects();
+  const next = list.filter((p) => known.has(p.id) || keep.has(p.id) || (p.createdAt && now - p.createdAt < 120000));
+  if (next.length === list.length) return null;
+  return save(next);
+}
+
+// Give uploaded-video projects a proper cover: when the saved one is missing
+// or nearly black, take a frame from the project's first clip (its wide,
+// un-cropped source) on the server. YouTube projects keep their YouTube cover.
+export async function repairDarkThumbnails(apiUrl, filter = () => true) {
+  let changed = false;
+  for (const p of getProjects()) {
+    if (!filter(p)) continue;
+    if (p.status !== 'complete' && p.status !== 'completed') continue;
+    if (coverFromString(p.src || p.title) && !p.thumb) continue;
+    if (p.thumb && !(await isDarkImage(p.thumb))) continue;
+    try {
+      const res = await fetch(apiUrl(`/api/status/${p.id}`));
+      if (!res.ok) continue;
+      const data = await res.json();
+      const clip = data?.result?.clips?.[0];
+      const src = clip?.source_url || clip?.video_url;
+      if (!src) continue;
+      const thumb = await captureVideoFrame(apiUrl(src));
+      if (thumb && !(await isDarkImage(thumb))) {
+        updateProject(p.id, { thumb });
+        changed = true;
+      }
+    } catch { /* leave this one as it is */ }
+  }
+  return changed ? getProjects() : null;
 }
