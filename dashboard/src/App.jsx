@@ -10,7 +10,8 @@ import TrailerPage from './TrailerPage';
 import ProcessingModal from './components/ProcessingModal';
 import YouTubeAccess from './components/YouTubeAccess';
 import EditorView from './components/editor/EditorView';
-import { getProjects, addProject, updateProject, removeProject, phaseFromLogs, titleFromPayload, thumbFromPayload, coverFromString, fetchVideoTitle, captureVideoFrame, isTrailerProject } from './lib/projectHistory';
+import { getProjects, addProject, updateProject, removeProject, phaseFromLogs, titleFromPayload, thumbFromPayload, coverFromString, fetchVideoTitle, captureVideoFrame, isTrailerProject, progressFromLogs, pruneMissingProjects, repairDarkThumbnails } from './lib/projectHistory';
+import ProjectThumb from './components/ProjectThumb';
 import { getClipList, setClipList, addToClipList } from './lib/clipState';
 import { GEMINI_MODEL_STORAGE_KEY, getStoredGeminiModel } from './lib/geminiModels';
 import { encrypt, decrypt } from './lib/secretBox';
@@ -458,6 +459,21 @@ function App() {
     }
   }, [jobId, status, results, activeTab]);
 
+  // Tidy the Recent projects grid once at start: drop projects whose folder
+  // was deleted outside the app, and give uploads with a black (or no) cover
+  // a real frame from the video.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const pruned = await pruneMissingProjects(getApiUrl);
+      if (cancelled) return;
+      if (pruned) setProjects(pruned);
+      const repaired = await repairDarkThumbnails(getApiUrl, (p) => !isTrailerProject(p));
+      if (!cancelled && repaired) setProjects(repaired);
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
   // Revalidate cards that were marked expired by an older client or a
   // temporary backend restart. A real 404 stays expired; a successful status
   // response restores the card without touching the project files.
@@ -698,6 +714,8 @@ function App() {
           } else {
             setProjects(updateProject(id, {
               elapsedSeconds: data.elapsed_seconds ?? null,
+              progress: progressFromLogs(data.logs, data.status),
+              phase: data.logs?.length ? phaseFromLogs(data.logs) : undefined,
             }));
             nextIds.push(id);
           }
@@ -1147,9 +1165,9 @@ function App() {
     } catch (e) {
       captureError(e, { area: 'project_open' });
       if (e instanceof JobExpiredError) {
-        setProjects(updateProject(p.id, { status: 'expired' }));
+        setProjects(removeProject(p.id));
         setProcessingJobIds((ids) => ids.filter((id) => id !== p.id));
-        alert('Could not find this project on the server. It may have been deleted, or the server restarted before it finished — try processing it again.');
+        alert("This project's files are gone (its folder was deleted, or the server restarted before it finished), so it was removed from Recent projects.");
       } else {
         // Network blip / 500 / etc — not evidence the project is gone, don't
         // mislabel it as expired.
@@ -1163,7 +1181,7 @@ function App() {
     const proc = p.status === 'processing';
     const failed = p.status === 'failed';
     const expired = p.status === 'expired';
-    const phase = isActive ? phaseFromLogs(logs) : 'Processing';
+    const phase = isActive ? phaseFromLogs(logs) : (p.phase || 'Processing');
     const durationLabel = formatJobDuration(
       p.durationSeconds ?? p.elapsedSeconds ?? (proc && p.createdAt ? (Date.now() - p.createdAt) / 1000 : null)
     );
@@ -1194,17 +1212,17 @@ function App() {
     return (
       <div className="text-left group relative">
         <button onClick={() => openProject(p)} className="text-left w-full block">
-        <div className="relative aspect-video rounded-lg overflow-hidden bg-black border border-edge flex items-center justify-center">
-          {cover ? (
-            <img src={cover} alt="" className="absolute inset-0 w-full h-full object-cover" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
-          ) : (
-            <Scissors size={20} className="text-zinc-700" />
-          )}
+        <ProjectThumb
+          cover={cover}
+          processing={proc}
+          progress={isActive ? progressFromLogs(logs, status) : (p.progress ?? 0.03)}
+          fallback={<Scissors size={20} className="text-zinc-700" />}
+        >
           {proc && (
-            <div className="absolute inset-0 bg-black/55 flex items-center justify-center">
-              <span className="flex items-center gap-2 bg-black/60 border border-viral/50 text-viral text-xs px-2.5 py-1.5 rounded-lg">
-                <span className="w-3 h-3 rounded-full border-2 border-viral/30 border-t-viral animate-spin" />
-                {phase}…
+            <div className="absolute left-2 bottom-2 max-w-[calc(100%-1rem)]">
+              <span className="flex items-center gap-2 bg-black/70 border border-viral/50 text-viral text-xs px-2.5 py-1.5 rounded-lg">
+                <span className="w-3 h-3 shrink-0 rounded-full border-2 border-viral/30 border-t-viral animate-spin" />
+                <span className="truncate">{phase}…</span>
               </span>
             </div>
           )}
@@ -1218,7 +1236,7 @@ function App() {
               <span className="flex items-center gap-1.5 text-zinc-300 text-xs"><AlertTriangle size={13} /> Expired</span>
             </div>
           )}
-        </div>
+        </ProjectThumb>
         <div className="mt-2">
           <div className="ph-mask text-xs text-fg truncate group-hover:text-white transition-colors">{p.title}</div>
           <div className="flex items-center justify-between mt-1">

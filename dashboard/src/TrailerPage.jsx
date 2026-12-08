@@ -11,7 +11,11 @@ import {
   coverFromString,
   thumbFromPayload,
   captureVideoFrame,
+  progressFromLogs,
+  pruneMissingProjects,
+  repairDarkThumbnails,
 } from './lib/projectHistory';
+import ProjectThumb from './components/ProjectThumb';
 import { getApiUrl } from './config';
 import { getStoredGeminiModel } from './lib/geminiModels';
 import { aiHeaders, hasAiKey } from './lib/aiSettings';
@@ -168,6 +172,20 @@ export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGem
     };
   }, [status, jobId]);
 
+  // Once at start: drop trailers whose folder was deleted outside the app, and
+  // give uploads with a black (or no) cover a real frame from the video.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const pruned = await pruneMissingProjects(getApiUrl);
+      if (cancelled) return;
+      if (pruned) setProjects(pruned.filter(isTrailerProject));
+      const repaired = await repairDarkThumbnails(getApiUrl, isTrailerProject);
+      if (!cancelled && repaired) setProjects(repaired.filter(isTrailerProject));
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
   // Resume polling for trailer jobs left 'processing' (e.g. the user reloaded or
   // came back to #trailer while one was still running). Without this their
   // "Recent trailers" card stays stuck on "Processing…" and never becomes
@@ -186,7 +204,8 @@ export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGem
         try {
           const res = await fetch(getApiUrl(`/api/status/${id}`));
           if (res.status === 404 || res.status === 410) {
-            updateProject(id, { status: 'expired' });
+            // Gone from the server (folder deleted, or lost in a restart).
+            removeProject(id);
             continue;
           }
           if (!res.ok) continue;
@@ -194,6 +213,7 @@ export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGem
           if (cancelled) return;
           if (data.status === 'completed') updateProject(id, { status: 'completed', clipCount: 1 });
           else if (data.status === 'failed') updateProject(id, { status: 'error' });
+          else updateProject(id, { progress: progressFromLogs(data.logs, data.status), phase: data.logs?.length ? phaseFromLogs(data.logs) : undefined });
         } catch { /* transient — try again next tick */ }
       }
       if (!cancelled) setProjects(getProjects().filter(isTrailerProject));
@@ -622,7 +642,7 @@ export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGem
               const durationLabel = formatJobDuration(
                 p.duration_seconds ?? p.durationSeconds ?? (proc && p.createdAt ? (Date.now() - p.createdAt) / 1000 : null)
               );
-              const phaseLabel = p.id === jobId ? phaseFromLogs(logs) : 'Processing';
+              const phaseLabel = p.id === jobId ? phaseFromLogs(logs) : (p.phase || 'Processing');
               return (
                 <div key={p.id} className="text-left group relative">
                   <button
@@ -630,22 +650,17 @@ export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGem
                     onClick={done ? () => openTrailer(p.id) : undefined}
                     className={`text-left w-full block ${done ? '' : 'cursor-default'}`}
                   >
-                    <div className="relative aspect-video rounded-lg overflow-hidden bg-black border border-edge flex items-center justify-center">
-                      {cover ? (
-                        <img
-                          src={cover}
-                          alt=""
-                          className="absolute inset-0 w-full h-full object-cover"
-                          onError={(e) => { e.currentTarget.style.display = 'none'; }}
-                        />
-                      ) : (
-                        <Film size={20} className="text-zinc-700" />
-                      )}
+                    <ProjectThumb
+                      cover={cover}
+                      processing={proc}
+                      progress={p.id === jobId ? progressFromLogs(logs, status) : (p.progress ?? 0.03)}
+                      fallback={<Film size={20} className="text-zinc-700" />}
+                    >
                       {proc && (
-                        <div className="absolute inset-0 bg-black/55 flex items-center justify-center">
-                          <span className="flex items-center gap-2 bg-black/60 border border-viral/50 text-viral text-xs px-2.5 py-1.5 rounded-lg">
-                            <span className="w-3 h-3 rounded-full border-2 border-viral/30 border-t-viral animate-spin" />
-                            {phaseLabel}…
+                        <div className="absolute left-2 bottom-2 max-w-[calc(100%-1rem)]">
+                          <span className="flex items-center gap-2 bg-black/70 border border-viral/50 text-viral text-xs px-2.5 py-1.5 rounded-lg">
+                            <span className="w-3 h-3 shrink-0 rounded-full border-2 border-viral/30 border-t-viral animate-spin" />
+                            <span className="truncate">{phaseLabel}…</span>
                           </span>
                         </div>
                       )}
@@ -656,7 +671,7 @@ export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGem
                           </span>
                         </div>
                       )}
-                    </div>
+                    </ProjectThumb>
                     <div className="mt-2">
                       <div className="ph-mask text-xs text-fg truncate group-hover:text-white transition-colors">{title}</div>
                       <div className="flex items-center justify-between mt-1">

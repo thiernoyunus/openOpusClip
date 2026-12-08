@@ -8,6 +8,8 @@ import EditorView from './components/editor/EditorView.jsx'
 import ResultCard from './components/ResultCard.jsx'
 import FeedbackModal from './components/FeedbackModal.jsx'
 import { analyticsClient, analyticsRuntime, captureError, initAnalytics, track, trackPageview } from './analytics.js'
+import { getApiUrl } from './config'
+import { removeProject } from './lib/projectHistory'
 
 const buildDevTranscript = (items) => {
   let t = 0;
@@ -118,16 +120,45 @@ function EditorJobLoader({ jobId, clipIndex, onClose }) {
   const [clip, setClip] = useState(null);
   const [error, setError] = useState(null);
   useEffect(() => {
-    fetch(`/api/status/${jobId}`)
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`status ${r.status}`))))
+    fetch(getApiUrl(`/api/status/${jobId}`))
+      .then((r) => {
+        if (r.status === 404 || r.status === 410) {
+          // The project is gone (its folder was deleted): forget its card too.
+          removeProject(jobId);
+          throw Object.assign(new Error('missing'), { missing: true });
+        }
+        return r.ok ? r.json() : Promise.reject(new Error(`status ${r.status}`));
+      })
       .then((d) => {
         const clips = d?.result?.clips || [];
         if (!clips[clipIndex]) throw new Error('clip not found in job');
         setClip(clips[clipIndex]);
       })
-      .catch((e) => setError(e.message));
+      .catch((e) => setError(e));
   }, [jobId, clipIndex]);
-  if (error) return <div style={{ color: '#fff', padding: 24 }}>Failed to load clip: {error}</div>;
+  if (error) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-zinc-950 px-6 text-center text-white">
+        <div className="max-w-sm">
+          <h1 className="text-lg font-semibold">
+            {error.missing ? 'This project is no longer available' : "Couldn't open this project"}
+          </h1>
+          <p className="mt-2 text-sm text-zinc-400">
+            {error.missing
+              ? "Its files were deleted, so there's nothing to open. It's been removed from your recent projects."
+              : `Something went wrong while loading it (${error.message}). Go back and try again.`}
+          </p>
+          <button
+            type="button"
+            onClick={onClose}
+            className="mt-5 rounded-lg bg-primary px-4 py-2 text-sm font-medium"
+          >
+            Back to projects
+          </button>
+        </div>
+      </div>
+    );
+  }
   if (!clip) return <div style={{ color: '#fff', padding: 24 }}>Loading clip…</div>;
   return <EditorView clip={clip} index={clipIndex} jobId={jobId} onClose={onClose} />;
 }
@@ -178,7 +209,7 @@ function Root() {
       <EditorJobLoader
         jobId={editorJob}
         clipIndex={Number(params.get('clip') || 0)}
-        onClose={() => window.location.assign(window.location.pathname)}
+        onClose={() => window.location.assign(window.location.pathname + window.location.hash)}
       />
     );
   }

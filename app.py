@@ -357,6 +357,18 @@ def _load_persisted_result(job_id: str):
         return None
     return None
 
+def _finished_job_folder_gone(job_id: str) -> bool:
+    """True when a finished project's folder was deleted from disk (e.g. by
+    hand in Finder) while the server still remembers it. Forget it then, so
+    the app drops its card instead of opening a project with no files."""
+    job = jobs.get(job_id)
+    if not job or job.get("status") != "completed":
+        return False
+    if os.path.isdir(os.path.join(OUTPUT_DIR, job_id)):
+        return False
+    jobs.pop(job_id, None)
+    return True
+
 async def cleanup_jobs():
     """Background task to remove old raw uploads and (optionally) old projects.
 
@@ -1141,6 +1153,9 @@ async def get_all_status():
                 "result": snap.get("result"),
             }
 
+    for job_id in [j for j in jobs if _safe_job_id(j)]:
+        _finished_job_folder_gone(job_id)
+
     projects = []
     for job_id, job in jobs.items():
         if not _safe_job_id(job_id):
@@ -1159,6 +1174,8 @@ async def get_all_status():
 @app.get("/api/status/{job_id}")
 async def get_status(job_id: str):
     """Return live or persisted job status, including safe failure metadata."""
+    if _safe_job_id(job_id) and _finished_job_folder_gone(job_id):
+        raise HTTPException(status_code=404, detail="Job not found")
     if job_id not in jobs:
         # Projects persist on disk; rehydrate a finished one whose in-memory
         # state was lost (e.g. server restart) so it stays openable, not "expired".
