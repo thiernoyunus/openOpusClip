@@ -1,6 +1,6 @@
 {
   "name": "openopusclip-desktop",
-  "version": "1.0.23",
+  "version": "1.0.24",
   "private": true,
   "main": "main.js",
   "scripts": {
@@ -13,10 +13,11 @@
     "package:arm64": "electron-builder --mac dmg zip --arm64",
     "package:x64": "electron-builder --mac dmg zip --x64",
     "package:both": "electron-builder --mac dmg zip --arm64 --x64",
-    "package:win": "electron-builder --win nsis --x64"
+    "package:win": "electron-builder --win nsis --x64",
+    "test:mac-update": "node --test prune-python-bytecode.test.js check-mac-update-zip.test.js"
   },
   "devDependencies": {
-    "electron": "^43.0.0",
+    "electron": "^44.12.1",
     "electron-builder": "^26.15.3"
   },
   "dependencies": {

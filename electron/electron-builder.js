@@ -35,6 +35,8 @@
 const path = require('node:path');
 const fs = require('node:fs');
 const { execFileSync } = require('node:child_process');
+const prunePythonBytecode = require('./scripts/prune-python-bytecode');
+const checkMacUpdateZip = require('./scripts/check-mac-update-zip');
 
 // Feed electron-builder's BUILT-IN notarization from electron/.env.
 //
@@ -102,6 +104,8 @@ module.exports = {
 
   mac: {
     category: 'public.app-category.video',
+    // The bundled MLX libraries require macOS 14 or later.
+    minimumSystemVersion: '14.0.0',
     // Required for notarization. The entitlements re-allow what Electron needs
     // (JIT, unsigned executable memory) plus the local backend/renderer sockets.
     hardenedRuntime: true,
@@ -286,4 +290,11 @@ module.exports = {
       `  • bundling runtime  platform=${platform} arch=${arch} stage=${path.basename(from)}`
     );
   },
+
+  // The runtime has been copied into the new app at this point; signing has
+  // not started yet. Leave the reusable desktop-stage folders untouched.
+  afterPack: prunePythonBytecode,
+
+  // Check each finished ZIP before electron-builder announces it for publishing.
+  artifactBuildCompleted: checkMacUpdateZip,
 };
