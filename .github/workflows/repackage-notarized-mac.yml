@@ -1,0 +1,242 @@
+name: Repackage notarized Mac app
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version without v (for example 1.0.24); package.json must match'
+        required: true
+        type: string
+      arch:
+        description: 'Mac processor'
+        required: true
+        type: choice
+        options:
+          - arm64
+          - x64
+      sha512:
+        description: 'Expected ZIP SHA-512, 128 hexadecimal characters'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  repackage:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Validate inputs and checkout version
+        id: input
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_ARCH: ${{ inputs.arch }}
+          INPUT_SHA512: ${{ inputs.sha512 }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$INPUT_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo 'Version must be a stable version such as 1.0.24, without v.' >&2
+            exit 1
+          fi
+          if [[ "$INPUT_ARCH" != arm64 && "$INPUT_ARCH" != x64 ]]; then
+            echo 'Processor must be arm64 or x64.' >&2
+            exit 1
+          fi
+          if [[ ! "$INPUT_SHA512" =~ ^[[:xdigit:]]{128}$ ]]; then
+            echo 'SHA-512 must contain exactly 128 hexadecimal characters.' >&2
+            exit 1
+          fi
+          package_version="$(node -p "require('./electron/package.json').version")"
+          if [[ "$package_version" != "$INPUT_VERSION" ]]; then
+            echo 'The checked-out electron/package.json version does not match.' >&2
+            exit 1
+          fi
+          printf 'version=%s\narch=%s\nsha512=%s\n' "$INPUT_VERSION" "$INPUT_ARCH" "$(printf '%s' "$INPUT_SHA512" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Download the exact ZIP from the draft
+        id: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.input.outputs.version }}
+          ARCH: ${{ steps.input.outputs.arch }}
+          EXPECTED_SHA512: ${{ steps.input.outputs.sha512 }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          zip_name="openOpusClip-${VERSION}-${ARCH}.zip"
+          dmg_name="openOpusClip-${VERSION}-${ARCH}.dmg"
+          release_json="$RUNNER_TEMP/mac-release.json"
+          assets_json="$RUNNER_TEMP/mac-assets.json"
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" | jq -s 'add // []' > "$release_json"
+          jq -e --arg tag "$tag" \
+            '([.[] | select(.tag_name == $tag)] | length) == 1 and
+             ([.[] | select(.tag_name == $tag and .draft == true and (.id | type == "number"))] | length) == 1' "$release_json" >/dev/null
+          release_id="$(jq -r --arg tag "$tag" '.[] | select(.tag_name == $tag and .draft == true) | .id' "$release_json")"
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?per_page=100" | jq -s 'add // []' > "$assets_json"
+          jq -e --arg zip "$zip_name" --arg dmg "$dmg_name" \
+            '([.[] | select(.name == $zip and .state == "uploaded")] | length) == 1 and
+             ([.[] | select(.name == $dmg or .name == ($dmg + ".blockmap"))] | length) == 0' "$assets_json" >/dev/null
+          asset_id="$(jq -r --arg zip "$zip_name" '.[] | select(.name == $zip) | .id' "$assets_json")"
+          [[ "$release_id" =~ ^[0-9]+$ && "$asset_id" =~ ^[0-9]+$ ]] || { echo 'Invalid release or asset ID.' >&2; exit 1; }
+          gh api -H 'Accept: application/octet-stream' "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" > "$RUNNER_TEMP/source.zip"
+          actual_sha512="$(shasum -a 512 "$RUNNER_TEMP/source.zip" | awk '{print $1}')"
+          if [[ "$actual_sha512" != "$EXPECTED_SHA512" ]]; then
+            echo 'The downloaded ZIP does not match the expected SHA-512.' >&2
+            exit 1
+          fi
+          printf 'release_id=%s\nasset_id=%s\n' "$release_id" "$asset_id" >> "$GITHUB_OUTPUT"
+
+      - name: Extract and verify the app
+        shell: bash
+        env:
+          VERSION: ${{ steps.input.outputs.version }}
+          ARCH: ${{ steps.input.outputs.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/mac-source"
+          ditto -x -k "$RUNNER_TEMP/source.zip" "$RUNNER_TEMP/mac-source"
+          rm "$RUNNER_TEMP/source.zip"
+          shopt -s nullglob dotglob
+          entries=("$RUNNER_TEMP/mac-source"/*)
+          app="$RUNNER_TEMP/mac-source/openOpusClip.app"
+          [[ ${#entries[@]} == 1 && "${entries[0]}" == "$app" && -d "$app" && ! -L "$app" ]] || { echo 'Unexpected ZIP contents.' >&2; exit 1; }
+          plist="$app/Contents/Info.plist"
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" == com.openopusclip.desktop ]] || { echo 'Wrong app identifier.' >&2; exit 1; }
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" == "$VERSION" ]] || { echo 'Wrong app version.' >&2; exit 1; }
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")" == "$VERSION" ]] || { echo 'Wrong app build version.' >&2; exit 1; }
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")" == openOpusClip ]] || { echo 'Wrong app executable.' >&2; exit 1; }
+          expected_arch="$ARCH"
+          [[ "$ARCH" != x64 ]] || expected_arch=x86_64
+          [[ "$(lipo -archs "$app/Contents/MacOS/openOpusClip")" == "$expected_arch" ]] || { echo 'Wrong app processor.' >&2; exit 1; }
+          codesign --verify --deep --strict --verbose=2 "$app"
+          xcrun stapler validate "$app"
+
+      - name: Install packaging dependencies
+        working-directory: electron
+        run: npm ci
+
+      - name: Build the disk image and its blockmap
+        shell: bash
+        working-directory: electron
+        env:
+          ARCH: ${{ steps.input.outputs.arch }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          set -euo pipefail
+          ./node_modules/.bin/electron-builder --config prepackaged-notarized.config.cjs \
+            --mac dmg "--${ARCH}" --prepackaged "$RUNNER_TEMP/mac-source/openOpusClip.app" \
+            --publish never -c.directories.output="$RUNNER_TEMP/mac-output"
+
+      - name: Verify disk image and save its update information
+        id: verified
+        shell: bash
+        env:
+          VERSION: ${{ steps.input.outputs.version }}
+          ARCH: ${{ steps.input.outputs.arch }}
+        run: |
+          set -euo pipefail
+          dmg_name="openOpusClip-${VERSION}-${ARCH}.dmg"
+          dmg="$RUNNER_TEMP/mac-output/$dmg_name"
+          blockmap="${dmg}.blockmap"
+          app="$RUNNER_TEMP/mac-source/openOpusClip.app"
+          [[ -f "$dmg" && ! -L "$dmg" && -s "$dmg" && -f "$blockmap" && ! -L "$blockmap" && -s "$blockmap" ]] || { echo 'Missing disk image or blockmap.' >&2; exit 1; }
+          [[ -f "$RUNNER_TEMP/mac-output/latest-mac.yml" ]] || { echo 'Missing generated update information.' >&2; exit 1; }
+          mkdir -p "$RUNNER_TEMP/mac-mount" "$RUNNER_TEMP/mac-metadata"
+          hdiutil attach -readonly -nobrowse -mountpoint "$RUNNER_TEMP/mac-mount" "$dmg"
+          trap 'hdiutil detach "$RUNNER_TEMP/mac-mount"' EXIT
+          mounted="$RUNNER_TEMP/mac-mount/openOpusClip.app"
+          [[ -d "$mounted" && ! -L "$mounted" ]] || { echo 'Missing app in disk image.' >&2; exit 1; }
+          codesign --verify --deep --strict --verbose=2 "$mounted"
+          xcrun stapler validate "$mounted"
+          cmp "$app/Contents/Info.plist" "$mounted/Contents/Info.plist"
+          cmp "$app/Contents/MacOS/openOpusClip" "$mounted/Contents/MacOS/openOpusClip"
+          cmp "$app/Contents/_CodeSignature/CodeResources" "$mounted/Contents/_CodeSignature/CodeResources"
+          # Keep this one-processor metadata as a uniquely named run artifact.
+          # It must never replace the shared updater file on the release.
+          node - "$RUNNER_TEMP/mac-output/latest-mac.yml" "$dmg" "$VERSION" <<'NODE'
+          const fs = require('node:fs');
+          const crypto = require('node:crypto');
+          const path = require('node:path');
+          const yaml = require('./electron/node_modules/js-yaml');
+          const [metadataPath, dmg, version] = process.argv.slice(2);
+          const data = yaml.load(fs.readFileSync(metadataPath, 'utf8'));
+          const digest = crypto.createHash('sha512');
+          const stream = fs.createReadStream(dmg);
+          stream.on('data', chunk => digest.update(chunk));
+          stream.on('error', error => { throw error; });
+          stream.on('end', () => {
+            const hash = digest.digest('base64');
+            if (data.version !== version || data.files?.length !== 1 ||
+                data.files[0].url !== path.basename(dmg) || data.files[0].sha512 !== hash ||
+                data.path !== path.basename(dmg) || data.sha512 !== hash ||
+                data.files[0].size !== fs.statSync(dmg).size) {
+              throw new Error('Generated update information does not match the disk image');
+            }
+          });
+          NODE
+          cp "$RUNNER_TEMP/mac-output/latest-mac.yml" "$RUNNER_TEMP/mac-metadata/mac-dmg-${VERSION}-${ARCH}.yml"
+          printf 'dmg_sha512=%s\nblockmap_sha512=%s\n' \
+            "$(shasum -a 512 "$dmg" | awk '{print $1}')" \
+            "$(shasum -a 512 "$blockmap" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+      - name: Save uniquely named update information
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-dmg-metadata-${{ steps.input.outputs.version }}-${{ steps.input.outputs.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mac-metadata/mac-dmg-${{ steps.input.outputs.version }}-${{ steps.input.outputs.arch }}.yml
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload the two verified files to the same draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.input.outputs.version }}
+          ARCH: ${{ steps.input.outputs.arch }}
+          RELEASE_ID: ${{ steps.source.outputs.release_id }}
+          SOURCE_ASSET_ID: ${{ steps.source.outputs.asset_id }}
+          DMG_SHA512: ${{ steps.verified.outputs.dmg_sha512 }}
+          BLOCKMAP_SHA512: ${{ steps.verified.outputs.blockmap_sha512 }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          zip_name="openOpusClip-${VERSION}-${ARCH}.zip"
+          dmg_name="openOpusClip-${VERSION}-${ARCH}.dmg"
+          # Check both files and both destination names before the first upload.
+          for name in "$dmg_name" "${dmg_name}.blockmap"; do
+            file="$RUNNER_TEMP/mac-output/$name"
+            expected_sha512="$DMG_SHA512"
+            [[ "$name" != *.blockmap ]] || expected_sha512="$BLOCKMAP_SHA512"
+            [[ -f "$file" && ! -L "$file" && -s "$file" ]] || { echo 'Missing output file.' >&2; exit 1; }
+            [[ "$(shasum -a 512 "$file" | awk '{print $1}')" == "$expected_sha512" ]] || { echo 'Output file changed after verification.' >&2; exit 1; }
+          done
+          gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" | \
+            jq -e --arg tag "$tag" --argjson id "$RELEASE_ID" '.draft == true and .tag_name == $tag and .id == $id' >/dev/null
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100" | \
+            jq -s -e --arg zip "$zip_name" --arg dmg "$dmg_name" --argjson id "$SOURCE_ASSET_ID" \
+              '(add // []) as $assets | ([$assets[] | select(.name == $zip and .id == $id and .state == "uploaded")] | length) == 1 and ([$assets[] | select(.name == $dmg or .name == ($dmg + ".blockmap"))] | length) == 0' >/dev/null
+          for name in "$dmg_name" "${dmg_name}.blockmap"; do
+            gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" | \
+              jq -e --arg tag "$tag" --argjson id "$RELEASE_ID" '.draft == true and .tag_name == $tag and .id == $id' >/dev/null
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?per_page=100" | \
+              jq -s -e --arg zip "$zip_name" --arg name "$name" --argjson id "$SOURCE_ASSET_ID" \
+                '(add // []) as $assets | ([$assets[] | select(.name == $zip and .id == $id and .state == "uploaded")] | length) == 1 and ([$assets[] | select(.name == $name)] | length) == 0' >/dev/null
+            file="$RUNNER_TEMP/mac-output/$name"
+            [[ -f "$file" && ! -L "$file" && -s "$file" ]] || { echo 'Missing output file.' >&2; exit 1; }
+            expected_sha512="$DMG_SHA512"
+            [[ "$name" != *.blockmap ]] || expected_sha512="$BLOCKMAP_SHA512"
+            [[ "$(shasum -a 512 "$file" | awk '{print $1}')" == "$expected_sha512" ]] || { echo 'Output file changed after verification.' >&2; exit 1; }
+            gh api --method POST -H 'Content-Type: application/octet-stream' --input "$file" \
+              "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=${name}" >/dev/null
+          done
