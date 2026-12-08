@@ -144,6 +144,23 @@ def test_failed_upload_is_kept_and_retry_reuses_transcript():
     _with_output_dir(run)
 
 
+def test_retry_spec_survives_project_list_rehydration():
+    def run(out, _up):
+        job_id = "t-retry-rehydrate"
+        os.makedirs(os.path.join(out, job_id))
+        spec = {"input_args": ["-u", "https://x"], "option_args": []}
+        app.jobs[job_id] = {"status": "failed", "result": None, "retry_spec": spec}
+        try:
+            app._persist_result(job_id)
+            app.jobs.pop(job_id)
+            asyncio.run(app.get_all_status())
+            assert app.jobs[job_id]["retry_spec"] == spec
+            assert app._retry_point(job_id, app.jobs[job_id]) == "download"
+        finally:
+            app.jobs.pop(job_id, None)
+    _with_output_dir(run)
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):

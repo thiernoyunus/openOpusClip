@@ -358,6 +358,28 @@ def _load_persisted_result(job_id: str):
         return None
     return None
 
+def _job_from_snapshot(snap: dict) -> dict:
+    """Rebuild an in-memory job from its result.json snapshot (after a restart)."""
+    return {
+        "status": snap.get("status", "completed"),
+        "source_type": snap.get("source_type"),
+        "logs": [],
+        "current_stage": None,
+        "last_stage": None,
+        "last_started_stage": None,
+        "failure_stage": snap.get("failure_stage"),
+        "failure_code": snap.get("failure_code"),
+        "failure_provider": snap.get("failure_provider"),
+        "failure_model": snap.get("failure_model"),
+        "failure_exit_code": snap.get("failure_exit_code"),
+        "created_at": snap.get("created_at"),
+        "started_at": snap.get("started_at"),
+        "completed_at": snap.get("completed_at"),
+        "duration_seconds": snap.get("duration_seconds"),
+        "result": snap.get("result"),
+        "retry_spec": snap.get("retry_spec"),
+    }
+
 async def cleanup_jobs():
     """Background task to remove old raw uploads and (optionally) old projects.
 
@@ -1230,24 +1252,7 @@ async def get_all_status():
             continue
         snap = _load_persisted_result(job_id)
         if snap is not None:
-            jobs[job_id] = {
-                "status": snap.get("status", "completed"),
-                "source_type": snap.get("source_type"),
-                "logs": [],
-                "current_stage": None,
-                "last_stage": None,
-                "last_started_stage": None,
-                "failure_stage": snap.get("failure_stage"),
-                "failure_code": snap.get("failure_code"),
-                "failure_provider": snap.get("failure_provider"),
-                "failure_model": snap.get("failure_model"),
-                "failure_exit_code": snap.get("failure_exit_code"),
-                "created_at": snap.get("created_at"),
-                "started_at": snap.get("started_at"),
-                "completed_at": snap.get("completed_at"),
-                "duration_seconds": snap.get("duration_seconds"),
-                "result": snap.get("result"),
-            }
+            jobs[job_id] = _job_from_snapshot(snap)
 
     projects = []
     for job_id, job in jobs.items():
@@ -1275,25 +1280,7 @@ async def get_status(job_id: str):
         snap = _load_persisted_result(job_id)
         if snap is None:
             raise HTTPException(status_code=404, detail="Job not found")
-        jobs[job_id] = {
-            "status": snap.get("status", "completed"),
-            "source_type": snap.get("source_type"),
-            "logs": [],
-            "current_stage": None,
-            "last_stage": None,
-            "last_started_stage": None,
-            "failure_stage": snap.get("failure_stage"),
-            "failure_code": snap.get("failure_code"),
-            "failure_provider": snap.get("failure_provider"),
-            "failure_model": snap.get("failure_model"),
-            "failure_exit_code": snap.get("failure_exit_code"),
-            "created_at": snap.get("created_at"),
-            "started_at": snap.get("started_at"),
-            "completed_at": snap.get("completed_at"),
-            "duration_seconds": snap.get("duration_seconds"),
-            "result": snap.get("result"),
-            "retry_spec": snap.get("retry_spec"),
-        }
+        jobs[job_id] = _job_from_snapshot(snap)
 
     job = jobs[job_id]
     now = time.time()
