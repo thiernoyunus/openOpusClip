@@ -136,7 +136,21 @@ jobs:
           [[ "$(lipo -archs "$app/Contents/MacOS/openOpusClip")" == "$expected_arch" ]] || { echo 'Wrong app processor.' >&2; exit 1; }
           requirement='=anchor apple generic and identifier "com.openopusclip.desktop" and certificate leaf[subject.OU] = "257JN3YM2Y" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
           codesign --verify --deep --strict --verbose=2 --test-requirement "$requirement" "$app"
-          xcrun stapler staple "$app"
+          # The file can arrive while Apple is still processing it. Start the
+          # remote work immediately and wait for the ticket without copying
+          # another large archive onto the developer's Mac.
+          ticket_ready=false
+          for ((attempt=1; attempt<=90; attempt++)); do
+            if xcrun stapler staple "$app"; then
+              ticket_ready=true
+              break
+            fi
+            if [[ "$attempt" -lt 90 ]]; then
+              echo "Apple's ticket is not ready yet (attempt $attempt); checking again shortly."
+              sleep 30
+            fi
+          done
+          [[ "$ticket_ready" == true ]] || { echo 'Apple did not provide a notarization ticket.' >&2; exit 1; }
           xcrun stapler validate "$app"
           codesign --verify --deep --strict --verbose=2 --test-requirement "$requirement" "$app"
           update_config="$app/Contents/Resources/app-update.yml"
