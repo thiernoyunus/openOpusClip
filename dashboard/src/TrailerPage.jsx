@@ -98,7 +98,6 @@ export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGem
   const [smartPlacement, setSmartPlacement] = useState(false);
   const [whisperModel, setWhisperModel] = useState('base');
   const [transcriptionEngine, setTranscriptionEngine] = useState(DEFAULT_ENGINE);
-  const [acknowledged, setAcknowledged] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const [jobId, setJobId] = useState(null);
@@ -225,7 +224,7 @@ export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGem
       onGoToSettings?.();
       return;
     }
-    if (!acknowledged || sonioxBlocked || submitting) return;
+    if (sonioxBlocked || submitting) return;
     if (mode === 'url' && !url) return;
     if (mode === 'file' && !file) return;
 
@@ -365,7 +364,7 @@ export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGem
   const hasInput = mode === 'url' ? url.trim().length > 0 : !!file;
   const phase = phaseFromLogs(logs);
   const submitDisabled =
-    !acknowledged || sonioxBlocked || submitting || (mode === 'url' && !url) || (mode === 'file' && !file);
+    sonioxBlocked || submitting || (mode === 'url' && !url) || (mode === 'file' && !file);
 
   return (
     <>
@@ -567,29 +566,6 @@ export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGem
                   Add your Soniox API key in Settings (main app) to use this engine.
                 </span>
               )}
-            </label>
-
-            <label className="flex items-start gap-2 mt-5 text-xs text-zinc-400 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={acknowledged}
-                onChange={(e) => setAcknowledged(e.target.checked)}
-                className="mt-0.5 accent-primary cursor-pointer"
-              />
-              <span>
-                I confirm I own this content or have the rights to process it. I am responsible for any
-                content I submit. See our{' '}
-                <a
-                  href="/#legal"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-primary underline"
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  Terms & Privacy
-                </a>
-                .
-              </span>
             </label>
 
             <button
