@@ -159,8 +159,11 @@ export default function TranscriptionPicker({ value, onChange, id }) {
                 ref={buttonRef}
                 id={id}
                 type="button"
+                role="combobox"
                 aria-haspopup="listbox"
                 aria-expanded={open}
+                aria-controls={open ? 'transcription-picker-list' : undefined}
+                aria-activedescendant={open ? `tp-${active}` : undefined}
                 onClick={() => (open ? setOpen(false) : openPanel())}
                 onKeyDown={onKeyDown}
                 className={`group w-full flex items-center gap-3 rounded-xl border px-4 py-2.5 text-left transition-all outline-none
@@ -188,8 +191,8 @@ export default function TranscriptionPicker({ value, onChange, id }) {
             {open && pos && createPortal(
                 <div
                     ref={panelRef}
+                    id="transcription-picker-list"
                     role="listbox"
-                    aria-activedescendant={`tp-${active}`}
                     style={{
                         position: 'fixed',
                         left: pos.left,
