@@ -863,6 +863,8 @@ let pendingUpdate = null;
 // dialog otherwise reads as broken. This needs no IPC/renderer changes: it's
 // a second BrowserWindow the main process fully owns and updates directly.
 let updateHUD = null;
+// Keep one offer, download, or result dialog active at a time.
+let updateInteraction = null;
 
 function showUpdateHUD(title) {
   const parent = BrowserWindow.getAllWindows()[0];
@@ -903,6 +905,7 @@ function showUpdateHUD(title) {
     </body>
   `));
   hud.once('ready-to-show', () => hud.show());
+  let closePromise = null;
   updateHUD = {
     setTitle(t) { if (!hud.isDestroyed()) hud.webContents.executeJavaScript(`document.getElementById('t').textContent=${JSON.stringify(t)}`).catch(() => {}); },
     update(percent, subtitle) {
@@ -923,23 +926,27 @@ function showUpdateHUD(title) {
     // showing the next native dialog on the same parent while this is still
     // mid-close-animation is what made the restart prompt flash and vanish.
     close() {
-      return new Promise((resolve) => {
+      if (closePromise) return closePromise;
+      closePromise = new Promise((resolve) => {
         if (hud.isDestroyed()) return resolve();
         hud.once('closed', () => resolve());
         hud.close();
       });
+      return closePromise;
     },
   };
   return updateHUD;
 }
 
 function promptForUpdate(info) {
+  if (updateInteraction) return;
   const win = BrowserWindow.getAllWindows()[0];
   if (!win) {
     pendingUpdate = info;
     return;
   }
   pendingUpdate = null;
+  updateInteraction = 'offer';
   dialog.showMessageBox(win, {
     type: 'info',
     title: 'Update Available',
@@ -949,13 +956,17 @@ function promptForUpdate(info) {
     defaultId: 0,
     cancelId: 1,
   }).then(({ response }) => {
-    if (response !== 0) return;
+    if (response !== 0) {
+      updateInteraction = null;
+      return;
+    }
+    updateInteraction = 'download';
     pushUpdaterStage('updater_download');
     showUpdateHUD('Downloading update…');
-    autoUpdater.downloadUpdate().catch(() => {
-      // The 'error' handler reports this failure (with the real error); here we
-      // only tidy the UI and swallow the rejection so it isn't unhandled.
-      updateHUD?.close();
+    autoUpdater.downloadUpdate().catch((err) => {
+      // Most failures already emitted 'error'; cancellation and unexpected
+      // rejections can arrive without an event and still need visible feedback.
+      if (updateInteraction === 'download') handleUpdaterError(err);
     });
   });
 }
@@ -975,11 +986,12 @@ autoUpdater.on('download-progress', (progress) => {
 // The startup check should be silent — nobody wants a dialog on every launch.
 let _manualUpdateCheck = false;
 autoUpdater.on('update-not-available', () => {
-  if (!_manualUpdateCheck) return;
+  const manual = _manualUpdateCheck;
   _manualUpdateCheck = false;
   // check completed without an update; reset to the default so the next
   // operation doesn't carry a stale 'updater_check' label if it isn't a check.
   updaterStage = '';
+  if (!manual) return;
   const win = BrowserWindow.getAllWindows()[0];
   if (!win) return;
   dialog.showMessageBox(win, {
@@ -994,34 +1006,41 @@ autoUpdater.on('update-not-available', () => {
 // 'error' for every failure and hands us the actual error object here, so this
 // is where we can attach a real category and code — the originating .catch()
 // blocks only tidy up and swallow the rejection.
-autoUpdater.on('error', (err) => {
+function handleUpdaterError(err) {
   const failedStage = currentUpdaterStage();
   // The failing operation just ended. Reset the stage so the next
   // operation starts clean (pushUpdaterStage will set its own).
   updaterStage = '';
+  _manualUpdateCheck = false;
   installingUpdate = false;
-  BrowserWindow.getAllWindows()[0]?.setProgressBar(-1);
-  updateHUD?.close();
   telemetry.capture('desktop_updater_failed', {
     stage: failedStage,
     errorCategory: categorizeUpdaterError(err),
     error: err,
   });
-  if (failedStage === 'updater_install') {
-    dialog.showErrorBox(
-      'Update could not be installed',
-      'openOpusClip is still open and unchanged. Please try Check for Updates again.'
-    );
-  }
-});
+  if (failedStage !== 'updater_download' && failedStage !== 'updater_install') return;
+  BrowserWindow.getAllWindows()[0]?.setProgressBar(-1);
+  updateInteraction = 'error';
+  const title = failedStage === 'updater_download'
+    ? 'Update could not be downloaded' : 'Update could not be installed';
+  const message = 'Please check your internet connection and try Check for Updates again. ' +
+    'If it still fails, download the latest version from github.com/thiernoyunus/openOpusClip/releases.';
+  // Wait for the overlay to disappear before showing the native error dialog.
+  Promise.resolve(updateHUD?.close()).then(() => {
+    dialog.showErrorBox(title, message);
+  }).finally(() => { updateInteraction = null; }).catch(() => {});
+}
+autoUpdater.on('error', handleUpdaterError);
 
 autoUpdater.on('update-downloaded', async (info) => {
+  updateInteraction = 'ready';
   const win = BrowserWindow.getAllWindows()[0];
   win?.setProgressBar(-1);
   // Must finish before the next dialog opens on the same parent window —
   // starting them together made the restart prompt flash and vanish.
   await updateHUD?.close();
   const restartNow = async () => {
+    updateInteraction = 'install';
     // The kill-and-wait below can take a few seconds with nothing on screen
     // to show for it, which is exactly the "did it freeze?" gap that's easy
     // to mistake for a hang. Put the HUD back up immediately so there's no
@@ -1058,6 +1077,7 @@ autoUpdater.on('update-downloaded', async (info) => {
     cancelId: 1,
   }).then(({ response }) => {
     if (response === 0) restartNow();
+    else updateInteraction = null;
   });
 });
 
@@ -1084,6 +1104,7 @@ app.whenReady().then(async () => {
   const updateMenuItem = {
     label: 'Check for Updates…',
     click: () => {
+      if (updateInteraction) return;
       _manualUpdateCheck = true;
       pushUpdaterStage('updater_check');
       // Reported by the 'error' handler; swallow the rejection here.

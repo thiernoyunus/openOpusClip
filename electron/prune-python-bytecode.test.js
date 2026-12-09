@@ -18,7 +18,7 @@ function fixture(t) {
   const context = {
     electronPlatformName: 'darwin',
     appOutDir,
-    packager: { appInfo: { productFilename: 'openOpusClip' } },
+    packager: { appInfo: { productFilename: 'openOpusClip', updaterCacheDirName: 'openopusclip-desktop-updater' } },
   };
   return { root, appOutDir, app, stage, python, context };
 }

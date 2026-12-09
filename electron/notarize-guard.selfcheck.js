@@ -15,6 +15,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 
 const config = require('./electron-builder.js');
+const { writeMacUpdateConfig } = require('./scripts/mac-update-config');
 
 const ctx = (appOutDir, platform = 'darwin') => ({
   electronPlatformName: platform,
@@ -45,7 +46,10 @@ const run = async (context) => {
 
   // 2. An app with no stapled ticket must FAIL the build, not warn.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'notarize-guard-'));
-  fs.mkdirSync(path.join(tmp, 'openOpusClip.app'));
+  fs.mkdirSync(path.join(tmp, 'openOpusClip.app', 'Contents', 'Resources'), { recursive: true });
+  writeMacUpdateConfig({ appOutDir: tmp, packager: { appInfo: {
+    productFilename: 'openOpusClip', updaterCacheDirName: 'openopusclip-desktop-updater',
+  } } });
   const err = await run(ctx(tmp));
   assert.ok(err, 'an unstapled app was allowed through');
   assert.match(err.message, /no stapled notarization ticket/);

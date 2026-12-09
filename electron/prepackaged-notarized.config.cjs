@@ -1,5 +1,6 @@
 const { execFileSync } = require('node:child_process');
 const path = require('node:path');
+const { validateMacUpdateConfig } = require('./scripts/mac-update-config');
 
 // The normal config reads signing credentials and relies on afterSign, which
 // does not run for a prepackaged app. Keep this configuration independent.
@@ -35,6 +36,7 @@ module.exports = {
     if (!app || !path.isAbsolute(app) || path.basename(app) !== 'openOpusClip.app') {
       throw new Error('The DMG must use a prepackaged openOpusClip.app');
     }
+    validateMacUpdateConfig(app);
     execFileSync('xcrun', ['stapler', 'validate', app], { stdio: 'inherit' });
     verifiedApp = true;
   },

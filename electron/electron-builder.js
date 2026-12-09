@@ -37,6 +37,7 @@ const fs = require('node:fs');
 const { execFileSync } = require('node:child_process');
 const prunePythonBytecode = require('./scripts/prune-python-bytecode');
 const checkMacUpdateZip = require('./scripts/check-mac-update-zip');
+const { updateFeed, validateMacUpdateConfig, writeMacUpdateConfig } = require('./scripts/mac-update-config');
 
 // Feed electron-builder's BUILT-IN notarization from electron/.env.
 //
@@ -201,7 +202,7 @@ module.exports = {
     ],
   },
 
-  publish: { provider: 'github', owner: 'thiernoyunus', repo: 'openOpusClip' },
+  publish: updateFeed,
 
   // Swap in the correct stage before each target is packed. electron-builder
   // reads extraResources per-target, so mutating it here is what makes a single
@@ -221,6 +222,7 @@ module.exports = {
       context.appOutDir,
       `${context.packager.appInfo.productFilename}.app`
     );
+    validateMacUpdateConfig(appPath);
     if (notarizeSkipped) {
       console.log(`  • notarization SKIPPED by OPENSHORTS_SKIP_NOTARIZE — do not release this build`);
       return;
@@ -293,8 +295,18 @@ module.exports = {
 
   // The runtime has been copied into the new app at this point; signing has
   // not started yet. Leave the reusable desktop-stage folders untouched.
-  afterPack: prunePythonBytecode,
+  afterPack: async (context) => {
+    const result = await prunePythonBytecode(context);
+    if (context.electronPlatformName === 'darwin') writeMacUpdateConfig(context);
+    return result;
+  },
 
   // Check each finished ZIP before electron-builder announces it for publishing.
-  artifactBuildCompleted: checkMacUpdateZip,
+  artifactBuildCompleted: async (event) => {
+    const prepackaged = event.packager?.packagerOptions?.prepackaged;
+    if (event.packager?.platform?.name === 'mac' && prepackaged) {
+      validateMacUpdateConfig(prepackaged);
+    }
+    await checkMacUpdateZip(event);
+  },
 };
