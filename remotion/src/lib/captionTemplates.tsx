@@ -1117,6 +1117,8 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     grouping: { maxWords: 3, maxChars: 18 },
     defaultStyle: { template: "chrome-shine", animation: "none", captionAnimation: "fade-in", wordAnimation: "none", emojiAnimation: "scale", fontFamily: "Anton", fontSize: 84, fontColor: "#FFFFFF", highlightColor: "#FFFFFF", borderColor: "#111111", borderWidth: 2, bgColor: "#000000", bgOpacity: 0 },
     activeScale: 1.08,
+    // only the 8% entrance overshoot; back to normal size after ~9 frames
+    growthCurve: (t, fps) => 0.08 * (1 - spring({ frame: t, fps, config: { mass: 0.5, stiffness: 200, damping: 12 }, durationInFrames: 9 })),
     spreadPx: 1,
     renderWord: (args) => <ChromeShineWord {...args} />,
   },
