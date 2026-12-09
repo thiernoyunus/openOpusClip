@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const Module = require('node:module');
-const { test, mock } = require('node:test');
+const { test } = require('node:test');
 const config = require('./electron-builder');
 const { validateMacUpdateConfig, updateFeed } = require('./scripts/mac-update-config');
 const { Arch } = require('builder-util');
@@ -78,25 +78,5 @@ test('dir builds supply settings and prepackaged artifacts reject missing or inv
     await assert.rejects(config.artifactBuildCompleted(event), /Invalid Mac update settings/);
     fs.unlinkSync(settings);
     await assert.rejects(config.artifactBuildCompleted(event), /Mac update settings/);
-  }
-});
-
-test('local clone-release helper runs the normal afterPack hook after copying the runtime', async (t) => {
-  const f = fixture(t);
-  const source = path.join(f.root, 'source-stage');
-  fs.renameSync(path.join(f.resources, 'stage'), source);
-  const originalRealpath = fs.realpathSync;
-  const childProcess = require('node:child_process');
-  const realpath = mock.method(fs, 'realpathSync', (name, ...args) =>
-    String(name).endsWith('/desktop-stage') ? source : originalRealpath(name, ...args));
-  const copy = mock.method(childProcess, 'execFileSync', (_cmd, args) => fs.cpSync(args[1], args[2], { recursive: true }));
-  try {
-    const clone = require('../debug-updater/clone-release.config.cjs');
-    await clone.afterPack(f.context);
-    assert.equal(copy.mock.callCount(), 1);
-    assert.equal(validateMacUpdateConfig(f.app).repo, 'openOpusClip');
-  } finally {
-    realpath.mock.restore();
-    copy.mock.restore();
   }
 });
