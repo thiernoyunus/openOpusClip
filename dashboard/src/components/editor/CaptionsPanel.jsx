@@ -136,12 +136,15 @@ function TemplateButton({ tpl, active, onClick, onCustomize }) {
                     onClick={(e) => { e.stopPropagation(); onCustomize(); }}
                     onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.stopPropagation(); onCustomize(); } }}
                     title="Customize this style"
-                    className="absolute top-1 right-1 w-5 h-5 rounded-md bg-black/60 text-white flex items-center justify-center hover:bg-black/80 transition-colors"
+                    // z-10: the animated preview below is drawn later and its
+                    // transformed words paint (and catch clicks) over this
+                    // corner, so a click often landed on a word instead.
+                    className="absolute z-10 top-1 right-1 w-5 h-5 rounded-md bg-black/60 text-white flex items-center justify-center hover:bg-black/80 transition-colors"
                 >
                     <Pencil size={11} />
                 </span>
             )}
-            <span className="flex items-center justify-center w-full h-11 overflow-hidden">
+            <span className="flex items-center justify-center w-full h-11 overflow-hidden pointer-events-none">
                 <CaptionPreview templateId={tpl.id} animate={active} />
             </span>
             <span className="block text-[10px] text-muted mt-1 truncate">{tpl.label}</span>

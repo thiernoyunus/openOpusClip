@@ -3,6 +3,8 @@ import {
     getCaptionTemplate,
     resolveTemplateId,
     captionWordSpacing,
+    wordGrowth,
+    useWordPush,
 } from '@remotion-src/lib/captionTemplates';
 import { getFontStack, captionFontFaces } from '@remotion-src/lib/fonts';
 
@@ -102,6 +104,20 @@ export default function CaptionPreview({ templateId, animate = false, words = SA
         setFit((prev) => (Math.abs(prev - next) > 0.005 ? next : prev));
     }, [templateId, words, fontsReady]);
 
+    // Hooks must run before the early return below, so work out growth from
+    // whatever template we have (none -> nothing grows).
+    const wordStart = (i) => i * WORD_SECONDS * FPS;
+    const activeIndex = animate
+        ? words.reduce((acc, _w, i) => (frame >= wordStart(i) ? i : acc), 0)
+        : Math.floor(words.length / 2); // middle word carries the highlight when settled
+    const pushing = !!template && (template.activeScale ?? 1) > 1;
+    const growth = words.map((_w, i) =>
+        pushing
+            ? wordGrowth(template, i === activeIndex, false, animate ? frame : FROZEN_FRAME, animate ? wordStart(i) : 0)
+            : 0
+    );
+    const wordPush = useWordPush(words.length, growth);
+
     if (!template) return null;
 
     const style = { ...BASE_STYLE, ...template.defaultStyle, template: template.id };
@@ -111,11 +127,6 @@ export default function CaptionPreview({ templateId, animate = false, words = SA
 
     const spacing = captionWordSpacing(template, words, style, uppercase);
 
-    // Even per-word timing so the highlight walks the line while animating.
-    const wordStart = (i) => i * WORD_SECONDS * FPS;
-    const activeIndex = animate
-        ? words.reduce((acc, _w, i) => (frame >= wordStart(i) ? i : acc), 0)
-        : Math.floor(words.length / 2); // middle word carries the highlight when settled
 
     // Emphasis word = the longest (drives size-contrast templates like Podcast).
     let emphasisIndex = 0, longest = -1;
@@ -153,11 +164,18 @@ export default function CaptionPreview({ templateId, animate = false, words = SA
                 }}
             >
                 {words.map((word, i) => {
-                    // Same room the export reserves so a growing spoken word
-                    // doesn't run into its neighbours (see captionWordSpacing).
+                    // Same spacing as the export: room for thick outlines at
+                    // rest, and neighbours nudged aside while a word is big.
                     const after = spacing.after[i];
+                    const shift = wordPush.shifts[i];
                     return (
-                    <span key={i} style={after || spacing.y ? { display: 'inline-block', marginInlineEnd: after, paddingBlock: spacing.y } : { display: 'contents' }}>
+                    <span
+                        key={i}
+                        ref={pushing ? wordPush.ref(i) : undefined}
+                        style={after || spacing.y || pushing
+                            ? { display: 'inline-block', marginInlineEnd: after, paddingBlock: spacing.y, transform: shift ? `translateX(${shift.toFixed(2)}px)` : undefined }
+                            : { display: 'contents' }}
+                    >
                         {template.renderWord({
                             word,
                             isActive: i === activeIndex,
