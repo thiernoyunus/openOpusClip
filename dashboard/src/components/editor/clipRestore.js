@@ -1,0 +1,76 @@
+/**
+ * Restoring removed source ranges (the per-word "Restore" in the transcript).
+ * Kept apart from useEditorState so it can be checked with plain node.
+ */
+
+// Frames of slack when a restored range meets a kept clip: filler cuts are
+// padded by a frame each side and word times round to frames, so a restored
+// word should close the hole fully instead of leaving a 1-2 frame sliver cut.
+const RESTORE_SNAP = 3;
+
+/** Two clips that differ only in which source frames they play. */
+function sameLook(a, b) {
+    const strip = ({ id, sourceStart, sourceEnd, ...rest }) => {
+        void id; void sourceStart; void sourceEnd;
+        return JSON.stringify(rest);
+    };
+    return strip(a) === strip(b);
+}
+
+/**
+ * Put a removed SOURCE range [a, b) back into the clip list (the reverse of
+ * cutRangeFromClips, for one word or pause). Every hole inside [a, b) is
+ * filled: by growing the kept clip that ends right before it, or the one that
+ * starts right after it, or both at once (merged back into one clip when they
+ * were split from the same clip), else by a new clip placed between them.
+ * `makeId` gives the id for such a new clip.
+ */
+export function restoreRangeToClips(clips, a, b, makeId) {
+    if (b <= a || clips.length === 0) return clips;
+    let next = clips;
+    for (let guard = 0; guard < 64; guard += 1) {
+        // First frame span inside [a, b) that no clip plays.
+        const sorted = [...next].sort((x, y) => x.sourceStart - y.sourceStart);
+        let cursor = a;
+        let hole = null;
+        for (const c of sorted) {
+            if (c.sourceEnd <= cursor) continue;
+            if (c.sourceStart > cursor) { hole = [cursor, Math.min(b, c.sourceStart)]; break; }
+            cursor = c.sourceEnd;
+            if (cursor >= b) break;
+        }
+        if (!hole && cursor < b) hole = [cursor, b];
+        if (!hole || hole[1] <= hole[0]) return next;
+        const [g0, g1] = hole;
+
+        // Kept neighbours on each side of the hole, in source order.
+        let left = -1;
+        let right = -1;
+        next.forEach((c, i) => {
+            if (c.sourceEnd <= g0 && (left === -1 || c.sourceEnd > next[left].sourceEnd)) left = i;
+            if (c.sourceStart >= g1 && (right === -1 || c.sourceStart < next[right].sourceStart)) right = i;
+        });
+        const snapLeft = left !== -1 && g0 - next[left].sourceEnd <= RESTORE_SNAP;
+        const snapRight = right !== -1 && next[right].sourceStart - g1 <= RESTORE_SNAP;
+        const adjacent = left !== -1 && right === left + 1;
+        const out = [...next];
+        if (snapLeft && snapRight && adjacent && sameLook(next[left], next[right])) {
+            // The hole was cut out of one clip: heal it back into one.
+            out[left] = { ...next[left], sourceEnd: next[right].sourceEnd };
+            out.splice(right, 1);
+        } else if (snapLeft) {
+            const end = snapRight && adjacent ? next[right].sourceStart : g1;
+            out[left] = { ...next[left], sourceEnd: end };
+        } else if (snapRight) {
+            out[right] = { ...next[right], sourceStart: g0 };
+        } else {
+            // A word in the middle of a longer removed stretch: it comes back
+            // as its own short clip, looking like the clip it was cut from.
+            const look = next[left] ?? next[right];
+            const at = left !== -1 ? left + 1 : right !== -1 ? right : out.length;
+            out.splice(at, 0, { ...look, id: makeId(), sourceStart: g0, sourceEnd: g1 });
+        }
+        next = out;
+    }
+    return next;
+}

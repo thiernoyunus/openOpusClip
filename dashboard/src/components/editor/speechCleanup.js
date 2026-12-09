@@ -79,39 +79,70 @@ function wordToSourceFrames(word, framing) {
 }
 
 /**
- * Cuts for words whose cleaned text is a filler. Each cut is padded by ~1 frame
- * on each side (kept within the clip bounds) so the trim feels clean.
+ * Fillers that are almost never real words ("um", "uh"). They start ticked in
+ * the Speech cleanup list. Everything else in FILLER_WORDS ("like", "so",
+ * "right", "you know") is often a real word, so it starts unticked and the
+ * user opts in per word.
  */
-export function detectFillerCuts(captions, framing) {
-    if (!captions || captions.length === 0) return [];
-    const clipIn = framing.clipInFrame ?? 0;
-    const clipOut = framing.clipOutFrame ?? framing.source.durationFrames;
-    const cuts = [];
-    const push = (startSrc, endSrc) => {
-        const startFrame = Math.max(clipIn, startSrc - 1);
-        const endFrame = Math.min(clipOut, endSrc + 1);
-        if (endFrame > startFrame) cuts.push({ startFrame, endFrame });
-    };
+export const SURE_FILLERS = new Set(['um', 'uh', 'uhh', 'umm', 'er', 'ah', 'hmm']);
+
+/**
+ * Every filler occurrence in the transcript, in order:
+ * `{ key, indices }` where key is the lowercased filler ("um", "you know")
+ * and indices are the caption index(es) it covers (two for a phrase).
+ * `isCut[i]` (optional) skips words already removed from the clip.
+ */
+export function findFillers(captions, isCut) {
+    const found = [];
+    if (!captions || captions.length === 0) return found;
     for (let i = 0; i < captions.length; i += 1) {
+        if (isCut?.[i]) continue;
         const cleaned = cleanWord(captions[i].text);
         if (!cleaned) continue;
         // Look ahead one word so multi-word fillers ("you know", "i mean",
         // "kind of", "sort of") match — they can never match a single token.
-        if (i < captions.length - 1) {
+        if (i < captions.length - 1 && !isCut?.[i + 1]) {
             const phrase = `${cleaned} ${cleanWord(captions[i + 1].text)}`;
             if (FILLER_WORDS.has(phrase)) {
-                const { start } = wordToSourceFrames(captions[i], framing);
-                const { end } = wordToSourceFrames(captions[i + 1], framing);
-                push(start, end);
+                found.push({ key: phrase, indices: [i, i + 1] });
                 i += 1; // consume both words of the phrase
                 continue;
             }
         }
-        if (FILLER_WORDS.has(cleaned)) {
-            const { start, end } = wordToSourceFrames(captions[i], framing);
-            push(start, end);
-        }
+        if (FILLER_WORDS.has(cleaned)) found.push({ key: cleaned, indices: [i] });
     }
+    return found;
+}
+
+/**
+ * The fillers found, grouped per word with a count, most frequent first:
+ * `[{ key, count, sure }]` for the Speech cleanup checklist.
+ */
+export function summarizeFillers(found) {
+    const counts = new Map();
+    found.forEach(({ key }) => counts.set(key, (counts.get(key) || 0) + 1));
+    return [...counts.entries()]
+        .map(([key, count]) => ({ key, count, sure: SURE_FILLERS.has(key) }))
+        .sort((a, b) => b.count - a.count || a.key.localeCompare(b.key));
+}
+
+/**
+ * Cuts for the found fillers whose word is in `chosen` (a Set of keys; all of
+ * them when omitted). Each cut is padded by ~1 frame on each side (kept within
+ * the clip bounds) so the trim feels clean.
+ */
+export function detectFillerCuts(captions, framing, chosen, isCut) {
+    const clipIn = framing.clipInFrame ?? 0;
+    const clipOut = framing.clipOutFrame ?? framing.source.durationFrames;
+    const cuts = [];
+    findFillers(captions, isCut).forEach(({ key, indices }) => {
+        if (chosen && !chosen.has(key)) return;
+        const { start } = wordToSourceFrames(captions[indices[0]], framing);
+        const { end } = wordToSourceFrames(captions[indices[indices.length - 1]], framing);
+        const startFrame = Math.max(clipIn, start - 1);
+        const endFrame = Math.min(clipOut, end + 1);
+        if (endFrame > startFrame) cuts.push({ startFrame, endFrame });
+    });
     return cuts;
 }
 
