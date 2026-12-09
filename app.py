@@ -1400,6 +1400,7 @@ async def delete_job(job_id: str):
     removed = os.path.isdir(job_path)
     if removed:
         shutil.rmtree(job_path, ignore_errors=True)
+        removed = not os.path.lexists(job_path)
     jobs.pop(job_id, None)
     try:
         saas_jobs.pop(job_id, None)
