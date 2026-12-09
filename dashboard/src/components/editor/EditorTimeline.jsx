@@ -1190,7 +1190,12 @@ export default function EditorTimeline({
     vTracks.forEach((t, i) => tracks.push({ ...t, badge: `V${vTracks.length - i + 1}` }));
     tracks.push({ id: 'main', badge: 'V1', label: 'Main', h: 62 });
     tracks.push({ id: 'source', badge: 'A1', label: 'Audio', h: 38, mute: true });
-    tracks.push({ id: 'audio', badge: 'A2', label: 'Music', h: 38, mute: audioItems.length > 0 });
+    // Like CapCut, the extra audio track only appears once something is on it.
+    // Until then, "Audio" in the toolbar (or the Media tab) adds music / SFX.
+    if (audioItems.length > 0) {
+        const allSfx = audioItems.every((it) => it.role === 'sfx');
+        tracks.push({ id: 'audio', badge: 'A2', label: allSfx ? 'SFX' : 'Music', h: 38, mute: true });
+    }
 
     const muteState = { source: sourceMuted, audio: audioMuted };
     const muteToggle = { source: toggleSourceMute, audio: toggleAudioMute };
@@ -1281,20 +1286,6 @@ export default function EditorTimeline({
                     />
                 ));
             case 'audio':
-                if (audioBlocks.length === 0) {
-                    return (
-                        <button
-                            type="button"
-                            onPointerDown={(e) => e.stopPropagation()}
-                            onClick={() => onSelectTrackItem?.('audio', null)}
-                            style={{ left: LANE_PAD + 1, width: Math.min(180, Math.max(96, trackWidth * 0.3)) }}
-                            title="Add music or sound effects"
-                            className="absolute top-0 bottom-0 flex items-center justify-center rounded-[5px] border border-dashed border-white/15 text-[10px] text-zinc-400 hover:text-white hover:border-white/35 hover:bg-white/[0.04] px-2"
-                        >
-                            <Music size={11} className="mr-1 shrink-0" /> Add audio
-                        </button>
-                    );
-                }
                 return audioBlocks.map((b) => (
                     <AudioBlock
                         key={b.item.id}
@@ -1377,6 +1368,15 @@ export default function EditorTimeline({
                     <IconBtn title="Delete selection (Delete)" danger disabled={!canDelete} onClick={handleDelete}>
                         <Trash2 size={14} />
                     </IconBtn>
+                    <span className="mx-1.5 h-4 w-px bg-white/10" />
+                    <button
+                        type="button"
+                        onClick={() => onSelectTrackItem?.('audio', null)}
+                        title="Add music or sound effects"
+                        className="h-7 px-2 rounded-md flex items-center gap-1 text-[11px] text-zinc-300 hover:text-white hover:bg-white/5 transition-colors"
+                    >
+                        <Music size={13} /> Audio
+                    </button>
                 </div>
 
                 <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
