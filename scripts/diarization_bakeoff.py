@@ -124,8 +124,8 @@ def label_by_overlap(sents, turns):
         ov = {}
         for a, b, spk in turns:
             o = min(b, s['end']) - max(a, s['start'])
-            if o > 0:
-                ov[spk] = ov.get(spk, 0) + o
+            if o > 0 or a <= s['start'] <= b:  # zero-length sentence: speaker at that instant
+                ov[spk] = ov.get(spk, 0) + max(o, 1e-9)
         labels.append(max(ov, key=ov.get) if ov else '?')
     return labels
 
@@ -204,6 +204,9 @@ def demo():
     sents = [dict(k) for k in key]
     assert score(key, sents, ['X', 'Y', 'X'])[0] == 100  # names don't matter
     assert round(score(key, sents, ['X', 'X', 'X'])[0]) == 67
+    zero = [dict(k) for k in key]
+    zero[2].update(start=2.5, end=2.5)  # zero-length "Yep" keeps its predicted label
+    assert score(zero, zero, ['X', 'Y', 'X'])[0] == 100
     words = {'segments': [{'words': [{'word': ' Hi.', 'start': 0, 'end': .3},
                                      {'word': ' Yes', 'start': .4, 'end': .6},
                                      {'word': ' ok', 'start': 2, 'end': 2.2}]}]}

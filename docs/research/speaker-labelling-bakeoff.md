@@ -1,6 +1,6 @@
 # Who said which sentence? Speaker-labelling test (Dec 2026)
 
-**Recommendation: use the Earshot-style approach.** Give each transcript sentence a WeSpeaker voice fingerprint, then sort the fingerprints into the number of people on the show. It was exactly as accurate as pyannote on our podcast, about 4–5 times faster, needs a 26 MB file instead of a ~1 GB install, and needs no account or login.
+**Recommendation: use the Earshot-style approach.** Give each transcript sentence a WeSpeaker voice fingerprint, then sort the fingerprints into the number of people on the show. It was exactly as accurate as pyannote on our podcast, about 4 times faster, needs a 26 MB file instead of a ~1 GB install, and needs no account or login.
 
 **The catch:** pyannote got there on its own, with no help. WeSpeaker run exactly as Earshot does it scored only 81%. It matched pyannote only after I added a tidy-up step (two rules I tuned on this one episode), or told it the number of people. If 3–4-person panels matter, test them before choosing; pyannote's no-tuning result is safer there.
 
@@ -24,22 +24,22 @@ The app itself was not changed. Tested on one real episode only (see "Limits").
 
 | Method | Right | Time for the 82-min episode | Setup | License |
 |---|---|---|---|---|
-| **Earshot-style, told "2 people"** (WeSpeaker fingerprint per sentence, grouped into 2) | **93.5%** (58/62) | **~80 s** (processor only) | 26 MB file; `onnxruntime` + `torch` are already in the app | CC-BY-4.0 (credit WeSpeaker) |
-| Earshot-style, **not told**, with a tidy-up step (voices built from 2s+ sentences; any "voice" with under 5% of them thrown away as scraps) | **93.5%** (found 2 people) | ~80 s | same | same |
+| **Earshot-style, told "2 people"** (WeSpeaker fingerprint per sentence, grouped into 2) | **95.2%** (59/62) | **~80 s** (processor only) | 26 MB file; `onnxruntime` + `torch` are already in the app | CC-BY-4.0 (credit WeSpeaker) |
+| Earshot-style, **not told**, with a tidy-up step (voices built from 2s+ sentences; any "voice" with under 5% of them thrown away as scraps) | **95.2%** (found 2 people) | ~80 s | same | same |
 | Earshot-style, exactly as Earshot does it (match each sentence to the closest known voice, cut-off 0.42) | 81% | ~80 s | same | same |
-| pyannote community-1, told "2 people" | **93.5%** (58/62) | ~6.6 min | ~1 GB extra install; Hugging Face account, accept terms, token | CC-BY-4.0 |
-| pyannote community-1, not told | 93.5% (found 2 people on its own) | ~5.8 min | same | same |
+| pyannote community-1, told "2 people" | **95.2%** (59/62) | ~5 min | ~1 GB extra install; Hugging Face account, accept terms, token | CC-BY-4.0 |
+| pyannote community-1, not told | 95.2% (found 2 people on its own) | ~5 min | same | same |
 | Soniox (what the app uses now) | not tested | — | paid, audio uploaded | — |
 
 The whole transcript took another 6 minutes with Whisper. That cost is the same for every method.
 
 ### What the numbers mean
 
-- **Both winners missed the same 4 sentences.** One "Yep" that Whisper gave zero length, two quick replies at 11:03 ("Yep", "So the exact image and likeness"), and a line at 11:45 where the host and guest talk over each other. Since two very different tools agree on these, they're the hard cases, and maybe slight answer-key mistakes.
+- **Both winners missed the same 3 sentences.** Two quick replies at 11:03 ("Yep", "So the exact image and likeness") and a line at 11:45 where the host and guest talk over each other. Since two very different tools agree on these, they're the hard cases, and maybe slight answer-key mistakes.
 - **Across all 620 sentences, the two winners agree on 603 (97%).** Where they disagree it's mostly the host's short questions ("How do they get in?", "But how do they get into software?"). Those sound like the host, which is what WeSpeaker said; pyannote gave them to the guest.
-- **Earshot's own matching rule invented 37 "voices"** for a 2-person show. Most were scraps: two big groups held 565 of 620 sentences. Two fixes each reached 93.5%: telling it the number of people, or the tidy-up step (throw away scraps, then give every sentence to the closest real voice). The tidy-up's two numbers (2 seconds, 5%) were picked on this episode. In a panel, someone who talks under 5% of the time would wrongly be merged into another person.
-- **pyannote needed none of this help.** Not told the head-count, it still found exactly 2 people and scored 93.5%.
-- **One trick mattered a lot.** Build the voices only from sentences of 2+ seconds, then give every sentence (short ones included) to the closest voice. Without it, the "2 people" version scored only 73%, because one of its two groups was a pile of short junk.
+- **Earshot's own matching rule invented 37 "voices"** for a 2-person show. Most were scraps: two big groups held 565 of 620 sentences. Two fixes each reached 95.2%: telling it the number of people, or the tidy-up step (throw away scraps, then give every sentence to the closest real voice). The tidy-up's two numbers (2 seconds, 5%) were picked on this episode. In a panel, someone who talks under 5% of the time would wrongly be merged into another person.
+- **pyannote needed none of this help.** Not told the head-count, it still found exactly 2 people and scored 95.2%.
+- **One trick mattered a lot.** Build the voices only from sentences of 2+ seconds, then give every sentence (short ones included) to the closest voice. Without it, the "2 people" version scored under 75%, because one of its two groups was a pile of short junk.
 
 ## Where every method fails
 
