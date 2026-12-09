@@ -5,7 +5,8 @@ import { CAPTION_TEMPLATES } from '@remotion-src/lib/captionTemplates';
 import { useTourActive } from '../lib/useTourActive.js';
 import { saveDefaultCaptionStyle, loadDefaultCaptionStyle } from './editor/useEditorState';
 import CaptionPreview from './editor/CaptionPreview';
-import { TRANSCRIPTION_GROUPS, DEFAULT_ENGINE, transcriptionValue, parseTranscriptionValue } from '../lib/transcriptionModels';
+import { DEFAULT_ENGINE, transcriptionValue, parseTranscriptionValue } from '../lib/transcriptionModels';
+import TranscriptionPicker from './TranscriptionPicker';
 
 // Opus-style clip-length buckets. `auto` sends nothing → backend keeps its
 // default 15–60s range and lets Gemini decide.
@@ -519,33 +520,22 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
 
                 {/* Transcription powers captions AND the editor's transcript,
                     so the model picker stays visible in quick-tool modes too. */}
-                <label data-tour="transcription-engine" className="block mt-5">
+                <div data-tour="transcription-engine" className="block mt-5">
                     <span className="block text-xs font-medium text-zinc-400 mb-2">Transcription</span>
-                    <select
+                    <TranscriptionPicker
                         value={transcriptionValue(transcriptionEngine, whisperModel)}
-                        onChange={(e) => {
-                            const next = parseTranscriptionValue(e.target.value, whisperModel);
+                        onChange={(v) => {
+                            const next = parseTranscriptionValue(v, whisperModel);
                             setTranscriptionEngine(next.engine);
                             setWhisperModel(next.whisperModel);
                         }}
-                        className="input-field cursor-pointer"
-                    >
-                        {TRANSCRIPTION_GROUPS.map((group) => (
-                            <optgroup key={group.label} label={group.label}>
-                                {group.options.map((opt) => (
-                                    <option key={opt.value} value={opt.value}>
-                                        {opt.label} - {opt.help}
-                                    </option>
-                                ))}
-                            </optgroup>
-                        ))}
-                    </select>
+                    />
                     {transcriptionEngine === 'soniox' && !hasSonioxKey && (
                         <span className="block text-[11px] text-amber-400/90 mt-2">
                             Add your Soniox API key in Settings to use this engine.
                         </span>
                     )}
-                </label>
+                </div>
 
                 <label className="flex items-start gap-2 mt-5 text-xs text-zinc-400 cursor-pointer select-none">
                     <input
