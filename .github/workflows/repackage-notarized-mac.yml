@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   repackage:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
       # The repository contains an old gitlink without a .gitmodules entry.
