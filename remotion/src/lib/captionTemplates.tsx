@@ -73,6 +73,13 @@ export interface CaptionTemplate {
    * Defaults to activeScale.
    */
   settledScale?: number;
+  /**
+   * Exact growth curve of the spoken word (fraction bigger, frames since it
+   * started), for templates whose pop isn't the usual "grow, then settle".
+   */
+  growthCurve?: (t: number, fps: number) => number;
+  /** Where the word grows from. "left" = transform-origin on its left edge. */
+  growFrom?: "center" | "left";
   /** Extra px a word's paint reaches past its box on each side (e.g. a 3D extrusion). */
   spreadPx?: number;
   renderWord: (args: WordRenderArgs) => React.ReactNode;
@@ -145,8 +152,13 @@ export function wordGrowth(
   isActive: boolean,
   staysBig: boolean,
   frame: number,
-  wordStartFrame: number
+  wordStartFrame: number,
+  fps = 30
 ): number {
+  const t0 = frame - wordStartFrame;
+  if (template.growthCurve) {
+    return isActive && t0 >= 0 ? Math.max(0, template.growthCurve(t0, fps)) : 0;
+  }
   const peak = (template.activeScale ?? 1) - 1;
   if (peak <= 0) return 0;
   const settled = Math.min(peak, (template.settledScale ?? template.activeScale ?? 1) - 1);
@@ -171,7 +183,7 @@ type WordBox = { x: number; cy: number; w: number; h: number };
  *
  * Attach `ref(i)` to each word's wrapper (an inline-block element).
  */
-export function useWordPush(count: number, growth: number[]) {
+export function useWordPush(count: number, growth: number[], growFrom: "center" | "left" = "center") {
   const els = React.useRef<(HTMLElement | null)[]>([]);
   const [boxes, setBoxes] = React.useState<(WordBox | null)[]>([]);
   const any = growth.some((g) => g > 0);
@@ -195,13 +207,16 @@ export function useWordPush(count: number, growth: number[]) {
     for (let k = 0; k < count; k++) {
       const bk = boxes[k];
       if (!bk || !(growth[k] > 0)) continue;
-      const push = (growth[k] * bk.w) / 2;
+      // grows evenly both ways, or all to the right when pinned on its left edge
+      const push = growFrom === "left" ? growth[k] * bk.w : (growth[k] * bk.w) / 2;
       for (let j = 0; j < count; j++) {
         const bj = boxes[j];
         if (j === k || !bj) continue;
         // same row: centres within half a line of each other
         if (Math.abs(bj.cy - bk.cy) > Math.min(bj.h, bk.h) / 2) continue;
-        shifts[j] += bj.x < bk.x ? -push : push;
+        if (bj.x < bk.x) {
+          if (growFrom !== "left") shifts[j] -= push;
+        } else shifts[j] += push;
       }
     }
   }
@@ -1239,6 +1254,9 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     // grows from its left edge only, so it needs double the room on the right
     activeScale: 1.32,
     settledScale: 1,
+    // starts 12% big, pinned on its left edge, and springs down to normal
+    growthCurve: (t, fps) => 0.12 * (1 - entrySpring(t, fps)),
+    growFrom: "left",
     renderWord: (args) => <EditorialWord {...args} />,
   },
   {

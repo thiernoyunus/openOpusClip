@@ -113,10 +113,10 @@ export default function CaptionPreview({ templateId, animate = false, words = SA
     const pushing = !!template && (template.activeScale ?? 1) > 1;
     const growth = words.map((_w, i) =>
         pushing
-            ? wordGrowth(template, i === activeIndex, false, animate ? frame : FROZEN_FRAME, animate ? wordStart(i) : 0)
+            ? wordGrowth(template, i === activeIndex, false, animate ? frame : FROZEN_FRAME, animate ? wordStart(i) : 0, FPS)
             : 0
     );
-    const wordPush = useWordPush(words.length, growth);
+    const wordPush = useWordPush(words.length, growth, template?.growFrom);
 
     if (!template) return null;
 

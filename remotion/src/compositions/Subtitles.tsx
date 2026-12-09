@@ -786,11 +786,12 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
           i === activeIndex,
           w.highlight === true,
           frame,
-          Math.round(((w.startMs - block.startMs) / 1000) * fps)
+          Math.round(((w.startMs - block.startMs) / 1000) * fps),
+          fps
         )
       : 0
   );
-  const wordPush = useWordPush(block.words.length, growth);
+  const wordPush = useWordPush(block.words.length, growth, template.growFrom);
 
   // Only the explicit fade preset fades out at the tail. Other Submagic-style
   // choices keep their settled pose until the next caption block replaces them.
