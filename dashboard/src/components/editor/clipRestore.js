@@ -4,9 +4,10 @@
  */
 
 // Frames of slack when a restored range meets a kept clip: filler cuts are
-// padded by a frame each side and word times round to frames, so a restored
-// word should close the hole fully instead of leaving a 1-2 frame sliver cut.
-const RESTORE_SNAP = 3;
+// padded by one frame each side, so restoring the word itself should close
+// that 1-frame sliver too. Kept at 1 so a separately removed short word right
+// next to it (always more than a frame long) is never brought back with it.
+const RESTORE_SNAP = 1;
 
 /** Two clips that differ only in which source frames they play. */
 function sameLook(a, b) {

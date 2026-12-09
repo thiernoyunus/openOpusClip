@@ -82,6 +82,16 @@ const cut = (clips, a, b) => clips.flatMap((c) => {
     assert.deepStrictEqual(back.map((c) => [c.sourceStart, c.sourceEnd]), [[0, 120], [120, 300]]);
 }
 
+// A separately removed short word right next to it stays removed.
+{
+    const clips = [
+        { ...base, id: 'a', sourceStart: 0, sourceEnd: 100 },
+        { ...base, id: 'b', sourceStart: 120, sourceEnd: 300 },
+    ];
+    const back = restoreRangeToClips(clips, 103, 119, makeId);
+    assert.deepStrictEqual(back.map((c) => [c.sourceStart, c.sourceEnd]), [[0, 100], [103, 300]]);
+}
+
 // Nothing removed there: unchanged.
 {
     const one = [{ ...base, id: 'a', sourceStart: 0, sourceEnd: 300 }];
