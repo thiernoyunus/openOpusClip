@@ -1747,6 +1747,39 @@ RETRY_STAGE_LABELS = {
 }
 
 
+def _retry_has_saved_data(output_dir: str, job: dict) -> bool:
+    """Fail closed when a retry could replace anything beyond its checkpoints."""
+    if job.get("result") is not None:
+        return True
+
+    snapshot_path = os.path.join(output_dir, "result.json")
+    if os.path.lexists(snapshot_path):
+        try:
+            with open(snapshot_path) as f:
+                snapshot = json.load(f)
+            if not isinstance(snapshot, dict) or snapshot.get("result") is not None:
+                return True
+        except (OSError, ValueError):
+            return True
+
+    allowed = {"result.json", RESUME_FILE, "resume_transcript.json"}
+    source = _resume_source(output_dir, _read_resume(output_dir))
+    if source and os.path.dirname(os.path.abspath(source)) == os.path.abspath(output_dir):
+        name = os.path.basename(source)
+        # These names may also be written by the clip or trailer pipeline.
+        if "_clip_" not in name and not name.startswith(("clip_", "trailer_seg_")):
+            allowed.add(name)
+
+    # A reply saved during a failed AI request is diagnostic, not an edit.
+    try:
+        return any(
+            name not in allowed and not re.fullmatch(r"ai_reply_attempt_\d+\.txt", name)
+            for name in os.listdir(output_dir)
+        )
+    except OSError:
+        return True
+
+
 @app.post("/api/jobs/{job_id}/retry")
 async def retry_job(job_id: str, request: Request):
     """Rerun a FAILED job from the stage it reached, with the AI key/model in
@@ -1767,6 +1800,14 @@ async def retry_job(job_id: str, request: Request):
         raise HTTPException(status_code=409, detail="This project is already processing.")
     if job.get("status") != "failed":
         raise HTTPException(status_code=400, detail="Only a failed project can be retried.")
+
+    if _retry_has_saved_data(output_dir, job):
+        raise HTTPException(
+            status_code=409,
+            detail=("Retry was stopped to protect this project's saved clips and edits. "
+                    f"Your files are still in: {os.path.abspath(output_dir)}. "
+                    "Keep this folder, and start a new project with the original video to try again."),
+        )
 
     point = _retry_point(job_id, job)
     if point is None:
@@ -1792,18 +1833,6 @@ async def retry_job(job_id: str, request: Request):
             cmd.extend(["--transcript-file", _resume_transcript(output_dir, resume)])
     cmd.extend(spec.get("option_args") or [])
     cmd.extend(["-o", output_dir])
-
-    # A failed run can leave partial clips and metadata behind; the poller
-    # would show them as results of the new run. Clear them (the kept video,
-    # transcript and resume.json are kept).
-    keep = {os.path.abspath(p) for p in cmd if isinstance(p, str) and _inside(output_dir, p)}
-    for pattern in ("*_metadata.json", "*_clip_*", "result.json", "ai_reply_attempt_*.txt"):
-        for path in glob.glob(os.path.join(output_dir, pattern)):
-            try:
-                if os.path.isfile(path) and os.path.abspath(path) not in keep:
-                    os.remove(path)
-            except OSError:
-                pass
 
     job.update({
         "status": "queued",

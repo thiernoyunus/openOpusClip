@@ -108,8 +108,6 @@ def test_failed_upload_is_kept_and_retry_reuses_transcript():
         with open(os.path.join(d, main.RESUME_TRANSCRIPT_FILE), "w") as f:
             json.dump({"segments": [], "text": ""}, f)
         main.write_resume_checkpoint(d, transcript=main.RESUME_TRANSCRIPT_FILE)
-        open(os.path.join(d, "talk_metadata.json"), "w").close()
-        open(os.path.join(d, "talk_clip_1.mp4"), "w").close()
         app.jobs[job_id] = {
             "status": "failed", "logs": [], "created_at": 1,
             "retry_spec": {
@@ -136,9 +134,7 @@ def test_failed_upload_is_kept_and_retry_reuses_transcript():
             assert "--input-owned" in cmd and cmd[cmd.index("--video-title") + 1] == "talk"
             assert cmd[-2:] == ["-o", d] and "--whisper-model" in cmd
             assert app.jobs[job_id]["status"] == "queued"
-            # Stale partial outputs from the failed run are gone; inputs stay.
-            assert not os.path.exists(os.path.join(d, "talk_metadata.json"))
-            assert not os.path.exists(os.path.join(d, "talk_clip_1.mp4"))
+            # Inputs remain available when no saved clips are at risk.
             assert os.path.isfile(kept)
         finally:
             app.jobs.pop(job_id, None)
