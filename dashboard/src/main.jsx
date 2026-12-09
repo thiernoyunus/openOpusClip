@@ -9,7 +9,6 @@ import ResultCard from './components/ResultCard.jsx'
 import FeedbackModal from './components/FeedbackModal.jsx'
 import { analyticsClient, analyticsRuntime, captureError, initAnalytics, track, trackPageview } from './analytics.js'
 import { getApiUrl } from './config'
-import { removeProject } from './lib/projectHistory'
 
 const buildDevTranscript = (items) => {
   let t = 0;
@@ -123,8 +122,6 @@ function EditorJobLoader({ jobId, clipIndex, onClose }) {
     fetch(getApiUrl(`/api/status/${jobId}`))
       .then((r) => {
         if (r.status === 404 || r.status === 410) {
-          // The project is gone (its folder was deleted): forget its card too.
-          removeProject(jobId);
           throw Object.assign(new Error('missing'), { missing: true });
         }
         return r.ok ? r.json() : Promise.reject(new Error(`status ${r.status}`));
@@ -141,11 +138,11 @@ function EditorJobLoader({ jobId, clipIndex, onClose }) {
       <div className="flex min-h-screen items-center justify-center bg-zinc-950 px-6 text-center text-white">
         <div className="max-w-sm">
           <h1 className="text-lg font-semibold">
-            {error.missing ? 'This project is no longer available' : "Couldn't open this project"}
+            {error.missing ? "Couldn't find this project" : "Couldn't open this project"}
           </h1>
           <p className="mt-2 text-sm text-zinc-400">
             {error.missing
-              ? "Its files were deleted, so there's nothing to open. It's been removed from your recent projects."
+              ? 'Check the project folder and try again. Its card is still in your recent projects.'
               : `Something went wrong while loading it (${error.message}). Go back and try again.`}
           </p>
           <button

@@ -1,11 +1,9 @@
 // Client-side project history.
 // Projects are kept on the server until you delete them (JOB_RETENTION_SECONDS
 // defaults to permanent), so we just persist lightweight metadata in
-// localStorage to power the "Recent projects" grid on the homepage — the
-// server (via openProject's pollJob check) is the only source of truth for
-// whether a project actually still exists. A card stuck on 'processing' (e.g.
-// the tab closed before the job finished) stays that way until you click it —
-// don't guess it's gone here.
+// localStorage to power the "Recent projects" grid on the homepage.
+// A missing project in a server response does not prove its files are gone:
+// the server may be having trouble reading them, or looking in another folder.
 
 const KEY = 'openshorts_projects';
 const MAX = 30;
@@ -81,6 +79,21 @@ export function updateProject(id, patch) {
 
 export function removeProject(id) {
   return save(getProjects().filter((p) => p.id !== id));
+}
+
+// Keep the card unless the server confirms it removed the project folder.
+export async function deleteProject(apiUrl, id) {
+  const res = await fetch(apiUrl(`/api/jobs/${encodeURIComponent(id)}`), { method: 'DELETE' });
+  if (!res.ok) {
+    const error = new Error(`Project deletion failed (${res.status})`);
+    error.status = res.status;
+    throw error;
+  }
+  const result = await res.json();
+  if (result?.success !== true || result?.removed !== true) {
+    throw new Error('Could not confirm that the project folder was deleted');
+  }
+  return removeProject(id);
 }
 
 // Processing checklist, driven by the backend's explicit stage markers
@@ -380,30 +393,6 @@ export function progressFromLogs(logs, status) {
     else if (r.state === 'active') got += w / 2;
   }
   return total ? Math.max(0.03, Math.min(0.97, got / total)) : 0.03;
-}
-
-// Drop saved projects the server no longer has (their folder was deleted
-// outside the app). Only trusts a real answer from the server: if it can't be
-// reached, nothing is removed. Projects started in the last two minutes are
-// kept, in case the server hasn't listed them yet. Returns the new list, or
-// null when nothing changed.
-export async function pruneMissingProjects(apiUrl, keepIds = []) {
-  let known;
-  try {
-    const res = await fetch(apiUrl('/api/status/all'));
-    if (!res.ok) return null;
-    const data = await res.json();
-    if (!Array.isArray(data?.jobs)) return null;
-    known = new Set(data.jobs.map((j) => j.job_id));
-  } catch {
-    return null;
-  }
-  const keep = new Set(keepIds.filter(Boolean));
-  const now = Date.now();
-  const list = getProjects();
-  const next = list.filter((p) => known.has(p.id) || keep.has(p.id) || (p.createdAt && now - p.createdAt < 120000));
-  if (next.length === list.length) return null;
-  return save(next);
 }
 
 // Give uploaded-video projects a proper cover: when the saved one is missing

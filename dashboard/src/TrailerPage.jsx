@@ -5,14 +5,13 @@ import {
   phaseFromLogs,
   addProject,
   updateProject,
-  removeProject,
+  deleteProject,
   getProjects,
   isTrailerProject,
   coverFromString,
   thumbFromPayload,
   captureVideoFrame,
   progressFromLogs,
-  pruneMissingProjects,
   repairDarkThumbnails,
 } from './lib/projectHistory';
 import ProjectThumb from './components/ProjectThumb';
@@ -172,14 +171,10 @@ export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGem
     };
   }, [status, jobId]);
 
-  // Once at start: drop trailers whose folder was deleted outside the app, and
-  // give uploads with a black (or no) cover a real frame from the video.
+  // Give uploads with a black (or no) cover a real frame from the video.
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const pruned = await pruneMissingProjects(getApiUrl);
-      if (cancelled) return;
-      if (pruned) setProjects(pruned.filter(isTrailerProject));
       const repaired = await repairDarkThumbnails(getApiUrl, isTrailerProject);
       if (!cancelled && repaired) setProjects(repaired.filter(isTrailerProject));
     })();
@@ -203,11 +198,6 @@ export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGem
       for (const id of ids) {
         try {
           const res = await fetch(getApiUrl(`/api/status/${id}`));
-          if (res.status === 404 || res.status === 410) {
-            // Gone from the server (folder deleted, or lost in a restart).
-            removeProject(id);
-            continue;
-          }
           if (!res.ok) continue;
           const data = await res.json();
           if (cancelled) return;
@@ -689,15 +679,20 @@ export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGem
                     onClick={async (e) => {
                       e.stopPropagation();
                       if (!window.confirm('Delete this trailer? This permanently deletes the project and its files.')) return;
-                      let res;
-                      try { res = await fetch(getApiUrl(`/api/jobs/${p.id}`), { method: 'DELETE' }); }
-                      catch { /* offline / already gone — drop the local card below */ }
-                      if (res && res.status === 409) {
-                        window.alert('This trailer is still processing — you can delete it once it finishes.');
+                      try {
+                        const remaining = await deleteProject(getApiUrl, p.id);
+                        setProjects(remaining.filter(isTrailerProject));
+                        if (p.id === jobId) {
+                          setJobId(null);
+                          setStatus('idle');
+                          setShowModal(false);
+                        }
+                      } catch (error) {
+                        window.alert(error.status === 409
+                          ? 'This trailer is still processing — you can delete it once it finishes.'
+                          : 'Could not confirm this trailer was deleted. Its card has been kept. Check the project folder and try again.');
                         return;
                       }
-                      removeProject(p.id);
-                      setProjects(getProjects().filter(isTrailerProject));
                     }}
                     className="absolute top-2 right-2 p-1.5 rounded-lg bg-black/60 border border-edge text-muted opacity-0 group-hover:opacity-100 hover:text-red-400 hover:border-red-400/50 transition-all"
                   >

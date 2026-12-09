@@ -10,7 +10,7 @@ import TrailerPage from './TrailerPage';
 import ProcessingModal from './components/ProcessingModal';
 import YouTubeAccess from './components/YouTubeAccess';
 import EditorView from './components/editor/EditorView';
-import { getProjects, addProject, updateProject, removeProject, phaseFromLogs, titleFromPayload, thumbFromPayload, coverFromString, fetchVideoTitle, captureVideoFrame, isTrailerProject, progressFromLogs, pruneMissingProjects, repairDarkThumbnails } from './lib/projectHistory';
+import { getProjects, addProject, updateProject, deleteProject, phaseFromLogs, titleFromPayload, thumbFromPayload, coverFromString, fetchVideoTitle, captureVideoFrame, isTrailerProject, progressFromLogs, repairDarkThumbnails } from './lib/projectHistory';
 import ProjectThumb from './components/ProjectThumb';
 import { getClipList, setClipList, addToClipList } from './lib/clipState';
 import { GEMINI_MODEL_STORAGE_KEY, getStoredGeminiModel } from './lib/geminiModels';
@@ -85,12 +85,12 @@ const LEGACY_SESSION_KEY = 'openshorts_session_v1';
 // app's page reloads.
 const RECOVERY_GREETED_KEY = 'openshorts_recovery_greeted';
 // Sanity backstop for a genuinely ancient localStorage blob (e.g. months-old
-// browser tab) — NOT a job-expiry timer. The server is the source of truth for
-// whether a job still exists (see pollJob's 404/410 -> JobExpiredError below);
-// projects are kept until you delete them, so this no longer mirrors any
+// browser tab) — NOT a job-expiry timer. Projects are kept until you delete
+// them, so this no longer mirrors any
 // server-side retention window.
 const SESSION_MAX_AGE = 30 * 24 * 3600000; // 30 days
 const MAX_POLL_FAILURES = 5;
+const POLL_RETRY_DELAY_MS = 30000;
 
 const formatJobDuration = (seconds) => {
   if (seconds == null || Number.isNaN(Number(seconds))) return null;
@@ -113,7 +113,7 @@ class JobExpiredError extends Error {
 const pollJob = async (jobId) => {
   const res = await fetch(getApiUrl(`/api/status/${jobId}`));
   if (res.status === 404 || res.status === 410) {
-    throw new JobExpiredError('Job expired or server restarted');
+    throw new JobExpiredError('Project is unavailable right now');
   }
   if (!res.ok) throw new Error(`Status check failed (${res.status})`);
   return res.json();
@@ -233,9 +233,10 @@ function App() {
   const [quickTool, setQuickTool] = useState(null); // null | 'captions' | 'editor'
   const [quickToolJobId, setQuickToolJobId] = useState(null);
   const [processingJobIds, setProcessingJobIds] = useState(() => (
-    getProjects().filter((p) => p.status === 'processing').map((p) => p.id)
+    getProjects().filter((p) => p.status === 'processing' && !isTrailerProject(p)).map((p) => p.id)
   ));
   const pollFailureCounts = useRef({});
+  const pollRetryAt = useRef({});
   const trackedProcessOutcomes = useRef(new Set());
   const processingOperations = useRef(new Map());
   const generateMoreRun = useRef(0);
@@ -433,10 +434,7 @@ function App() {
           .catch((e) => {
             if (cancelled) return;
             localStorage.removeItem(SESSION_KEY);
-            if (e instanceof JobExpiredError) {
-              setProjects(updateProject(session.jobId, { status: 'expired' }));
-              setProcessingJobIds((ids) => ids.filter((id) => id !== session.jobId));
-            }
+            console.warn('Could not restore the project session', e);
           });
       }
     } catch (e) {
@@ -468,15 +466,10 @@ function App() {
     }
   }, [jobId, status, results, activeTab]);
 
-  // Tidy the Recent projects grid once at start: drop projects whose folder
-  // was deleted outside the app, and give uploads with a black (or no) cover
-  // a real frame from the video.
+  // Give uploads with a black (or no) cover a real frame from the video.
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const pruned = await pruneMissingProjects(getApiUrl);
-      if (cancelled) return;
-      if (pruned) setProjects(pruned);
       const repaired = await repairDarkThumbnails(getApiUrl, (p) => !isTrailerProject(p));
       if (!cancelled && repaired) setProjects(repaired);
     })();
@@ -641,9 +634,15 @@ function App() {
       const nextIds = [];
 
       for (const id of processingJobIds) {
+        if (Date.now() < (pollRetryAt.current[id] || 0)) {
+          nextIds.push(id);
+          continue;
+        }
         try {
           const data = await pollJob(id);
           if (cancelled) return;
+          delete pollFailureCounts.current[id];
+          delete pollRetryAt.current[id];
           console.log("Job status:", id, data);
 
           if (id === jobId) {
@@ -730,35 +729,20 @@ function App() {
             nextIds.push(id);
           }
         } catch (e) {
-          if (e instanceof JobExpiredError) {
-            console.warn("Dropping expired job", id);
-            setProjects(updateProject(id, { status: 'expired' }));
-            delete pollFailureCounts.current[id];
-            if (id === jobId) {
-              setStatus('idle');
-              setJobId(null);
-              setResults(null);
-              setLogs(["This recovered job expired or the backend restarted. Start a new job when you're ready."]);
-              setProcessingMedia(null);
-              localStorage.removeItem(SESSION_KEY);
-            }
-          } else {
-            const failures = (pollFailureCounts.current[id] || 0) + 1;
-            pollFailureCounts.current[id] = failures;
-            console.warn("Polling temporarily failed", id, e);
-            if (failures < MAX_POLL_FAILURES) {
-              nextIds.push(id);
-            } else {
+          if (cancelled) return;
+          const failures = (pollFailureCounts.current[id] || 0) + 1;
+          pollFailureCounts.current[id] = failures;
+          console.warn('Polling temporarily failed', id, e);
+          if (failures >= MAX_POLL_FAILURES) {
+            pollRetryAt.current[id] = Date.now() + POLL_RETRY_DELAY_MS;
+            if (failures === MAX_POLL_FAILURES) {
               captureError(e, { area: 'process_poll' });
-              setProjects(updateProject(id, { status: 'expired' }));
-              delete pollFailureCounts.current[id];
               if (id === jobId) {
-                setStatus('error');
-                setLogs(prev => [...prev, "Backend is not reachable. Polling paused so the app does not spam requests."]);
-                localStorage.removeItem(SESSION_KEY);
+                setLogs((prev) => [...prev, 'Could not check this project. We will keep trying.']);
               }
             }
           }
+          nextIds.push(id);
         }
       }
 
@@ -1230,9 +1214,7 @@ function App() {
     } catch (e) {
       captureError(e, { area: 'project_open' });
       if (e instanceof JobExpiredError) {
-        setProjects(removeProject(p.id));
-        setProcessingJobIds((ids) => ids.filter((id) => id !== p.id));
-        alert("This project's files are gone (its folder was deleted, or the server restarted before it finished), so it was removed from Recent projects.");
+        alert("Could not find this project right now. Check your project folder and try again. Its card is still in Recent projects.");
       } else {
         // Network blip / 500 / etc — not evidence the project is gone, don't
         // mislabel it as expired.
@@ -1257,21 +1239,18 @@ function App() {
         ? `Cancel "${p.title}"? It stops processing and the project is discarded.`
         : `Delete "${p.title}"? This permanently deletes the project and its files.`;
       if (!window.confirm(confirmMessage)) return;
-      let res;
       try {
-        res = await fetch(getApiUrl(`/api/jobs/${p.id}`), { method: 'DELETE' });
+        const remaining = await deleteProject(getApiUrl, p.id);
+        setProjects(remaining);
+        setProcessingJobIds((ids) => ids.filter((id) => id !== p.id));
+        delete pollFailureCounts.current[p.id];
+        delete pollRetryAt.current[p.id];
+        if (p.id === jobId) handleReset();
       } catch (error) {
         captureError(error, { area: 'project_delete' });
-        window.alert(`Could not ${proc ? 'cancel' : 'delete'} this project. Check your connection and try again.`);
+        window.alert(`Could not confirm this project was ${proc ? 'cancelled and deleted' : 'deleted'}. Its card has been kept. Check the project folder and try again.`);
         return;
       }
-      if (!res.ok && res.status !== 404) {
-        const error = new Error(`Project deletion failed with status ${res.status}`);
-        captureError(error, { area: 'project_delete' });
-        window.alert(`Could not ${proc ? 'cancel' : 'delete'} this project. Try again.`);
-        return;
-      }
-      setProjects(removeProject(p.id));
       track('project_deleted', { result_category: proc ? 'cancelled' : 'deleted' });
     };
     return (
