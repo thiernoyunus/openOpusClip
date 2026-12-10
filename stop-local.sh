@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Free the OpenShorts dev ports (backend 8000, renderer 3100, dashboard 5175).
+# Free the OpenOpusClips dev ports (backend 8000, renderer 3100, dashboard 5175).
 # Run this before switching which tool runs the app (e.g. Codex <-> Claude),
 # or any time you hit a "port in use" error from an orphaned process.
 set -u
@@ -17,4 +17,4 @@ for port in 8000 3100 5175; do
   fi
 done
 
-echo "Done. All OpenShorts dev ports are free."
+echo "Done. All OpenOpusClips dev ports are free."

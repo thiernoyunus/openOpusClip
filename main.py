@@ -971,7 +971,7 @@ OPENSHORTS_FAILURE:download:youtube_auth_required
 
 ❌ YouTube requires a signed-in viewer for this video.
 
-NEXT STEP: In OpenShorts Settings, choose YouTube access → Sign in to YouTube, then retry.
+NEXT STEP: In OpenOpusClips Settings, choose YouTube access → Sign in to YouTube, then retry.
 """
     return f"""
 ❌ ================================================================= ❌
