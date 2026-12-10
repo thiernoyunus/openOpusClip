@@ -101,7 +101,6 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
     const [mode, setMode] = useState('url'); // 'url' | 'file'
     const [url, setUrl] = useState('');
     const [files, setFiles] = useState([]);
-    const [acknowledged, setAcknowledged] = useState(false);
     const [submitting, setSubmitting] = useState(false);
     const [whisperModel, setWhisperModel] = useState('base');
     // 'cohere-nano' (default) | 'cohere' | 'whisper' = built-in (free, local) | 'soniox' = cloud API
@@ -228,7 +227,7 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
 
     const handleSubmit = async (e) => {
         e.preventDefault();
-        if (!acknowledged || sonioxBlocked || captionsBlocked || submitting) return;
+        if (sonioxBlocked || captionsBlocked || submitting) return;
         const clip = buildClipSettings();
         if (mode === 'url' && url) {
             onProcess({ type: 'url', payload: url, acknowledged: true, whisperModel, transcriptionEngine, tool, ...clip });
@@ -537,24 +536,13 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
                     )}
                 </div>
 
-                <label className="flex items-start gap-2 mt-5 text-xs text-zinc-400 cursor-pointer select-none">
-                    <input
-                        type="checkbox"
-                        checked={acknowledged}
-                        onChange={(e) => setAcknowledged(e.target.checked)}
-                        className="mt-0.5 accent-primary cursor-pointer"
-                    />
-                    <span>
-                        I confirm I own this content or have the rights to process it. I am responsible for any content I submit. See our <a href="/#legal" target="_blank" rel="noopener noreferrer" className="text-primary underline" onClick={(e) => e.stopPropagation()}>Terms & Privacy</a>.
-                    </span>
-                </label>
                 </div>
                 )}
 
                 <button
                     type="submit"
                     data-tour="media-submit"
-                    disabled={!acknowledged || sonioxBlocked || captionsBlocked || submitting || (mode === 'url' && !url) || (mode === 'file' && files.length === 0)}
+                    disabled={sonioxBlocked || captionsBlocked || submitting || (mode === 'url' && !url) || (mode === 'file' && files.length === 0)}
                     className="w-full mt-4 py-3 rounded-lg bg-fg text-[#18181b] font-medium text-sm hover:bg-white active:scale-[0.99] transition-all disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-2"
                 >
                     {isProcessing ? (
