@@ -63,6 +63,8 @@ export default function RemotionPreview({
         player.addEventListener('play', handlePlay);
         player.addEventListener('pause', handlePause);
         player.addEventListener('ended', handleEnded);
+        // autoPlay fires 'play' from the player's own mount, before we listen.
+        if (player.isPlaying()) handlePlay();
         return () => {
             player.removeEventListener('play', handlePlay);
             player.removeEventListener('pause', handlePause);
