@@ -258,7 +258,7 @@ const appSteps = [
     popover: {
       title: 'Your Gemini key',
       description:
-        "Gemini is the AI brain behind OpenShorts. The key is a ticket that lets the app use it — it's what watches your video and picks the best moments. You need it to make clips. I'll take you to Settings now.",
+        "Gemini is the AI brain behind OpenOpusClips. The key is a ticket that lets the app use it — it's what watches your video and picks the best moments. You need it to make clips. I'll take you to Settings now.",
       side: 'right',
     },
   },
