@@ -13,7 +13,7 @@ import type { SubtitleConfig, SubtitleStyle } from "../lib/types";
 import { groupCaptionsIntoBlocks, getActiveWordIndex } from "../lib/captions";
 import { dominantDir } from "../lib/rtl";
 import { getFontStack, captionFontFaces, BUNDLED_CAPTION_FONTS } from "../lib/fonts";
-import { getCaptionTemplate, resolveTemplateId, captionWordSpacing } from "../lib/captionTemplates";
+import { getCaptionTemplate, resolveTemplateId, captionWordSpacing, wordGrowth, useWordPush } from "../lib/captionTemplates";
 import { Lottie, type LottieAnimationData } from "@remotion/lottie";
 import { animatedSlug, lottieUrl } from "../lib/animatedEmoji.ts";
 
@@ -506,10 +506,12 @@ function applyWordMotion(
   stackEmphasis: boolean,
   key: number,
   space: { after: number; y: number } = { after: 0, y: 0 },
-  rtl = false
+  rtl = false,
+  /** Sideways nudge so a grown neighbour has room (useWordPush). */
+  push: { shift: number; ref: (el: HTMLElement | null) => void } | null = null
 ): React.ReactNode {
   const padded = space.after > 0 || space.y > 0;
-  if (motion == null && gateOpacity == null && !padded) {
+  if (motion == null && gateOpacity == null && !padded && !push) {
     return <span key={key} dir="auto" style={{ display: "contents" }}>{rendered}</span>;
   }
   const style: React.CSSProperties = { display: "inline-block" };
@@ -530,7 +532,10 @@ function applyWordMotion(
     else style.marginRight = space.after;
     style.paddingBlock = space.y;
   }
-  return <span key={key} dir="auto" style={style}>{rendered}</span>;
+  if (push && push.shift) {
+    style.transform = [`translateX(${push.shift.toFixed(2)}px)`, style.transform].filter(Boolean).join(" ");
+  }
+  return <span key={key} ref={push?.ref} dir="auto" style={style}>{rendered}</span>;
 }
 
 /** How long a block lingers after its last word, clamped to the next block. */
@@ -770,13 +775,23 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
     // once per line in the emoji row below, so the word renders plain here.
     return firstOfSpan[i] && emojiPlacement === "inline" ? `${text} ${word.emoji}` : text;
   });
-  const spacing = captionWordSpacing(
-    template,
-    wordTexts,
-    style,
-    uppercase,
-    block.words.map((w) => w.highlight === true)
+  const spacing = captionWordSpacing(template, wordTexts, style, uppercase);
+  // The spoken word (and any highlighted keyword) is drawn bigger; nudge the
+  // words beside it aside by just that much while it is big.
+  const pushing = !columnStack && (template.activeScale ?? 1) > 1;
+  const growth = block.words.map((w, i) =>
+    pushing
+      ? wordGrowth(
+          template,
+          i === activeIndex,
+          w.highlight === true,
+          frame,
+          Math.round(((w.startMs - block.startMs) / 1000) * fps),
+          fps
+        )
+      : 0
   );
+  const wordPush = useWordPush(block.words.length, growth, template.growFrom);
 
   // Only the explicit fade preset fades out at the tail. Other Submagic-style
   // choices keep their settled pose until the next caption block replaces them.
@@ -891,7 +906,8 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
             i,
             // a column stack has no side-by-side neighbours to make room for
             { after: columnStack ? 0 : spacing.after[i], y: spacing.y },
-            blockDir === "rtl"
+            blockDir === "rtl",
+            pushing ? { shift: wordPush.shifts[i], ref: wordPush.ref(i) } : null
           );
         })}
         {lineEmojis.length > 0 && (

@@ -67,6 +67,19 @@ export interface CaptionTemplate {
    * captionWordSpacing().
    */
   activeScale?: number;
+  /**
+   * The scale the spoken word holds once its pop has settled, when lower than
+   * activeScale (1 = the growth is only a brief entrance overshoot).
+   * Defaults to activeScale.
+   */
+  settledScale?: number;
+  /**
+   * Exact growth curve of the spoken word (fraction bigger, frames since it
+   * started), for templates whose pop isn't the usual "grow, then settle".
+   */
+  growthCurve?: (t: number, fps: number) => number;
+  /** Where the word grows from. "left" = transform-origin on its left edge. */
+  growFrom?: "center" | "left";
   /** Extra px a word's paint reaches past its box on each side (e.g. a 3D extrusion). */
   spreadPx?: number;
   renderWord: (args: WordRenderArgs) => React.ReactNode;
@@ -104,45 +117,113 @@ function boxStyle(style: SubtitleStyle): React.CSSProperties {
 }
 
 /**
- * Extra space to put after each word so the spoken word never touches its
- * neighbours. The flex gap is the base space; when a template scales the
- * spoken word up (pop, Hormozi, MrBeast...) or draws a thick outline, part of
- * that gap gets painted over. For each pair of neighbours this works out how
- * much is painted over (by whichever of the two grows more, or both when one
- * is a highlighted keyword that stays big) and returns the
- * missing px as a margin after the first word. It is the same whichever word
- * is being spoken, so the line never shifts as the highlight moves. All zeros
- * for templates that don't need it.
- *
- * Word width is estimated from its length (we can't measure inside a
- * deterministic render); the estimate leans wide, so it errs on more space.
+ * Resting space between words, plus a little room above/below for a grown
+ * word. Only covers what is ALWAYS there: a thick outline or extrusion painted
+ * past the word's box. The spoken word growing is handled separately by
+ * useWordPush(), which moves its neighbours aside only while it is big, so
+ * the line keeps normal spacing at rest.
  */
 export function captionWordSpacing(
   template: CaptionTemplate,
   texts: string[],
   style: SubtitleStyle,
-  uppercase: boolean,
-  /** Words that stay big after they're spoken (keyword highlights). */
-  staysBig: boolean[] = []
+  _uppercase?: boolean,
+  _staysBig?: boolean[]
 ): { after: number[]; y: number } {
   const fs = style.fontSize;
   const scale = template.activeScale ?? 1;
-  const em = (uppercase ? 0.64 : 0.55) + (style.letterSpacing ?? 0);
-  const grow = texts.map((t) => ((scale - 1) / 2) * Array.from(t).length * fs * em);
   const stroke = Math.max(0, style.borderWidth || 0) + (template.spreadPx ?? 0);
-  const minSpace = fs * 0.15; // visible space we always want between two words
+  const minSpace = fs * 0.1; // visible space we always want between two outlines
   const gap = fs * 0.28 * (style.wordSpacing ?? 1);
-  const after = texts.map((_, i) => {
-    if (i + 1 >= texts.length) return 0;
-    // Usually only one of the pair is big at a time. A highlighted keyword
-    // stays big though, so next to one both words can be big at once.
-    const both = staysBig[i] || staysBig[i + 1];
-    const reach = both ? grow[i] + grow[i + 1] : Math.max(grow[i], grow[i + 1]);
-    return Math.max(0, Math.round(reach + 2 * stroke + minSpace - gap));
-  });
+  const extra = Math.max(0, Math.round(2 * stroke + minSpace - gap));
+  const after = texts.map((_, i) => (i + 1 < texts.length ? extra : 0));
   // Rows: the grown word's top/bottom reach into the line above/below.
   const y = Math.max(0, Math.round((((scale - 1) / 2) * fs * 0.8 - fs * 0.12) / 2));
   return { after, y };
+}
+
+/**
+ * How much bigger a word is drawn right now, as a fraction (0.2 = 20% bigger).
+ * The spoken word ramps up over its first few frames (matching the templates'
+ * quick pop) and a highlighted keyword that stays big counts fully.
+ */
+export function wordGrowth(
+  template: CaptionTemplate,
+  isActive: boolean,
+  staysBig: boolean,
+  frame: number,
+  wordStartFrame: number,
+  fps = 30
+): number {
+  const t0 = frame - wordStartFrame;
+  if (template.growthCurve) {
+    return isActive && t0 >= 0 ? Math.max(0, template.growthCurve(t0, fps)) : 0;
+  }
+  const peak = (template.activeScale ?? 1) - 1;
+  if (peak <= 0) return 0;
+  const settled = Math.min(peak, (template.settledScale ?? template.activeScale ?? 1) - 1);
+  const t = frame - wordStartFrame;
+  if (staysBig && t >= 0 && !isActive) return settled;
+  if (!isActive && !staysBig) return 0;
+  // quick pop up to the peak, then ease back to where the word stays
+  return t <= 3
+    ? peak * Math.max(0, t / 3)
+    : interpolate(t, [3, 10], [peak, settled], { extrapolateRight: "clamp" });
+}
+
+type WordBox = { x: number; cy: number; w: number; h: number };
+
+/**
+ * A CSS scale doesn't push the words beside it away, so a spoken word that
+ * pops up runs into its neighbours. This measures where each word sits (its
+ * normal, unscaled layout) and returns a sideways shift per word: words on
+ * the same row as a grown word move away from it by exactly how much it grew
+ * on that side. Nothing reflows (a transform, not a margin), so a line never
+ * re-wraps mid-caption, and at rest every shift is 0, so spacing stays normal.
+ *
+ * Attach `ref(i)` to each word's wrapper (an inline-block element).
+ */
+export function useWordPush(count: number, growth: number[], growFrom: "center" | "left" = "center") {
+  const els = React.useRef<(HTMLElement | null)[]>([]);
+  const [boxes, setBoxes] = React.useState<(WordBox | null)[]>([]);
+  const any = growth.some((g) => g > 0);
+
+  React.useLayoutEffect(() => {
+    if (!any) return;
+    const next = els.current.slice(0, count).map((el) =>
+      el ? { x: el.offsetLeft, cy: el.offsetTop + el.offsetHeight / 2, w: el.offsetWidth, h: el.offsetHeight } : null
+    );
+    const same =
+      next.length === boxes.length &&
+      next.every((b, i) => {
+        const o = boxes[i];
+        return b === o || (b && o && b.x === o.x && b.cy === o.cy && b.w === o.w && b.h === o.h);
+      });
+    if (!same) setBoxes(next);
+  });
+
+  const shifts = growth.map(() => 0);
+  if (any) {
+    for (let k = 0; k < count; k++) {
+      const bk = boxes[k];
+      if (!bk || !(growth[k] > 0)) continue;
+      // grows evenly both ways, or all to the right when pinned on its left edge
+      const push = growFrom === "left" ? growth[k] * bk.w : (growth[k] * bk.w) / 2;
+      for (let j = 0; j < count; j++) {
+        const bj = boxes[j];
+        if (j === k || !bj) continue;
+        // same row: centres within half a line of each other
+        if (Math.abs(bj.cy - bk.cy) > Math.min(bj.h, bk.h) / 2) continue;
+        if (bj.x < bk.x) {
+          if (growFrom !== "left") shifts[j] -= push;
+        } else shifts[j] += push;
+      }
+    }
+  }
+  const ref = (i: number) => (el: HTMLElement | null) => {
+    els.current[i] = el;
+  };
+  return { ref, shifts };
 }
 
 // --- classic word (none / pop / karaoke / word-highlight) -------------------
@@ -246,6 +327,7 @@ function classicTemplate(
     },
     containerStyle: boxStyle,
     activeScale: animation === "pop" ? 1.24 : 1,
+    settledScale: animation === "pop" ? 1.2 : 1,
     renderWord: (args) => <ClassicWord {...args} animation={animation} />,
   };
 }
@@ -895,6 +977,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     grouping: { maxWords: 4, maxChars: 22 },
     defaultStyle: { template: "hormozi", animation: "none", captionAnimation: "pop-in", wordAnimation: "none", emojiAnimation: "bounce-in", fontFamily: "Montserrat", fontSize: 74, fontColor: "#FFFFFF", highlightColor: "#FFE000", borderColor: "#000000", borderWidth: 7, bgColor: "#000000", bgOpacity: 0, letterSpacing: 0.05 },
     activeScale: 1.2,
+    settledScale: 1.16,
     renderWord: (args) => <HormoziWord {...args} />,
   },
   {
@@ -905,6 +988,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     grouping: { maxWords: 4, maxChars: 24 },
     defaultStyle: { template: "tiktok-bounce", animation: "none", captionAnimation: "scale-bounce", wordAnimation: "none", emojiAnimation: "bounce-in-wiggle", fontFamily: "Inter", fontSize: 64, fontColor: "#FFFFFF", highlightColor: "#3DD68C", borderColor: "#000000", borderWidth: 4, bgColor: "#000000", bgOpacity: 0 },
     activeScale: 1.1,
+    settledScale: 1,
     renderWord: (args) => <TikTokBounceWord {...args} />,
   },
   {
@@ -926,6 +1010,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     grouping: { maxWords: 3, maxChars: 20 },
     defaultStyle: { template: "mrbeast", animation: "none", captionAnimation: "scale-bounce", wordAnimation: "none", emojiAnimation: "bounce-in", fontFamily: "Gabarito", fontSize: 74, fontColor: "#FFFFFF", highlightColor: "#FFE000", borderColor: "#000000", borderWidth: 7, bgColor: "#000000", bgOpacity: 0 },
     activeScale: 1.32,
+    settledScale: 1.22,
     renderWord: (args) => <MrBeastWord {...args} />,
   },
   {
@@ -1009,6 +1094,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     grouping: { maxWords: 3, maxChars: 18 },
     defaultStyle: { template: "zoom-rush", animation: "none", captionAnimation: "zoom-in", wordAnimation: "none", emojiAnimation: "pop-in", fontFamily: "Anton", fontSize: 84, fontColor: "#FFFFFF", highlightColor: "#00E0FF", borderColor: "#0A0A0A", borderWidth: 2, bgColor: "#000000", bgOpacity: 0 },
     activeScale: 1.07,
+    settledScale: 1.06,
     renderWord: (args) => <ZoomRushWord {...args} />,
   },
   {
@@ -1019,6 +1105,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     grouping: { maxWords: 3, maxChars: 20 },
     defaultStyle: { template: "squash-pop", animation: "none", captionAnimation: "scale-bounce", wordAnimation: "none", emojiAnimation: "bounce-in", fontFamily: "Gabarito", fontSize: 70, fontColor: "#FFFFFF", highlightColor: "#FFD23F", borderColor: "#1B1B1B", borderWidth: 3, bgColor: "#000000", bgOpacity: 0 },
     activeScale: 1.18,
+    settledScale: 1,
     renderWord: (args) => <SquashPopWord {...args} />,
   },
   {
@@ -1030,6 +1117,8 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     grouping: { maxWords: 3, maxChars: 18 },
     defaultStyle: { template: "chrome-shine", animation: "none", captionAnimation: "fade-in", wordAnimation: "none", emojiAnimation: "scale", fontFamily: "Anton", fontSize: 84, fontColor: "#FFFFFF", highlightColor: "#FFFFFF", borderColor: "#111111", borderWidth: 2, bgColor: "#000000", bgOpacity: 0 },
     activeScale: 1.08,
+    // only the 8% entrance overshoot; back to normal size after ~9 frames
+    growthCurve: (t, fps) => 0.08 * (1 - spring({ frame: t, fps, config: { mass: 0.5, stiffness: 200, damping: 12 }, durationInFrames: 9 })),
     spreadPx: 1,
     renderWord: (args) => <ChromeShineWord {...args} />,
   },
@@ -1166,6 +1255,10 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     defaultStyle: { template: "editorial-emphasis", animation: "none", captionAnimation: "fade-in", wordAnimation: "none", emojiAnimation: "fade-in", fontFamily: "Inter", fontSize: 64, fontColor: "#F5F0D0", highlightColor: "#FFFFFF", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
     // grows from its left edge only, so it needs double the room on the right
     activeScale: 1.32,
+    settledScale: 1,
+    // starts 12% big, pinned on its left edge, and springs down to normal
+    growthCurve: (t, fps) => 0.12 * (1 - entrySpring(t, fps)),
+    growFrom: "left",
     renderWord: (args) => <EditorialWord {...args} />,
   },
   {
