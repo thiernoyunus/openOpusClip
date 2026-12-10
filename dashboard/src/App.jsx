@@ -1263,8 +1263,8 @@ function App() {
           fallback={<Scissors size={20} className="text-zinc-700" />}
         >
           {proc && (
-            <div className="absolute left-2 bottom-2 max-w-[calc(100%-1rem)]">
-              <span className="flex items-center gap-2 bg-black/70 border border-viral/50 text-viral text-xs px-2.5 py-1.5 rounded-lg">
+            <div className="absolute inset-0 flex items-center justify-center p-2">
+              <span className="flex items-center gap-2 max-w-full min-w-0 bg-black/70 border border-viral/50 text-viral text-xs px-2.5 py-1.5 rounded-lg">
                 <span className="w-3 h-3 shrink-0 rounded-full border-2 border-viral/30 border-t-viral animate-spin" />
                 <span className="truncate">{phase}…</span>
               </span>
