@@ -40,7 +40,7 @@ const RailItem = ({ icon: Icon, label, active, onClick }) => (
 const Sidebar = ({ activeTab, onNavigate, onOpenSettings }) => (
   <div className="w-[60px] bg-background border-r border-edge flex flex-col items-center py-4 shrink-0">
     <div className="w-9 h-9 rounded-lg overflow-hidden border border-edge mb-5 shrink-0">
-      <img src="/logo-openshorts.png" alt="OpenShorts" className="w-full h-full object-cover" />
+      <img src="/logo-openshorts.png" alt="OpenOpusClips" className="w-full h-full object-cover" />
     </div>
 
     <nav className="flex-1 flex flex-col gap-1.5 w-full">
@@ -1263,8 +1263,8 @@ function App() {
           fallback={<Scissors size={20} className="text-zinc-700" />}
         >
           {proc && (
-            <div className="absolute left-2 bottom-2 max-w-[calc(100%-1rem)]">
-              <span className="flex items-center gap-2 bg-black/70 border border-viral/50 text-viral text-xs px-2.5 py-1.5 rounded-lg">
+            <div className="absolute inset-0 flex items-center justify-center p-2">
+              <span className="flex items-center gap-2 max-w-full min-w-0 bg-black/70 border border-viral/50 text-viral text-xs px-2.5 py-1.5 rounded-lg">
                 <span className="w-3 h-3 shrink-0 rounded-full border-2 border-viral/30 border-t-viral animate-spin" />
                 <span className="truncate">{phase}…</span>
               </span>
@@ -1447,7 +1447,7 @@ function App() {
                   <span className="text-[10px] bg-zinc-500/10 border border-white/10 px-2 py-0.5 rounded text-zinc-400 uppercase tracking-wider">Optional</span>
                 </div>
                 <p className="text-sm text-zinc-400 mb-6 leading-relaxed">
-                  Add a <strong>Zernio</strong> key only if you want to publish or schedule clips to TikTok, Instagram Reels, YouTube Shorts and more directly from OpenShorts.
+                  Add a <strong>Zernio</strong> key only if you want to publish or schedule clips to TikTok, Instagram Reels, YouTube Shorts and more directly from OpenOpusClips.
                   Clip generation works without it.
                 </p>
                 <div className="space-y-4">
@@ -1607,14 +1607,8 @@ function App() {
           {/* View: Dashboard homepage (idle / processing / error) — Opus-style */}
           {activeTab === 'dashboard' && !(viewingResults && results) && (
             <div className="h-full overflow-y-auto custom-scrollbar animate-[fadeIn_0.3s_ease-out]">
-              {/* Hero: submit card over faint wordmark */}
+              {/* Hero: submit card */}
               <div className="relative px-6 pt-20 pb-10">
-                <div className="pointer-events-none absolute inset-x-0 top-12 flex justify-center overflow-hidden">
-                  <span className="font-display font-semibold text-[120px] leading-none text-white/[0.035] tracking-tighter select-none whitespace-nowrap">
-                    OpenShorts
-                  </span>
-                </div>
-
                 <div data-tour="media-input" className="relative max-w-lg mx-auto">
                   <MediaInput
                     onProcess={handleProcess}
@@ -1783,7 +1777,7 @@ function App() {
           <div className="bg-[#18181b] border border-white/10 rounded-2xl p-6 max-w-md w-full mx-4 space-y-4 shadow-2xl" onClick={(e) => e.stopPropagation()}>
             <h2 className="text-lg font-bold text-white">Gemini API Key Required</h2>
             <p className="text-sm text-zinc-400">
-              OpenShorts needs a <strong className="text-zinc-200">Gemini</strong> API key to generate clips. Zernio is optional and only used for social publishing & scheduling.
+              OpenOpusClips needs a <strong className="text-zinc-200">Gemini</strong> API key to generate clips. Zernio is optional and only used for social publishing & scheduling.
             </p>
 
             {/* Gemini block */}

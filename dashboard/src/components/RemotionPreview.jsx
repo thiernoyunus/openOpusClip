@@ -20,6 +20,8 @@ import { ShortVideo } from '@remotion-src/compositions/ShortVideo';
  * @param {function} [props.onPlay] - Called with current time (s) when playback starts
  * @param {function} [props.onPause] - Called with current time (s) when playback pauses
  * @param {function} [props.onEnded] - Called when playback reaches the end (loop off)
+ * @param {boolean} [props.controls] - Show the player's own controls and click-to-play (default true)
+ * @param {object} [props.playerRef] - Ref that receives the player, for callers that play/pause it themselves
  */
 export default function RemotionPreview({
     videoUrl,
@@ -35,12 +37,15 @@ export default function RemotionPreview({
     onPlay = null,
     onPause = null,
     onEnded = null,
+    controls = true,
+    playerRef: externalPlayerRef = null,
 }) {
     const fps = 30;
     const durationInFrames = Math.max(1, Math.round(durationInSeconds * fps));
     const compositionWidth = framing?.outputWidth ?? 1080;
     const compositionHeight = framing?.outputHeight ?? 1920;
-    const playerRef = useRef(null);
+    const ownPlayerRef = useRef(null);
+    const playerRef = externalPlayerRef || ownPlayerRef;
 
     // Keep the latest callbacks in a ref so the listener effect can run once on
     // mount instead of re-subscribing every render (callers pass inline fns).
@@ -58,12 +63,14 @@ export default function RemotionPreview({
         player.addEventListener('play', handlePlay);
         player.addEventListener('pause', handlePause);
         player.addEventListener('ended', handleEnded);
+        // autoPlay fires 'play' from the player's own mount, before we listen.
+        if (player.isPlaying()) handlePlay();
         return () => {
             player.removeEventListener('play', handlePlay);
             player.removeEventListener('pause', handlePause);
             player.removeEventListener('ended', handleEnded);
         };
-    }, []);
+    }, [playerRef]);
 
     const inputProps = useMemo(
         () => ({
@@ -95,7 +102,8 @@ export default function RemotionPreview({
                     width: '100%',
                     height: '100%',
                 }}
-                controls
+                controls={controls}
+                clickToPlay={controls}
                 autoPlay={autoPlay}
                 loop={loop}
             />

@@ -6,7 +6,7 @@ PIDS=()
 
 cleanup() {
   echo
-  echo "Stopping OpenShorts..."
+  echo "Stopping OpenOpusClips..."
   for pid in "${PIDS[@]}"; do
     kill "$pid" 2>/dev/null || true
   done
@@ -69,7 +69,7 @@ echo "Starting dashboard on http://localhost:5175/#app"
 PIDS+=("$!")
 
 echo
-echo "OpenShorts is starting. Open http://localhost:5175/#app"
+echo "OpenOpusClips is starting. Open http://localhost:5175/#app"
 echo "Press Ctrl+C here to stop everything."
 
 wait

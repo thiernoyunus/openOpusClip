@@ -3139,7 +3139,7 @@ async def get_social_connect_url(platform: str, api_key: str = Header(..., alias
     profiles = await _zernio_request("GET", "/profiles", api_key)
     raw = profiles.get("profiles", profiles) if isinstance(profiles, dict) else profiles
     if not isinstance(raw, list) or not raw:
-        created = await _zernio_request("POST", "/profiles", api_key, json_body={"name": "OpenShorts"})
+        created = await _zernio_request("POST", "/profiles", api_key, json_body={"name": "OpenOpusClips"})
         default = created.get("profile", created) if isinstance(created, dict) else created
     else:
         default = next((p for p in raw if p.get("isDefault")), raw[0])
