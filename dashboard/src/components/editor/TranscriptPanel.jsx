@@ -1,12 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState, useCallback } from 'react';
-import { Clock, FileText, Scissors, Smile, Wand2, X, Plus, Loader2, Pencil, EyeOff, Eye } from 'lucide-react';
+import { Clock, FileText, Scissors, Smile, Wand2, X, Plus, Loader2, Pencil, EyeOff, Eye, RotateCcw, ChevronDown, ChevronUp } from 'lucide-react';
 import { EDITOR_FPS } from './EditorCanvas';
 import { wordSourceToOutput, sourceToOutputAll } from '@remotion-src/lib/edl';
-import { detectFillerCuts, detectPauseCuts, visibleTranscriptPauses } from './speechCleanup';
+import { detectFillerCuts, detectPauseCuts, visibleTranscriptPauses, findFillers, summarizeFillers, SURE_FILLERS } from './speechCleanup';
 
 const PAUSE_MIN_OPTIONS = [200, 300, 500, 1000];
 const DEFAULT_PAUSE_MIN_MS = 300;
 const PAUSE_MIN_KEY = 'openshorts.pauseMinMs';
+// Which filler words the user ticked or unticked, remembered on this device.
+const FILLER_CHOICE_KEY = 'openshorts.fillerChoice';
 import EmojiPicker from './EmojiPicker';
 import { retextPhrase, setPhraseEmoji, clearEmojis, spanIndices } from './phraseEdit';
 
@@ -38,7 +40,7 @@ const Word = React.memo(function Word({ index, word, isActive, suppressHighlight
             }}
             title={
                 isCut
-                    ? 'Removed from the clip'
+                    ? 'Removed from the clip. Click to restore it.'
                     : captionHidden
                       ? "Caption hidden (still in the video). Click to restore."
                       : 'Click to edit or remove, drag across words to select a phrase. Double-click to edit text.'
@@ -98,7 +100,7 @@ const PauseChip = React.memo(function PauseChip({ pause, selected, isCut, inSel,
             data-transcript-pause=""
             data-pause-index={pause.index}
             onClick={() => onPauseClick(pause)}
-            title={isCut ? 'Pause already cut' : 'Click to select this pause for cutting'}
+            title={isCut ? 'Pause cut. Click to restore it.' : 'Click to cut this pause'}
             className={`inline-flex items-center align-baseline mx-0.5 px-1 py-px text-xs leading-4 transition-colors ${
                 // Inside a selected phrase the chip sits on the highlight band
                 // (a lime ring fills the space around it) so the band stays whole.
@@ -159,6 +161,32 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
     const changePauseMin = useCallback((ms) => {
         setPauseMinMs(ms);
         try { localStorage.setItem(PAUSE_MIN_KEY, String(ms)); } catch { /* storage blocked */ }
+    }, []);
+    // Per filler word: true = remove it, false = keep it. Words never touched
+    // fall back to SURE_FILLERS ("um"/"uh" on, "like"/"so" off).
+    const [fillerChoice, setFillerChoice] = useState(() => {
+        try {
+            const saved = JSON.parse(localStorage.getItem(FILLER_CHOICE_KEY));
+            return saved && typeof saved === 'object' ? saved : {};
+        } catch {
+            return {};
+        }
+    });
+    const [fillerListOpen, setFillerListOpen] = useState(false);
+    // Which ticked filler the up/down arrows last jumped to (-1 = none yet).
+    const [fillerStep, setFillerStep] = useState(-1);
+    const isFillerChosen = useCallback(
+        (key) => fillerChoice[key] ?? SURE_FILLERS.has(key),
+        [fillerChoice]
+    );
+    const chooseFillers = useCallback((keys, on) => {
+        setFillerChoice((prev) => {
+            const next = { ...prev };
+            keys.forEach((k) => { next[k] = on; });
+            try { localStorage.setItem(FILLER_CHOICE_KEY, JSON.stringify(next)); } catch { /* storage blocked */ }
+            return next;
+        });
+        setFillerStep(-1);
     }, []);
     const containerRef = useRef(null);
     const emojiInteractingRef = useRef(false);
@@ -461,18 +489,15 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
                 suppressClickRef.current = false;
                 return;
             }
-            if (isCutByWord[index]) {
-                // removed content: nothing to seek/select (use Undo to restore)
-                setSel(null);
-                return;
-            }
             const cur = selRef.current;
             setSelectedPause(null);
             if (e.shiftKey && cur) {
                 setSel({ anchor: cur.anchor, focus: index });
             } else {
+                // A removed word is selectable too (the toolbar offers
+                // Restore), but has no spot on the timeline to seek to.
                 setSel({ anchor: index, focus: index });
-                seekToWord(word);
+                if (!isCutByWord[index]) seekToWord(word);
             }
         },
         [isCutByWord, seekToWord]
@@ -546,6 +571,32 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
         () => selCaptionIndices.filter((i) => !isCutByWord[i]),
         [selCaptionIndices, isCutByWord]
     );
+    // Selected words already removed from the video: what Restore brings back.
+    const selCutCount = selCaptionIndices.length - selKeptIndices.length;
+
+    // Put the removed words in the selection back, leaving every other edit
+    // alone (Undo would also roll back anything done since). Runs of removed
+    // words next to each other in the same clip come back as one range, so the
+    // tiny gaps between them return too.
+    const handleRestore = () => {
+        if (!selRange) return;
+        const ranges = [];
+        let run = null;
+        const flush = () => {
+            if (run) ranges.push({ startFrame: run.start, endFrame: run.end });
+            run = null;
+        };
+        wordRows.slice(selRange.lo, selRange.hi + 1).forEach(({ word, index, clipId }) => {
+            if (!isCutByWord[index]) { flush(); return; }
+            const { start, end } = wordToSource(word);
+            if (run && run.clipId === clipId) run.end = end;
+            else { flush(); run = { clipId, start, end }; }
+        });
+        flush();
+        if (ranges.length > 0) dispatch({ type: 'RESTORE_SOURCE_RANGE', ranges });
+        setSel(null);
+    };
+
     // Emojis on the selected words (toolbar offers Remove when there are any).
     const selectedEmojis = [...new Set(selKeptIndices.map((i) => captions[i]?.emoji).filter(Boolean))];
     // The word the open picker writes to, so it can show that word's emoji.
@@ -605,9 +656,8 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
         const el = e.target.closest('[data-transcript-word]');
         if (!el) return;
         const index = Number(el.dataset.transcriptWord);
-        if (isCutByWord[index]) return;
         dragRef.current = { anchor: index, moved: false };
-    }, [isCutByWord]);
+    }, []);
 
     const onListMouseOver = useCallback((e) => {
         const drag = dragRef.current;
@@ -635,11 +685,11 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
             const cur = selRef.current;
             const lo = cur ? Math.min(posByIndex.get(cur.anchor) ?? 0, posByIndex.get(cur.focus) ?? 0) : null;
             const first = lo != null ? wordRows[lo] : null;
-            if (first) seekToWord(first.word);
+            if (first && !isCutByWord[first.index]) seekToWord(first.word);
         };
         window.addEventListener('mouseup', onUp);
         return () => window.removeEventListener('mouseup', onUp);
-    }, [posByIndex, wordRows, seekToWord]);
+    }, [posByIndex, wordRows, seekToWord, isCutByWord]);
 
     // Toolbar position: recompute the anchor word's on-screen rect whenever the
     // selection, the transcript scroll, or the window size changes (popupTick).
@@ -692,6 +742,37 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
         };
     }, [sel, dismissToolbar]);
 
+    // Where the pause popover sits: measured when the chip is clicked and
+    // again on scroll/resize.
+    const [pausePos, setPausePos] = useState(null);
+    // Screen spot right under a pause chip, or null when it's scrolled away.
+    const measurePause = useCallback((pauseIndex) => {
+        const scroll = containerRef.current;
+        const el = scroll?.querySelector(`[data-pause-index="${pauseIndex}"]`);
+        if (!el || !scroll) return null;
+        const r = el.getBoundingClientRect();
+        const bounds = scroll.getBoundingClientRect();
+        return r.bottom < bounds.top || r.top > bounds.bottom ? null : { top: r.bottom, left: r.left };
+    }, []);
+    const selectedPauseRef = useRef(null);
+    useEffect(() => {
+        selectedPauseRef.current = selectedPause;
+    }, [selectedPause]);
+    useEffect(() => {
+        const scroll = containerRef.current;
+        if (!scroll) return;
+        const remeasure = () => {
+            const p = selectedPauseRef.current;
+            if (p) setPausePos(measurePause(p.index));
+        };
+        scroll.addEventListener('scroll', remeasure, { passive: true });
+        window.addEventListener('resize', remeasure);
+        return () => {
+            scroll.removeEventListener('scroll', remeasure);
+            window.removeEventListener('resize', remeasure);
+        };
+    }, [measurePause]);
+
     const seekToPause = useCallback(
         (pause) => {
             const p = playerRef.current;
@@ -709,9 +790,10 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
         (pause) => {
             setSel(null);
             setSelectedPause(pause);
+            setPausePos(measurePause(pause.index));
             if (!cutPauseKeys.has(pause.index)) seekToPause(pause);
         },
-        [cutPauseKeys, seekToPause]
+        [cutPauseKeys, seekToPause, measurePause]
     );
 
     const handleCutPause = () => {
@@ -721,14 +803,70 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
         setSelectedPause(null);
     };
 
+    const handleRestorePause = () => {
+        if (!selectedPause) return;
+        const { start, end } = pauseToSource(selectedPause);
+        dispatch({ type: 'RESTORE_SOURCE_RANGE', ranges: [{ startFrame: start, endFrame: end }] });
+        setSelectedPause(null);
+    };
+
+    // The pause's Cut/Restore buttons float right under the clicked chip, so
+    // there's no trip to the bottom of the panel.
+
+    // Escape or a click elsewhere closes the pause popover.
+    useEffect(() => {
+        if (!selectedPause) return;
+        const onKey = (e) => { if (e.key === 'Escape') setSelectedPause(null); };
+        const onDown = (e) => {
+            if (e.target.closest?.('[data-transcript-pause],[data-pause-popover]')) return;
+            setSelectedPause(null);
+        };
+        window.addEventListener('keydown', onKey);
+        document.addEventListener('mousedown', onDown);
+        return () => {
+            window.removeEventListener('keydown', onKey);
+            document.removeEventListener('mousedown', onDown);
+        };
+    }, [selectedPause]);
+
+    // Filler words actually in the clip (still in the video), per word with
+    // a count, for the Speech cleanup checklist.
+    const fillersFound = useMemo(() => findFillers(captions, isCutByWord), [captions, isCutByWord]);
+    const fillerSummary = useMemo(() => summarizeFillers(fillersFound), [fillersFound]);
+    const chosenFillers = useMemo(
+        () => new Set(fillerSummary.filter((f) => isFillerChosen(f.key)).map((f) => f.key)),
+        [fillerSummary, isFillerChosen]
+    );
+    const chosenFillerHits = useMemo(
+        () => fillersFound.filter((f) => chosenFillers.has(f.key)),
+        [fillersFound, chosenFillers]
+    );
+    const allFillersChosen = fillerSummary.length > 0 && chosenFillers.size === fillerSummary.length;
+
+    // Up/down arrows: jump to each ticked filler in turn, selected in the
+    // transcript, so you can hear whether a "like" is a filler or a real word.
+    const stepFiller = (dir) => {
+        const n = chosenFillerHits.length;
+        if (n === 0) return;
+        const nextStep = fillerStep < 0 ? (dir > 0 ? 0 : n - 1) : (fillerStep + dir + n) % n;
+        setFillerStep(nextStep);
+        const hit = chosenFillerHits[nextStep];
+        setSelectedPause(null);
+        setSel({ anchor: hit.indices[0], focus: hit.indices[hit.indices.length - 1] });
+        seekToWord(captions[hit.indices[0]]);
+        containerRef.current
+            ?.querySelector(`[data-transcript-word="${hit.indices[0]}"]`)
+            ?.scrollIntoView({ block: 'center' });
+    };
+
     const applyCleanup = useCallback(() => {
         const ranges = [
-            ...(removeFillers ? detectFillerCuts(captions, framing) : []),
+            ...(removeFillers ? detectFillerCuts(captions, framing, chosenFillers, isCutByWord) : []),
             ...(removePauses ? detectPauseCuts(captions, framing, pauseMinMs) : []),
         ];
         if (ranges.length > 0) dispatch({ type: 'CUT_SOURCE_RANGE', ranges });
         setCleanupOpen(false);
-    }, [removeFillers, removePauses, pauseMinMs, captions, framing, dispatch]);
+    }, [removeFillers, removePauses, pauseMinMs, captions, framing, dispatch, chosenFillers, isCutByWord]);
 
     const selCount = selRange ? selRange.hi - selRange.lo + 1 : 0;
 
@@ -755,17 +893,93 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
                     </button>
                 </div>
                 {cleanupOpen && (
-                    <div className="absolute right-4 top-full mt-1 z-30 w-56 bg-surface2 border border-edge rounded-lg shadow-lg p-3 text-xs">
+                    <div className="absolute left-4 top-full mt-1 z-30 w-72 bg-surface2 border border-edge rounded-lg shadow-lg p-3 text-xs">
                         <p className="text-[11px] text-muted mb-2">Auto-detect and remove:</p>
-                        <label className="flex items-center gap-2 mb-1.5 cursor-pointer text-zinc-300">
-                            <input
-                                type="checkbox"
-                                checked={removeFillers}
-                                onChange={(e) => setRemoveFillers(e.target.checked)}
-                                className="accent-viral"
-                            />
-                            Remove filler words
-                        </label>
+                        <div className="flex items-center gap-2 mb-1.5 text-zinc-300">
+                            <label className="flex flex-1 items-center gap-2 cursor-pointer">
+                                <input
+                                    type="checkbox"
+                                    checked={removeFillers}
+                                    onChange={(e) => setRemoveFillers(e.target.checked)}
+                                    className="accent-viral"
+                                />
+                                Remove filler words
+                            </label>
+                            {/* Step through each ticked filler to hear it in context. */}
+                            <button
+                                type="button"
+                                onClick={() => stepFiller(-1)}
+                                disabled={chosenFillerHits.length === 0}
+                                title="Previous filler word"
+                                className="p-0.5 rounded text-zinc-400 hover:text-fg hover:bg-white/10 disabled:opacity-30"
+                            >
+                                <ChevronUp size={13} />
+                            </button>
+                            <span className="text-[11px] text-muted tabular-nums min-w-[2.5em] text-center">
+                                {chosenFillerHits.length === 0
+                                    ? '0'
+                                    : `${fillerStep < 0 ? '-' : fillerStep + 1}/${chosenFillerHits.length}`}
+                            </span>
+                            <button
+                                type="button"
+                                onClick={() => stepFiller(1)}
+                                disabled={chosenFillerHits.length === 0}
+                                title="Next filler word"
+                                className="p-0.5 rounded text-zinc-400 hover:text-fg hover:bg-white/10 disabled:opacity-30"
+                            >
+                                <ChevronDown size={13} />
+                            </button>
+                        </div>
+                        <div className={`mb-2.5 pl-5 ${removeFillers ? '' : 'opacity-40 pointer-events-none'}`}>
+                            {fillerSummary.length === 0 ? (
+                                <p className="text-[11px] text-muted">No filler words found in this clip.</p>
+                            ) : (
+                                <>
+                                    <button
+                                        type="button"
+                                        onClick={() => setFillerListOpen((v) => !v)}
+                                        className="w-full flex items-center justify-between px-2 py-1.5 rounded-md bg-surface border border-edge text-[11px] text-zinc-300 hover:border-white/20"
+                                    >
+                                        {allFillersChosen
+                                            ? 'All filler words'
+                                            : chosenFillers.size === 0
+                                              ? 'No words picked'
+                                              : `${chosenFillers.size} of ${fillerSummary.length} words`}
+                                        {fillerListOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                                    </button>
+                                    {fillerListOpen && (
+                                        <div className="mt-1 rounded-md bg-surface border border-edge p-1.5 max-h-48 overflow-y-auto custom-scrollbar">
+                                            <label className="flex items-center gap-2 px-1 py-1 cursor-pointer text-zinc-200">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={allFillersChosen}
+                                                    onChange={(e) => chooseFillers(fillerSummary.map((f) => f.key), e.target.checked)}
+                                                    className="accent-viral"
+                                                />
+                                                Select all
+                                            </label>
+                                            <div className="h-px bg-edge my-1" />
+                                            {fillerSummary.map((f) => (
+                                                <label
+                                                    key={f.key}
+                                                    className="flex items-center gap-2 px-1 py-1 cursor-pointer text-zinc-300"
+                                                    title={f.sure ? undefined : 'Can be a real word. Use the arrows to check each one.'}
+                                                >
+                                                    <input
+                                                        type="checkbox"
+                                                        checked={chosenFillers.has(f.key)}
+                                                        onChange={(e) => chooseFillers([f.key], e.target.checked)}
+                                                        className="accent-viral"
+                                                    />
+                                                    <span className="flex-1">{f.key}</span>
+                                                    <span className="text-[10px] text-muted tabular-nums">{f.count}</span>
+                                                </label>
+                                            ))}
+                                        </div>
+                                    )}
+                                </>
+                            )}
+                        </div>
                         <label className="flex items-center gap-2 mb-1.5 cursor-pointer text-zinc-300">
                             <input
                                 type="checkbox"
@@ -791,7 +1005,7 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
                         <div className="flex items-center gap-2">
                             <button
                                 onClick={applyCleanup}
-                                disabled={!removeFillers && !removePauses}
+                                disabled={!(removeFillers && chosenFillers.size > 0) && !removePauses}
                                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-viral/15 border border-viral/40 text-viral hover:bg-viral/25 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                             >
                                 <Wand2 size={12} /> Apply
@@ -966,7 +1180,7 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
                 Edit (one word, or the whole phrase in one box), Emoji (a phrase
                 gets one emoji for its whole duration), Remove/Restore caption,
                 Remove caption+video. */}
-            {selCount > 0 && toolbarPos && editingIndex === null && !dragging && (
+            {selCount > 0 && toolbarPos && editingIndex === null && !dragging && !cleanupOpen && (
                 <div
                     data-transcript-toolbar=""
                     className="fixed z-[130] flex items-center gap-0.5 -translate-y-full -translate-x-0 rounded-lg border border-edge bg-[#17171b] shadow-2xl p-1"
@@ -1015,38 +1229,63 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
                             <X size={13} /> Remove {selectedEmojis.length === 1 ? selectedEmojis[0] : 'emojis'}
                         </button>
                     )}
-                    <button
-                        onClick={handleToggleCaption}
-                        title={allHidden ? 'Show this caption again' : 'Hide the caption but keep the video'}
-                        className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs text-zinc-200 hover:bg-white/10 transition-colors"
-                    >
-                        {allHidden ? <><Eye size={13} /> Restore caption</> : <><EyeOff size={13} /> Remove caption</>}
-                    </button>
-                    <button
-                        onClick={handleCut}
-                        title="Remove these words from the video and the caption"
-                        className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs text-red-300 hover:bg-red-500/20 transition-colors"
-                    >
-                        <Scissors size={13} /> Remove caption &amp; video
-                    </button>
+                    {/* Removed words in the selection: bring just these back. */}
+                    {selCutCount > 0 && (
+                        <button
+                            data-toolbar-restore=""
+                            onClick={handleRestore}
+                            title="Put the removed words back in the video and the captions"
+                            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs text-lime-300 hover:bg-lime-300/15 transition-colors"
+                        >
+                            <RotateCcw size={13} /> {selCutCount === 1 ? 'Restore word' : `Restore ${selCutCount} words`}
+                        </button>
+                    )}
+                    {selKeptIndices.length > 0 && (
+                        <button
+                            onClick={handleToggleCaption}
+                            title={allHidden ? 'Show this caption again' : 'Hide the caption but keep the video'}
+                            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs text-zinc-200 hover:bg-white/10 transition-colors"
+                        >
+                            {allHidden ? <><Eye size={13} /> Restore caption</> : <><EyeOff size={13} /> Remove caption</>}
+                        </button>
+                    )}
+                    {selKeptIndices.length > 0 && (
+                        <button
+                            onClick={handleCut}
+                            title="Remove these words from the video and the caption"
+                            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs text-red-300 hover:bg-red-500/20 transition-colors"
+                        >
+                            <Scissors size={13} /> Remove caption &amp; video
+                        </button>
+                    )}
                 </div>
             )}
 
-            {selectedPause && (
-                <div className="shrink-0 border-t border-edge p-2.5 flex items-center gap-2 bg-[#050506]">
-                    <button
-                        onClick={handleCutPause}
-                        disabled={cutPauseKeys.has(selectedPause.index)}
-                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-500/15 border border-red-500/40 text-xs text-red-300 hover:bg-red-500/25 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-                    >
-                        <Scissors size={13} /> Cut {selectedPause.label} pause
-                    </button>
-                    <button
-                        onClick={() => setSelectedPause(null)}
-                        className="text-[11px] text-muted hover:text-fg px-2 py-1"
-                    >
-                        Cancel
-                    </button>
+            {/* Pause popover, right under the clicked pause chip. */}
+            {selectedPause && pausePos && (
+                <div
+                    data-pause-popover=""
+                    className="fixed z-[130] flex items-center gap-0.5 rounded-lg border border-edge bg-[#17171b] shadow-2xl p-1"
+                    style={{ top: pausePos.top + 6, left: Math.max(8, pausePos.left - 12) }}
+                >
+                    {cutPauseKeys.has(selectedPause.index) ? (
+                        <button
+                            onClick={handleRestorePause}
+                            title="Put this pause back in the video"
+                            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs text-lime-300 hover:bg-lime-300/15 transition-colors"
+                        >
+                            <RotateCcw size={13} /> Restore {selectedPause.label} pause
+                        </button>
+                    ) : (
+                        <button
+                            autoFocus
+                            onClick={handleCutPause}
+                            title="Cut this pause out of the video"
+                            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs text-red-300 hover:bg-red-500/20 transition-colors"
+                        >
+                            <Scissors size={13} /> Cut {selectedPause.label} pause
+                        </button>
+                    )}
                 </div>
             )}
 

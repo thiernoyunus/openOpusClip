@@ -10,6 +10,7 @@
     "test:analytics": "node src/analyticsSanitizer.selfcheck.mjs",
     "test:emoji": "node src/components/editor/emojiCatalog.selfcheck.mjs",
     "test:phrase": "node src/components/editor/phraseEdit.selfcheck.mjs",
+    "test:cleanup": "node src/components/editor/speechCleanup.selfcheck.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

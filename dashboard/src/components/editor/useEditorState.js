@@ -1,6 +1,7 @@
 import { useReducer } from 'react';
 import { cropForFace, smoothedFaceRect, panelsForLayout } from '@remotion-src/compositions/ReframedVideo';
 import { framingToClips, outputDurationFrames } from '@remotion-src/lib/edl';
+import { restoreRangeToClips } from './clipRestore';
 
 const HISTORY_LIMIT = 50;
 const MIN_CLIP_LEN = 2; // frames — keeps every clip seekable / non-degenerate
@@ -401,6 +402,18 @@ export const editorReducer = (state, action) => {
             for (const r of ranges) clips = cutRangeFromClips(clips, r.startFrame, r.endFrame);
             if (clips.length === 0) return state; // refuse cutting everything
             if (totalClipSource(clips) === before) return state; // nothing removed
+            return withHistory({ ...state.framing, clips });
+        }
+        case 'RESTORE_SOURCE_RANGE': {
+            // Bring back one or more removed SOURCE ranges (restore a single
+            // removed word or pause from the transcript), without undoing any
+            // other edit. Batched into ONE history entry.
+            const ranges = action.ranges ?? [];
+            if (ranges.length === 0) return state;
+            const before = totalClipSource(state.framing.clips);
+            let clips = state.framing.clips;
+            for (const r of ranges) clips = restoreRangeToClips(clips, r.startFrame, r.endFrame, newClipId);
+            if (totalClipSource(clips) === before) return state; // nothing restored
             return withHistory({ ...state.framing, clips });
         }
         case 'SET_TRANSITIONS':
