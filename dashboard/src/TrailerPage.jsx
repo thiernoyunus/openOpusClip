@@ -18,7 +18,8 @@ import ProjectThumb from './components/ProjectThumb';
 import { getApiUrl } from './config';
 import { getStoredGeminiModel } from './lib/geminiModels';
 import { aiHeaders, hasAiKey } from './lib/aiSettings';
-import { TRANSCRIPTION_GROUPS, DEFAULT_ENGINE, transcriptionValue, parseTranscriptionValue } from './lib/transcriptionModels';
+import { DEFAULT_ENGINE, transcriptionValue, parseTranscriptionValue } from './lib/transcriptionModels';
+import TranscriptionPicker from './components/TranscriptionPicker';
 
 // Transcription choices live in lib/transcriptionModels.js (shared with
 // MediaInput). Soniox is only usable with a key saved in Settings on the main
@@ -541,33 +542,22 @@ export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGem
               </span>
             </label>
 
-            <label className="block mt-5">
+            <div className="block mt-5">
               <span className="block text-xs font-medium text-zinc-400 mb-2">Transcription</span>
-              <select
+              <TranscriptionPicker
                 value={transcriptionValue(transcriptionEngine, whisperModel)}
-                onChange={(e) => {
-                  const next = parseTranscriptionValue(e.target.value, whisperModel);
+                onChange={(v) => {
+                  const next = parseTranscriptionValue(v, whisperModel);
                   setTranscriptionEngine(next.engine);
                   setWhisperModel(next.whisperModel);
                 }}
-                className="input-field cursor-pointer"
-              >
-                {TRANSCRIPTION_GROUPS.map((group) => (
-                  <optgroup key={group.label} label={group.label}>
-                    {group.options.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label} - {opt.help}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-              </select>
+              />
               {transcriptionEngine === 'soniox' && !sonioxKey && (
                 <span className="block text-[11px] text-amber-400/90 mt-2">
                   Add your Soniox API key in Settings (main app) to use this engine.
                 </span>
               )}
-            </label>
+            </div>
 
             <label className="flex items-start gap-2 mt-5 text-xs text-zinc-400 cursor-pointer select-none">
               <input
