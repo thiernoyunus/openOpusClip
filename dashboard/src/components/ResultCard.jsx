@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Download, Share2, Instagram, Youtube, Video, CheckCircle, AlertCircle, X, Loader2, Copy, Wand2, Calendar, Clock, Play, ArrowUp, ArrowDown, FileText, Crop, Flame, Check, Trash2 } from 'lucide-react';
+import { Download, Share2, Instagram, Youtube, Video, CheckCircle, AlertCircle, X, Loader2, Copy, Wand2, Calendar, Clock, Play, Pause, ArrowUp, ArrowDown, FileText, Crop, Flame, Check, Trash2 } from 'lucide-react';
 import { getApiUrl } from '../config';
 import { captureError, track } from '../analytics';
 import RemotionPreview from './RemotionPreview';
@@ -51,7 +51,9 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
     const [showModal, setShowModal] = useState(false);
     const [confirmDelete, setConfirmDelete] = useState(false);
     const [deleting, setDeleting] = useState(false);
-    const [playing, setPlaying] = useState(false);
+    const [playing, setPlaying] = useState(false);   // the card's player has been started (stays true while paused)
+    const [paused, setPaused] = useState(true);
+    const previewPlayerRef = React.useRef(null);
     const [captions, setCaptions] = useState([]);
     const videoRef = React.useRef(null);
     // Where the visible player was last left, in seconds. The plain <video> and
@@ -446,6 +448,26 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
     const transcriptText = captions.map((c) => c.text).join(' ');
     const durSec = Math.floor(effectiveDuration);
     const useFramingPreview = isEdited || !!previewSubtitles;
+    // The card's player, whichever one is showing (both have play() and pause()).
+    const cardPlayer = () => (useFramingPreview ? previewPlayerRef.current : videoRef.current);
+
+    // Like Opus Clip: the round button plays and pauses in place; a click
+    // anywhere else on the card opens the clip, even while it's playing.
+    const togglePlay = (e) => {
+        e.stopPropagation();
+        if (!playing) {
+            setPlaying(true);
+            if (!useFramingPreview && videoRef.current) videoRef.current.play();
+            return;
+        }
+        const p = cardPlayer();
+        if (!p) return;
+        if (paused) p.play(); else p.pause();
+    };
+    const openClip = () => {
+        if (!paused) cardPlayer()?.pause();
+        setOpenIndex(index);
+    };
     const renderPct = renderProgress != null ? `${renderProgress}%` : null;
 
     const ActionBtn = ({ icon: Icon, label, onClick, loading, primary, ...rest }) => (
@@ -466,7 +488,7 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
             <div data-tour="clip-card" className="group flex flex-col animate-[fadeIn_0.4s_ease-out]">
                 <div
                     className={`relative aspect-[9/16] rounded-xl overflow-hidden bg-black border cursor-pointer ${picked ? 'border-viral' : scheduled ? 'border-emerald-500/50' : 'border-edge'}`}
-                    onClick={() => { if (!playing) setOpenIndex(index); }}
+                    onClick={openClip}
                 >
                     {playing && useFramingPreview ? (
                         <RemotionPreview
@@ -476,9 +498,11 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
                             durationInSeconds={effectiveDuration}
                             subtitles={isEdited ? (framingFull.subtitles ?? null) : previewSubtitles}
                             loop={false}
-                            onPlay={(t) => { lastPreviewTimeRef.current = t; onPlay && onPlay(clip.start + t); }}
-                            onPause={(t) => { if (typeof t === 'number') lastPreviewTimeRef.current = t; onPause && onPause(); }}
-                            onEnded={() => setPlaying(false)}
+                            controls={false}
+                            playerRef={previewPlayerRef}
+                            onPlay={(t) => { setPaused(false); lastPreviewTimeRef.current = t; onPlay && onPlay(clip.start + t); }}
+                            onPause={(t) => { setPaused(true); if (typeof t === 'number') lastPreviewTimeRef.current = t; onPause && onPause(); }}
+                            onEnded={() => { setPaused(true); setPlaying(false); }}
                         />
                     ) : (
                     <video
@@ -486,12 +510,11 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
                         src={currentVideoUrl}
                         playsInline
                         preload="metadata"
-                        controls={playing}
                         className="w-full h-full object-cover"
-                        onPlay={() => { const t = videoRef.current ? videoRef.current.currentTime : 0; onPlay && onPlay(clip.start + t); }}
-                        onPause={() => onPause && onPause()}
+                        onPlay={() => { setPaused(false); const t = videoRef.current ? videoRef.current.currentTime : 0; onPlay && onPlay(clip.start + t); }}
+                        onPause={() => { setPaused(true); onPause && onPause(); }}
                         onTimeUpdate={(e) => { lastPreviewTimeRef.current = e.currentTarget.currentTime; }}
-                        onEnded={() => { setPlaying(false); if (videoRef.current) videoRef.current.currentTime = 0; }}
+                        onEnded={() => { setPaused(true); setPlaying(false); if (videoRef.current) videoRef.current.currentTime = 0; }}
                     />
                     )}
                     <button
@@ -509,17 +532,16 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
                     </button>
                     <span className="absolute top-2 right-2 bg-black/65 text-white text-[11px] font-medium px-1.5 py-0.5 rounded tabular-nums">{fmtTime(durSec)}</span>
 
-                    {!playing && (
-                        <div className="absolute inset-0 flex items-center justify-center bg-black/10 group-hover:bg-black/25 transition-colors pointer-events-none">
-                            <button
-                                onClick={(e) => { e.stopPropagation(); setPlaying(true); if (!useFramingPreview) videoRef.current && videoRef.current.play(); }}
-                                className="w-12 h-12 rounded-full bg-black/55 backdrop-blur flex items-center justify-center text-white pointer-events-auto hover:bg-black/75 active:scale-95 transition-all"
-                                aria-label="Play clip"
-                            >
-                                <Play size={22} className="ml-0.5" />
-                            </button>
-                        </div>
-                    )}
+                    {/* Shown on hover; while playing it hides when the pointer leaves. */}
+                    <div className={`absolute inset-0 flex items-center justify-center transition-colors pointer-events-none ${paused ? 'bg-black/10 group-hover:bg-black/25' : ''}`}>
+                        <button
+                            onClick={togglePlay}
+                            className={`w-12 h-12 rounded-full bg-black/55 backdrop-blur flex items-center justify-center text-white pointer-events-auto hover:bg-black/75 active:scale-95 transition-all focus-visible:opacity-100 ${paused ? '' : 'opacity-0 group-hover:opacity-100'}`}
+                            aria-label={paused ? 'Play clip' : 'Pause clip'}
+                        >
+                            {paused ? <Play size={22} className="ml-0.5" /> : <Pause size={22} />}
+                        </button>
+                    </div>
 
                 </div>
 
