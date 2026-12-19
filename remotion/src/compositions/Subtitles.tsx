@@ -13,7 +13,7 @@ import type { SubtitleConfig, SubtitleStyle } from "../lib/types";
 import { groupCaptionsIntoBlocks, getActiveWordIndex } from "../lib/captions";
 import { dominantDir } from "../lib/rtl";
 import { getFontStack, captionFontFaces, BUNDLED_CAPTION_FONTS } from "../lib/fonts";
-import { getCaptionTemplate, resolveTemplateId, captionWordSpacing, wordGrowth, useWordPush } from "../lib/captionTemplates";
+import { getCaptionTemplate, resolveTemplateId, captionWordSpacing, wordGrowth, useWordPush, captionOutlineStyle } from "../lib/captionTemplates";
 import { Lottie, type LottieAnimationData } from "@remotion/lottie";
 import { animatedSlug, lottieUrl } from "../lib/animatedEmoji.ts";
 
@@ -664,7 +664,9 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
   const { style, position } = config;
 
   const template = getCaptionTemplate(resolveTemplateId(style));
-  const fontStack = getFontStack(template.font ?? style.fontFamily);
+  // The user's font choice wins; the template's font is only the fallback
+  // (picking a style already sets style.fontFamily to its signature font).
+  const fontStack = getFontStack(style.fontFamily ?? template.font);
   const uppercase = style.uppercase ?? template.uppercase ?? false;
 
   const currentTimeMs = block.startMs + (frame / fps) * 1000;
@@ -720,7 +722,7 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
         justifyContent: "center",
         ...(POSITION_MAP[placePosition] ?? POSITION_MAP.bottom),
       };
-  const containerStyle = template.containerStyle?.(style) ?? {};
+  const containerStyle = { ...captionOutlineStyle(template, style), ...(template.containerStyle?.(style) ?? {}) };
   // Generic vertical stacking: lay the words out in a centered column. Templates
   // that draw their own stack (podcast's emphasis-aware layout) opt out and keep
   // the row-wrap container.
@@ -730,7 +732,9 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
   // word. Inline emojis stay baked into the word text below. "none" → no emojis.
   const emojiPlacement = style.emojiPlacement ?? "above-word";
   const emojiAnimation = style.emojiAnimation ?? "pop-in";
-  const wordAnimation = style.wordAnimation ?? "none";
+  // Styles that animate their own words skip the extra word animation, so the
+  // two entrances don't stack on top of each other.
+  const wordAnimation = template.ownWordMotion ? "none" : style.wordAnimation ?? "none";
   // Animated is chosen per emoji in the picker, so each one carries its own
   // flag. Anything Google has no artwork for stays the plain character.
   // A phrase emoji is carried by every word of its phrase but shows once per
