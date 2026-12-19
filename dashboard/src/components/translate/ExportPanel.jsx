@@ -39,7 +39,11 @@ export default function ExportPanel({ jobId, style, range, targetLanguage, befor
     if (!task?.id || task.status !== 'running') return undefined;
     // Give up after about a minute of failed checks so Export can be tried again.
     let failures = 0;
-    const fail = (error) => setTask((t) => ({ ...t, status: 'error', error }));
+    // Apply a poll answer only while this same export is still running, so a
+    // late reply can't bring back links after the options changed.
+    const id = task.id;
+    const apply = (patch) => setTask((t) => (t?.id === id && t.status === 'running' ? { ...t, ...patch } : t));
+    const fail = (error) => apply({ status: 'error', error });
     const iv = setInterval(async () => {
       try {
         const res = await fetch(getApiUrl(`/api/translate/${jobId}/export/${task.id}`));
@@ -50,7 +54,7 @@ export default function ExportPanel({ jobId, style, range, targetLanguage, befor
         if (!res.ok) throw new Error(`status ${res.status}`);
         const data = await res.json();
         failures = 0;
-        if (data.status !== 'running') setTask((t) => ({ ...t, ...data }));
+        if (data.status !== 'running') apply(data);
       } catch {
         failures += 1;
         if (failures >= 40) fail('Lost contact with the app while exporting. Please export again.');
