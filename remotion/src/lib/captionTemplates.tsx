@@ -1416,7 +1416,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     font: "Montserrat",
     uppercase: true,
     grouping: { maxWords: 1, maxChars: 14 },
-    defaultStyle: { template: "one-word", animation: "none", captionAnimation: "none", wordAnimation: "none", emojiAnimation: "pop-in", fontFamily: "Montserrat", fontSize: 112, fontColor: "#FFFFFF", highlightColor: "#FFE000", borderColor: "#000000", borderWidth: 6, bgColor: "#000000", bgOpacity: 0 },
+    defaultStyle: { template: "one-word", maxWords: 1, animation: "none", captionAnimation: "none", wordAnimation: "none", emojiAnimation: "pop-in", fontFamily: "Montserrat", fontSize: 112, fontColor: "#FFFFFF", highlightColor: "#FFE000", borderColor: "#000000", borderWidth: 6, bgColor: "#000000", bgOpacity: 0 },
     renderWord: (args) => <OneWordWord {...args} />,
   },
   {
