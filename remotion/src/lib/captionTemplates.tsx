@@ -1028,6 +1028,64 @@ const ArcadeWord: React.FC<WordRenderArgs> = ({ word, frame, fps, wordStartFrame
   );
 };
 
+// --- Submagic-inspired styles ------------------------------------------------
+
+// Soft reveal: each word fades (and optionally un-blurs) in as it's said.
+// Used by Soft Serif (blur + glow) and Vintage (plain quick fade).
+function softRevealWord(opts: { blurPx: number; seconds: number; glow?: boolean }) {
+  const Word: React.FC<WordRenderArgs> = ({ word, frame, fps, wordStartFrame, style, fontStack, uppercase }) => {
+    const t = frame - wordStartFrame;
+    const e = interpolate(t, [0, Math.max(1, Math.round(opts.seconds * fps))], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp", easing: Easing.out(Easing.cubic) });
+    const blur = (1 - e) * opts.blurPx;
+    const shadow = opts.glow ? "0 0 10px rgba(255,255,255,0.55), 0 0 26px rgba(255,255,255,0.3)" : "0 2px 10px rgba(0,0,0,0.55)";
+    return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 400, textTransform: uppercase ? "uppercase" : "none", display: "inline-block", opacity: e, filter: blur > 0.1 ? `blur(${blur.toFixed(1)}px)` : "none", color: style.fontColor, textShadow: shadow }}>{word}</span>;
+  };
+  return Word;
+}
+const SoftSerifWord = softRevealWord({ blurPx: 8, seconds: 0.35, glow: true });
+const VintageWord = softRevealWord({ blurPx: 0, seconds: 0.15 });
+
+// Accent font: a plain line where the block's key word switches to a second
+// font in the highlight colour (Bebas Accent: Bebas caps; Italic Accent: italic serif).
+function accentFontWord(opts: { stack: string; scale: number; italic?: boolean; upper?: boolean; weight?: number }) {
+  const Word: React.FC<WordRenderArgs> = ({ word, isEmphasis, isActive, style, fontStack }) => {
+    const shadow = "0 2px 10px rgba(0,0,0,0.5)";
+    if (isEmphasis) {
+      return <span style={{ fontFamily: opts.stack, fontSize: Math.round(style.fontSize * opts.scale), fontWeight: opts.weight ?? 400, fontStyle: opts.italic ? "italic" : "normal", textTransform: opts.upper ? "uppercase" : "none", lineHeight: 1, padding: opts.italic ? "0 0.06em" : 0, display: "inline-block", color: style.highlightColor, textShadow: shadow }}>{word}</span>;
+    }
+    return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 600, display: "inline-block", color: style.fontColor, opacity: isActive ? 1 : 0.92, textShadow: shadow }}>{word}</span>;
+  };
+  return Word;
+}
+const BebasAccentWord = accentFontWord({ stack: "'Bebas Neue', Impact, sans-serif", scale: 1.45, upper: true });
+const ItalicAccentWord = accentFontWord({ stack: "'Instrument Serif', Georgia, serif", scale: 1.05, italic: true });
+
+// Box styles: the caption sits on a solid box (containerStyle) and the spoken
+// word is shown by "color" (text colour), "marker" (highlighter behind it) or
+// "chip" (its own coloured box). `reveal` hides words until they're said.
+function boxWord(mode: "color" | "marker" | "chip", reveal = false) {
+  const Word: React.FC<WordRenderArgs> = ({ word, isActive, frame, wordStartFrame, style, fontStack, uppercase }) => {
+    const shown = !reveal || frame >= wordStartFrame;
+    const base: React.CSSProperties = { fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 800, textTransform: uppercase ? "uppercase" : "none", display: "inline-block", opacity: shown ? 1 : 0, color: style.fontColor, borderRadius: "0.12em" };
+    // the marker / chip needs a little room around the word; plain colour doesn't
+    if (mode !== "color") { base.padding = "0 0.1em"; base.margin = "0 -0.1em"; }
+    if (isActive && mode === "color") base.color = style.highlightColor;
+    if (isActive && mode === "marker") base.backgroundColor = style.highlightColor;
+    if (isActive && mode === "chip") { base.backgroundColor = style.highlightColor; base.color = style.bgColor || "#000000"; }
+    return <span style={base}>{word}</span>;
+  };
+  return Word;
+}
+const CreamBoxWord = boxWord("color", true);
+const YellowBoxWord = boxWord("color");
+const PaperWord = boxWord("marker");
+const WhiteCardWord = boxWord("color");
+const LabelBoxWord = boxWord("chip");
+/** Solid box behind the whole caption, coloured by style.bgColor. */
+function solidBox(radius: string, pad = "0.18em 0.4em") {
+  return (style: SubtitleStyle): React.CSSProperties => ({ backgroundColor: style.bgColor, borderRadius: radius, padding: pad, boxShadow: "0 4px 14px rgba(0,0,0,0.25)" });
+}
+
 // --- registry ---------------------------------------------------------------
 
 export const CAPTION_TEMPLATES: CaptionTemplate[] = [
@@ -1458,6 +1516,141 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     grouping: { maxWords: 4, maxChars: 20 },
     defaultStyle: { template: "arcade", animation: "none", captionAnimation: "none", wordAnimation: "none", emojiAnimation: "pop-in", fontFamily: "Press Start 2P", fontSize: 40, fontColor: "#FFD23F", highlightColor: "#FFD23F", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
     renderWord: (args) => <ArcadeWord {...args} />,
+  },
+  {
+    id: "yellow-pop",
+    label: "Yellow Pop",
+    category: "effects",
+    font: "Fredoka",
+    grouping: { maxWords: 1, maxChars: 14 },
+    defaultStyle: { template: "yellow-pop", animation: "none", wordAnimation: "none", captionAnimation: "none", emojiAnimation: "pop-in", fontFamily: "Fredoka", fontWeight: 700, fontSize: 104, fontColor: "#FFFB00", highlightColor: "#FFFB00", borderWidth: 6, bgColor: "#000000", maxWords: 1, borderColor: "#000000", bgOpacity: 0 },
+    renderWord: (args) => <OneWordWord {...args} />,
+  },
+  {
+    id: "bebas-accent",
+    label: "Bebas Accent",
+    category: "effects",
+    font: "Inter",
+    grouping: { maxWords: 4, maxChars: 24 },
+    defaultStyle: { template: "bebas-accent", animation: "none", wordAnimation: "none", captionAnimation: "fade-in", emojiAnimation: "fade-in", fontFamily: "Inter", fontWeight: 600, fontSize: 54, fontColor: "#FFFFFF", highlightColor: "#F7B500", borderWidth: 0, bgColor: "#000000", borderColor: "#000000", bgOpacity: 0 },
+    renderWord: (args) => <BebasAccentWord {...args} />,
+  },
+  {
+    id: "soft-serif",
+    label: "Soft Serif",
+    category: "effects",
+    font: "Playfair Display",
+    grouping: { maxWords: 3, maxChars: 20 },
+    defaultStyle: { template: "soft-serif", animation: "none", wordAnimation: "none", captionAnimation: "none", emojiAnimation: "fade-in", fontFamily: "Playfair Display", fontWeight: 400, fontSize: 76, fontColor: "#FFFFFF", highlightColor: "#FFFFFF", borderWidth: 0, bgColor: "#000000", borderColor: "#000000", bgOpacity: 0 },
+    renderWord: (args) => <SoftSerifWord {...args} />,
+  },
+  {
+    id: "italic-accent",
+    label: "Italic Accent",
+    category: "effects",
+    font: "Instrument Serif",
+    grouping: { maxWords: 3, maxChars: 22 },
+    defaultStyle: { template: "italic-accent", animation: "none", wordAnimation: "none", captionAnimation: "fade-in", emojiAnimation: "fade-in", fontFamily: "Instrument Serif", fontWeight: 400, fontSize: 80, fontColor: "#FFFFFF", highlightColor: "#FFFFFF", borderWidth: 0, bgColor: "#000000", borderColor: "#000000", bgOpacity: 0 },
+    renderWord: (args) => <ItalicAccentWord {...args} />,
+  },
+  {
+    id: "vintage",
+    label: "Vintage",
+    category: "effects",
+    font: "IM Fell English",
+    grouping: { maxWords: 5, maxChars: 28 },
+    defaultStyle: { template: "vintage", animation: "none", wordAnimation: "none", captionAnimation: "none", emojiAnimation: "fade-in", fontFamily: "IM Fell English", fontWeight: 400, fontSize: 70, fontColor: "#FFFFFF", highlightColor: "#FFFFFF", borderWidth: 0, bgColor: "#000000", borderColor: "#000000", bgOpacity: 0 },
+    renderWord: (args) => <VintageWord {...args} />,
+  },
+  {
+    id: "handwritten",
+    label: "Handwritten",
+    category: "effects",
+    font: "Shantell Sans",
+    grouping: { maxWords: 2, maxChars: 16 },
+    activeScale: 1.07,
+    defaultStyle: { template: "handwritten", animation: "none", wordAnimation: "none", captionAnimation: "fade-in", emojiAnimation: "pop-in", fontFamily: "Shantell Sans", fontSize: 66, fontColor: "#FFFFFF", highlightColor: "#FFE14D", borderWidth: 0, bgColor: "#000000", borderColor: "#000000", bgOpacity: 0 },
+    renderWord: (args) => <MinimalWord {...args} />,
+  },
+  {
+    id: "red-line",
+    label: "Red Line",
+    category: "effects",
+    font: "Inter",
+    grouping: { maxWords: 3, maxChars: 20 },
+    activeScale: 1.2,
+    settledScale: 1.16,
+    defaultStyle: { template: "red-line", animation: "none", wordAnimation: "none", captionAnimation: "pop-in", emojiAnimation: "pop-in", fontFamily: "Inter", fontWeight: 800, fontSize: 66, fontColor: "#FFFFFF", highlightColor: "#FF2A2A", borderWidth: 5, bgColor: "#000000", borderColor: "#000000", bgOpacity: 0 },
+    renderWord: (args) => <HormoziWord {...args} />,
+  },
+  {
+    id: "hormozi-anton",
+    label: "Hormozi Anton",
+    category: "effects",
+    font: "Anton",
+    uppercase: true,
+    grouping: { maxWords: 2, maxChars: 16 },
+    activeScale: 1.2,
+    settledScale: 1.16,
+    defaultStyle: { template: "hormozi-anton", animation: "none", wordAnimation: "none", captionAnimation: "slide-up", emojiAnimation: "bounce-in", fontFamily: "Anton", fontWeight: 400, fontSize: 96, fontColor: "#FFC00B", highlightColor: "#FFFFFF", borderWidth: 4, bgColor: "#000000", borderColor: "#000000", bgOpacity: 0 },
+    renderWord: (args) => <HormoziWord {...args} />,
+  },
+  {
+    id: "cream-box",
+    label: "Cream Box",
+    category: "effects",
+    font: "Inter",
+    grouping: { maxWords: 4, maxChars: 22 },
+    containerStyle: solidBox("0.12em"),
+    defaultStyle: { template: "cream-box", animation: "none", wordAnimation: "none", captionAnimation: "none", emojiAnimation: "pop-in", fontFamily: "Inter", fontWeight: 800, fontSize: 60, fontColor: "#111111", highlightColor: "#F64F46", borderWidth: 0, bgColor: "#FFF5E3", borderColor: "#000000", bgOpacity: 0 },
+    renderWord: (args) => <CreamBoxWord {...args} />,
+  },
+  {
+    id: "yellow-box",
+    label: "Yellow Box",
+    category: "effects",
+    font: "Anton",
+    uppercase: true,
+    grouping: { maxWords: 3, maxChars: 20 },
+    containerStyle: solidBox("0.08em"),
+    defaultStyle: { template: "yellow-box", animation: "none", wordAnimation: "none", captionAnimation: "pop-in", emojiAnimation: "pop-in", fontFamily: "Anton", fontWeight: 400, fontSize: 70, fontColor: "#1C1E1D", highlightColor: "#1C1E1D", borderWidth: 0, bgColor: "#FFE600", borderColor: "#000000", bgOpacity: 0 },
+    renderWord: (args) => <YellowBoxWord {...args} />,
+  },
+  {
+    id: "paper",
+    label: "Paper",
+    category: "effects",
+    font: "Playfair Display",
+    grouping: { maxWords: 3, maxChars: 22 },
+    containerStyle: solidBox("0.08em"),
+    defaultStyle: { template: "paper", animation: "none", wordAnimation: "none", captionAnimation: "fade-in", emojiAnimation: "fade-in", fontFamily: "Playfair Display", fontWeight: 500, fontSize: 58, fontColor: "#1C1E1D", highlightColor: "#FFE600", borderWidth: 0, bgColor: "#FFFFFF", borderColor: "#000000", bgOpacity: 0 },
+    renderWord: (args) => <PaperWord {...args} />,
+  },
+  {
+    id: "white-card",
+    label: "White Card",
+    category: "effects",
+    font: "Poppins",
+    grouping: { maxWords: 3, maxChars: 20 },
+    containerStyle: solidBox("0.35em", "0.25em 0.6em"),
+    defaultStyle: { template: "white-card", animation: "none", wordAnimation: "none", captionAnimation: "fade-in", emojiAnimation: "pop-in", fontFamily: "Poppins", fontWeight: 700, fontSize: 54, fontColor: "#000000", highlightColor: "#3B5BFF", borderWidth: 0, bgColor: "#FFFFFF", borderColor: "#000000", bgOpacity: 0 },
+    renderWord: (args) => <WhiteCardWord {...args} />,
+  },
+  {
+    id: "label-box",
+    label: "Label Box",
+    category: "effects",
+    font: "Montserrat",
+    grouping: { maxWords: 4, maxChars: 24 },
+    containerStyle: solidBox("0.1em"),
+    defaultStyle: { template: "label-box", animation: "none", wordAnimation: "none", captionAnimation: "pop-in", emojiAnimation: "pop-in", fontFamily: "Montserrat", fontWeight: 800, fontSize: 56, fontColor: "#FFFFFF", highlightColor: "#22E33A", borderWidth: 0, bgColor: "#000000", borderColor: "#000000", bgOpacity: 0 },
+    renderWord: (args) => <LabelBoxWord {...args} />,
+  },
+  {
+    ...classicTemplate("orange-box", "Orange Box", "karaoke", { fontFamily: "Montserrat", fontWeight: 900, fontSize: 62, highlightColor: "#FF5700", bgColor: "#FFFFFF", borderWidth: 3 }),
+    category: "effects",
+    uppercase: true,
+    font: "Montserrat",
   },
 ];
 
