@@ -432,6 +432,8 @@ export default function TranslatePage({ onGoToSettings }) {
                       // Reopen the progress window; polling fills in the logs
                       // (or the failure reason) from the server.
                       setJobId(p.id);
+                      // Bring back its link so "Sign in & retry" can resend it.
+                      if (p.type === 'url' && p.src) { setMode('url'); setUrl(p.src); }
                       setLogs([]);
                       pollFailures.current = 0;
                       setStatus('processing');
