@@ -80,7 +80,8 @@ function splitWords(text, share) {
 // parts of 0.2 s each with the gap between them.
 export function splitCue(cue, at) {
   if (cue.end - cue.start < 0.4 + RULES.minGap) return null;
-  const t = Math.min(cue.end - 0.2, Math.max(cue.start + 0.2, at));
+  const half = RULES.minGap / 2;
+  const t = Math.min(cue.end - 0.2 - half, Math.max(cue.start + 0.2 + half, at));
   const share = (t - cue.start) / (cue.end - cue.start);
   const [a, b] = splitWords(cue.text, share);
   const [sa, sb] = splitWords(cue.source, share);
