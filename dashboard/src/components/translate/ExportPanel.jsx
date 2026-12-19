@@ -37,17 +37,24 @@ export default function ExportPanel({ jobId, style, range, targetLanguage, befor
 
   useEffect(() => {
     if (!task?.id || task.status !== 'running') return undefined;
+    // Give up after about a minute of failed checks so Export can be tried again.
+    let failures = 0;
+    const fail = (error) => setTask((t) => ({ ...t, status: 'error', error }));
     const iv = setInterval(async () => {
       try {
         const res = await fetch(getApiUrl(`/api/translate/${jobId}/export/${task.id}`));
         if (res.status === 404) {
-          setTask((t) => ({ ...t, status: 'error', error: 'This export was lost (the app may have restarted). Please export again.' }));
+          fail('This export was lost (the app may have restarted). Please export again.');
           return;
         }
-        if (!res.ok) return;
+        if (!res.ok) throw new Error(`status ${res.status}`);
         const data = await res.json();
+        failures = 0;
         if (data.status !== 'running') setTask((t) => ({ ...t, ...data }));
-      } catch { /* try again */ }
+      } catch {
+        failures += 1;
+        if (failures >= 40) fail('Lost contact with the app while exporting. Please export again.');
+      }
     }, 1500);
     return () => clearInterval(iv);
   }, [task, jobId]);
