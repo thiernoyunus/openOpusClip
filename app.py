@@ -2566,8 +2566,13 @@ async def download_translation(job_id: str, format: str = "srt", original: str =
     lang_label = {"only": "original", True: "bilingual"}.get(include) or str(data.get("target_language") or "")
     lang = re.sub(r"[^\w\-]+", "_", lang_label)
     name = f"{base}.{lang}.{format}" if lang else f"{base}.{format}"
+    # Titles can be Arabic etc.; headers are Latin-1, so send an ASCII
+    # fallback plus the real name UTF-8 encoded (RFC 6266 filename*).
+    ascii_name = name.encode("ascii", "ignore").decode() or f"subtitles.{format}"
+    ascii_name = re.sub(r"_+", "_", ascii_name).strip("._") or f"subtitles.{format}"
+    disposition = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name)}"
     return Response(content=body.encode("utf-8"), media_type=f"{mime}; charset=utf-8",
-                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+                    headers={"Content-Disposition": disposition})
 
 
 @app.post("/api/translate/{job_id}/retranslate")

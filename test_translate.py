@@ -109,3 +109,44 @@ def test_burn_writes_video():
             tr.burn(src, cues, out, style="bbc", aspect=aspect, show_source=show, start=0.5, end=2.5)
             w, h = tr.probe_size(out)
             assert (w, h) == ((640, 360) if aspect == "original" else (1080, 1920))
+
+
+def test_missing_translations_are_asked_again():
+    t = _transcript([("قال", 0, 0.5), ("النبي.", 0.5, 1.2), ("صلى", 2.5, 3.0), ("الله", 3.0, 3.4)])
+    ev = tr.segment_events(t)
+    calls = []
+
+    class Models:
+        def generate_content(self, model, contents, config=None):
+            ids = [e["id"] for e in json.loads(contents.split("Events to translate (JSON):\n", 1)[1].split("\n\nReply", 1)[0])]
+            calls.append(ids)
+
+            class R:
+                # First reply skips the second subtitle.
+                text = json.dumps({"events": [{"id": i, "text": f"T{i}"} for i in ids[:1]]})
+            return R()
+
+    class Client:
+        models = Models()
+
+    tr.translate_events(ev, Client(), "m", log=lambda *_: None)
+    assert [e["text"] for e in ev] == ["T0", "T1"] and calls == [[0, 1], [1]]
+
+
+def test_translation_fails_when_lines_stay_missing():
+    ev = [{"start": 0, "end": 1, "source": "a"}]
+
+    class Models:
+        def generate_content(self, model, contents, config=None):
+            class R:
+                text = json.dumps({"events": []})
+            return R()
+
+    class Client:
+        models = Models()
+
+    try:
+        tr.translate_events(ev, Client(), "m", log=lambda *_: None)
+    except RuntimeError:
+        return
+    raise AssertionError("an empty reply must not pass as a translation")

@@ -289,26 +289,30 @@ def translate_events(events, client, model, source="the spoken language", target
             "source": e["source"],
             "max": max(12, min(2 * MAX_LINE, int((e["end"] - e["start"]) * MAX_CPS + 6))),
         } for i, e in enumerate(chunk)]
-        prompt = TRANSLATE_PROMPT.format(
-            source=source, target=target, notes=notes_block,
-            context=json.dumps(ctx, ensure_ascii=False) if ctx else "(none)",
-            events=json.dumps(payload, ensure_ascii=False),
-        )
         got = {}
         last = None
         for attempt in range(1, retries + 1):
+            # Each try asks only for the events still missing, so a reply that
+            # skips a line never turns into a silent gap in the subtitles.
+            ask = [p for p in payload if not got.get(p["id"])]
+            prompt = TRANSLATE_PROMPT.format(
+                source=source, target=target, notes=notes_block,
+                context=json.dumps(ctx, ensure_ascii=False) if ctx else "(none)",
+                events=json.dumps(ask, ensure_ascii=False),
+            )
             try:
-                got = _parse_reply(_generate(client, model, prompt))
+                reply = _parse_reply(_generate(client, model, prompt))
+                wanted = {p["id"] for p in ask}
+                got.update({k: v for k, v in reply.items() if k in wanted and v})
                 missing = [p["id"] for p in payload if not got.get(p["id"])]
-                if len(missing) <= max(1, len(payload) // 10):
+                if not missing:
                     break
-                last = ValueError(f"{len(missing)} event(s) missing from the reply")
+                last = ValueError(f"{len(missing)} subtitle(s) missing from the reply")
             except Exception as e:  # provider error or bad JSON: try again
                 last = e
             log(f"   ⚠️ Translation batch {b // batch + 1} attempt {attempt} failed: {last}")
         else:
-            if not got:
-                raise last or RuntimeError("translation failed")
+            raise RuntimeError(f"Translation incomplete after {retries} tries: {last}")
         for i, e in enumerate(chunk):
             e["text"] = got.get(b + i, "")
         log(f"🌐 Translated {min(b + batch, len(events))}/{len(events)} subtitles")

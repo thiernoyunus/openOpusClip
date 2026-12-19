@@ -92,24 +92,36 @@ export default function TranslateEditor({ jobId, onClose }) {
     return () => { cancelled = true; };
   }, [jobId]);
 
-  // Save (debounced)
+  // Save (debounced). Only one PUT runs at a time; waiting callers (Back,
+  // Export) get the running save and any follow-up it needs.
+  const inflight = useRef(null);
   const saveNow = useCallback(async () => {
     clearTimeout(saveTimer.current);
-    if (!dirty.current) return;
-    dirty.current = false;
-    setSaveState('saving');
-    try {
-      const { cues: c, style: s, range: r } = latest.current;
-      const res = await fetch(getApiUrl(`/api/translate/${jobId}`), {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cues: stripUids(c), style: s, range: r }),
-      });
-      if (!res.ok) throw new Error();
-      setSaveState(dirty.current ? 'pending' : 'saved');
-    } catch {
-      dirty.current = true;
-      setSaveState('error');
+    while (inflight.current) await inflight.current;
+    // Loops when an edit lands while saving, so the latest edit is on disk.
+    while (dirty.current) {
+      dirty.current = false;
+      setSaveState('saving');
+      let failed = false;
+      const run = (async () => {
+        try {
+          const { cues: c, style: s, range: r } = latest.current;
+          const res = await fetch(getApiUrl(`/api/translate/${jobId}`), {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ cues: stripUids(c), style: s, range: r }),
+          });
+          if (!res.ok) throw new Error();
+          setSaveState(dirty.current ? 'pending' : 'saved');
+        } catch {
+          failed = true;
+          dirty.current = true;
+          setSaveState('error');
+        }
+      })();
+      inflight.current = run;
+      try { await run; } finally { inflight.current = null; }
+      if (failed) break;
     }
   }, [jobId]);
   const scheduleSave = useCallback(() => {
@@ -120,7 +132,9 @@ export default function TranslateEditor({ jobId, onClose }) {
   }, [saveNow]);
   useEffect(() => () => { clearTimeout(saveTimer.current); }, []);
   useEffect(() => {
-    const warn = (e) => { if (dirty.current) { saveNow(); e.preventDefault(); e.returnValue = ''; } };
+    const warn = (e) => {
+      if (dirty.current || inflight.current) { saveNow(); e.preventDefault(); e.returnValue = ''; }
+    };
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
   }, [saveNow]);
