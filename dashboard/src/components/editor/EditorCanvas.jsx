@@ -4,6 +4,8 @@ import { ShortVideo } from '@remotion-src/compositions/ShortVideo';
 import TrackerOverlay from './TrackerOverlay';
 import PanelCropOverlay from './PanelCropOverlay';
 import CaptionDragOverlay from './CaptionDragOverlay';
+import SocialPreviewChrome from './SocialPreviewChrome';
+import { PHONE, isSocialPlatform, phoneVideoRect, platformSafeZone, rectToPercent } from './socialPreviewLayout';
 import { getApiUrl } from '../../config';
 
 export const EDITOR_FPS = 30;
@@ -37,13 +39,21 @@ const withPlayableUrls = (framing) => {
  * is capped.
  */
 const EditorCanvas = forwardRef(function EditorCanvas(
-    { sourceUrl, framing, subtitles = null, durationInFrames, trackerOn = false, captionScope = 'all', dispatch },
+    { sourceUrl, framing, subtitles = null, durationInFrames, trackerOn = false, captionScope = 'all', dispatch, socialPlatform = null },
     playerRef
 ) {
     // Output canvas = the clip's aspect ratio (defaults to 9:16 for older clips).
     const outW = framing?.outputWidth ?? 1080;
     const outH = framing?.outputHeight ?? 1920;
     const clipAspect = outW / outH;
+    // "Preview on social media": the box becomes an iPhone screen and the
+    // video sits on it the way TikTok / Shorts / Reels place it (filling the
+    // area above the tab bar, sides slightly cropped), with the app's
+    // interface drawn on top. Purely visual, never exported.
+    const phone = isSocialPlatform(socialPlatform);
+    const boxAspect = phone ? PHONE.width / PHONE.height : clipAspect;
+    const videoRect = useMemo(() => (phone ? rectToPercent(phoneVideoRect(outW, outH)) : null), [phone, outW, outH]);
+    const safeZone = useMemo(() => (phone ? platformSafeZone(socialPlatform, outW, outH) : null), [phone, socialPlatform, outW, outH]);
 
     const wrapRef = useRef(null);
     const [avail, setAvail] = useState(null);
@@ -88,12 +98,19 @@ const EditorCanvas = forwardRef(function EditorCanvas(
 
     // Height-bound when the area is wider than the clip (clip is relatively
     // taller). Before the first measure, fall back to the clip's orientation.
-    const heightBound = avail ? avail.w / avail.h > clipAspect : clipAspect < 1;
-    const maxPreviewHeight = clipAspect < 1 ? 620 : 520;
-    const maxPreviewWidth = clipAspect < 1 ? 420 : 840;
+    const heightBound = avail ? avail.w / avail.h > boxAspect : boxAspect < 1;
+    // The phone is taller than the clip (its video area is ~90% of it), so it
+    // gets a taller cap to keep the video itself about the same size.
+    const maxPreviewHeight = phone ? 700 : clipAspect < 1 ? 620 : 520;
+    const maxPreviewWidth = phone ? 420 : clipAspect < 1 ? 420 : 840;
+    const ratio = phone ? `${PHONE.width} / ${PHONE.height}` : `${outW} / ${outH}`;
     const boxStyle = heightBound
-        ? { height: `min(100%, ${maxPreviewHeight}px)`, width: 'auto', aspectRatio: `${outW} / ${outH}` }
-        : { width: `min(100%, ${maxPreviewWidth}px)`, height: 'auto', aspectRatio: `${outW} / ${outH}` };
+        ? { height: `min(100%, ${maxPreviewHeight}px)`, width: 'auto', aspectRatio: ratio }
+        : { width: `min(100%, ${maxPreviewWidth}px)`, height: 'auto', aspectRatio: ratio };
+    // Rounded like the phone's screen corners (55 pt on a 393 x 852 screen).
+    const phoneRadius = phone
+        ? `${(PHONE.cornerRadius / PHONE.width) * 100}% / ${(PHONE.cornerRadius / PHONE.height) * 100}%`
+        : undefined;
 
     // Snap the DISPLAYED zoom to 100% within a small band so it's easy to land
     // on normal — without snapping the stored value (which would trap slow scrolls).
@@ -122,43 +139,57 @@ const EditorCanvas = forwardRef(function EditorCanvas(
         <div ref={wrapRef} className="w-full h-full flex items-center justify-center">
             <div
                 className="relative max-w-full max-h-full rounded-xl overflow-hidden border border-edge bg-black shadow-2xl"
-                style={{ ...boxStyle, transform: shownZoom !== 1 ? `scale(${shownZoom})` : undefined }}
+                style={{
+                    ...boxStyle,
+                    borderRadius: phoneRadius,
+                    transform: shownZoom !== 1 ? `scale(${shownZoom})` : undefined,
+                }}
+                data-social-preview-box={phone ? socialPlatform : undefined}
             >
-                <Player
-                    // Remount when the canvas size changes so the composition
-                    // doesn't keep the previous aspect's frame buffer.
-                    key={`${outW}x${outH}`}
-                    ref={playerRef}
-                    component={ShortVideo}
-                    inputProps={inputProps}
-                    durationInFrames={durationInFrames}
-                    fps={EDITOR_FPS}
-                    compositionWidth={outW}
-                    compositionHeight={outH}
-                    style={{ width: '100%', height: '100%' }}
-                    clickToPlay={false}
-                    spaceKeyToPlayOrPause={false}
-                />
-                {trackerOn ? (
-                    <TrackerOverlay playerRef={playerRef} framing={framing} dispatch={dispatch} />
-                ) : (
-                    // Per-tile crop selection — mutually exclusive with the Tracker
-                    // (only one full-canvas click layer at a time). No-op unless the
-                    // active clip is a multi-panel 9:16 layout.
-                    <PanelCropOverlay playerRef={playerRef} framing={framing} dispatch={dispatch} sourceUrl={sourceUrl} />
-                )}
-                {/* Drag-to-reposition handle for captions. Only the handle itself
-                    captures pointer events, so it coexists with the tracker layer. */}
-                {subtitles && (
-                    <CaptionDragOverlay
-                        subtitles={subtitles}
-                        dispatch={dispatch}
-                        framing={framing}
-                        playerRef={playerRef}
-                        scope={captionScope}
+                {/* The video layer. Fills the box normally; in phone view it
+                    is the video's rect on the screen (it can be wider than the
+                    screen — the box clips the cropped sides). The click and
+                    drag overlays live inside it so their maths still maps 1:1
+                    onto the video frame. */}
+                <div className="absolute" style={videoRect || { left: 0, top: 0, width: '100%', height: '100%' }}>
+                    <Player
+                        // Remount when the canvas size changes so the composition
+                        // doesn't keep the previous aspect's frame buffer.
+                        key={`${outW}x${outH}`}
+                        ref={playerRef}
+                        component={ShortVideo}
+                        inputProps={inputProps}
+                        durationInFrames={durationInFrames}
                         fps={EDITOR_FPS}
+                        compositionWidth={outW}
+                        compositionHeight={outH}
+                        style={{ width: '100%', height: '100%' }}
+                        clickToPlay={false}
+                        spaceKeyToPlayOrPause={false}
                     />
-                )}
+                    {trackerOn ? (
+                        <TrackerOverlay playerRef={playerRef} framing={framing} dispatch={dispatch} />
+                    ) : (
+                        // Per-tile crop selection — mutually exclusive with the Tracker
+                        // (only one full-canvas click layer at a time). No-op unless the
+                        // active clip is a multi-panel 9:16 layout.
+                        <PanelCropOverlay playerRef={playerRef} framing={framing} dispatch={dispatch} sourceUrl={sourceUrl} />
+                    )}
+                    {/* Drag-to-reposition handle for captions. Only the handle itself
+                        captures pointer events, so it coexists with the tracker layer. */}
+                    {subtitles && (
+                        <CaptionDragOverlay
+                            subtitles={subtitles}
+                            dispatch={dispatch}
+                            framing={framing}
+                            playerRef={playerRef}
+                            scope={captionScope}
+                            fps={EDITOR_FPS}
+                            safe={safeZone}
+                        />
+                    )}
+                </div>
+                {phone && <SocialPreviewChrome platform={socialPlatform} />}
             </div>
         </div>
     );
