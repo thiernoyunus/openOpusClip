@@ -299,7 +299,8 @@ export default function TranslateEditor({ jobId, onClose }) {
     updateCue(i, patch);
   };
   const askAi = async (i, instruction) => {
-    const uid = cues[i]?.uid;
+    const asked = cues[i];
+    const uid = asked?.uid;
     setAiBusy(i);
     setAiError(null);
     try {
@@ -311,8 +312,13 @@ export default function TranslateEditor({ jobId, onClose }) {
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.detail || `Failed (${res.status})`);
       // Apply to the same subtitle even if lines were added or removed meanwhile.
+      // Skip the answer if that line was edited, split or merged meanwhile.
       const now = latest.current.cues.findIndex((c) => c.uid === uid);
-      if (body.text && now >= 0) updateCue(now, { text: body.text });
+      const cur = latest.current.cues[now];
+      const unchanged = cur && cur.text === asked.text && cur.source === asked.source
+        && cur.start === asked.start && cur.end === asked.end;
+      if (body.text && unchanged) updateCue(now, { text: body.text });
+      else if (body.text) setAiError('That line changed while the AI was working, so its answer was not applied.');
     } catch (e) {
       setAiError(e.message);
     } finally {

@@ -2493,8 +2493,9 @@ def _clean_cues(raw) -> list:
         cues.append({
             "start": round(start, 3),
             "end": round(end, 3),
-            "source": str(c.get("source") or "")[:1000],
-            "text": str(c.get("text") or "").replace("\r", "")[:1000],
+            # Generous cap (merged lines can be long); nothing real is cut.
+            "source": str(c.get("source") or "")[:20000],
+            "text": str(c.get("text") or "").replace("\r", "")[:20000],
         })
     cues.sort(key=lambda c: c["start"])
     for i, c in enumerate(cues, 1):

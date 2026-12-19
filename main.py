@@ -921,7 +921,7 @@ def sanitize_filename(filename):
     return filename[:100]
 
 
-def retain_or_cleanup_original(input_video, output_dir, is_url, keep_flag):
+def retain_or_cleanup_original(input_video, output_dir, is_url, keep_flag, required=False):
     """Keep the FULL source video as output/<job>/original.mp4 so the web
     editor's "Extend a clip" can later pull an arbitrary section of it into a
     short. Gated by env OPENSHORTS_KEEP_ORIGINAL (default ON; set to '0' for the
@@ -932,6 +932,10 @@ def retain_or_cleanup_original(input_video, output_dir, is_url, keep_flag):
     hard-link (cheap, same filesystem) and fall back to a copy across devices.
     On any failure we fall back to the legacy cleanup so a job never leaves a
     stray full-size download behind.
+
+    With required=True (Translate, whose editor needs the video) a failed
+    retention removes any partial copy, keeps the source untouched and
+    returns False. Returns True when original.mp4 was kept.
     """
     keep_for_editor = os.environ.get("OPENSHORTS_KEEP_ORIGINAL", "1") != "0"
     if keep_for_editor and input_video and os.path.exists(input_video):
@@ -948,9 +952,19 @@ def retain_or_cleanup_original(input_video, output_dir, is_url, keep_flag):
                     except OSError:
                         shutil.copyfile(input_video, dest)
             print(f"🗄️  Retained original for editor Extend: {dest}")
-            return
+            return True
         except OSError as e:
+            if os.path.abspath(input_video) != os.path.abspath(dest) and os.path.exists(input_video):
+                try:
+                    os.remove(dest)  # drop a half-written copy
+                except OSError:
+                    pass
+            if required:
+                print(f"⚠️  Could not keep the video ({e}).")
+                return False
             print(f"⚠️  Could not retain original ({e}); falling back to cleanup.")
+    if required:
+        return os.path.exists(os.path.join(output_dir, "original.mp4"))
     # Retention disabled or failed → legacy behavior (only URL downloads are ours to delete).
     if is_url and not keep_flag and input_video and os.path.exists(input_video):
         os.remove(input_video)
@@ -3560,10 +3574,10 @@ if __name__ == '__main__':
             sys.exit(2)
         report_stage("translate", "done")
         report_stage("finalize", "start")
-        retain_or_cleanup_original(input_video, output_dir, source_owned, args.keep_original)
         # The editor plays and burns subtitles from original.mp4, so a
-        # translation without it is not usable: fail with a clear reason.
-        if not os.path.exists(os.path.join(output_dir, "original.mp4")):
+        # translation without it is not usable: fail with a clear reason and
+        # keep the source + checkpoint so Retry can finish it.
+        if not retain_or_cleanup_original(input_video, output_dir, source_owned, args.keep_original, required=True):
             report_failure('finalize', 'unknown')
             print("❌ Could not keep the video next to the translation. Check free disk space and try again.")
             sys.exit(2)
