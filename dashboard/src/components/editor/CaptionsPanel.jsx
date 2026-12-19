@@ -261,6 +261,8 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
     const customPlaced = subs && typeof subs.x === 'number' && typeof subs.y === 'number';
     const [savedDefault, setSavedDefault] = useState(false);
     const [customizing, setCustomizing] = useState(false);
+    // Submagic-style split: Basic = the few things most people change.
+    const [customTab, setCustomTab] = useState('basic');
     const [enhancing, setEnhancing] = useState(false);
     const [enhanceError, setEnhanceError] = useState(null);
 
@@ -455,7 +457,6 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
 
     const currentId = subs ? resolveTemplateId(subs.style) : null;
     const currentTpl = subs ? getCaptionTemplate(currentId) : null;
-    const fontLocked = !!(currentTpl && currentTpl.font);
 
     const saveDefault = () => {
         saveDefaultCaptionStyle(subs.position, subs.style);
@@ -493,15 +494,22 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                     </button>
                     <h3 className="text-[11px] font-semibold text-fg truncate uppercase tracking-wide">Customize {currentTpl.label}</h3>
                 </div>
+                <div className="mb-3">
+                    <Seg
+                        options={[{ value: 'basic', label: 'Basic' }, { value: 'advanced', label: 'Advanced' }]}
+                        value={customTab}
+                        onChange={setCustomTab}
+                    />
+                </div>
 
                 <div className="space-y-3">
+                    {customTab === 'basic' && (<>
                     {/* Font + weight */}
                     <div className="grid grid-cols-2 gap-2">
                         <div>
                             <span className="block text-[11px] text-muted mb-1.5">Font</span>
                             <select
                                 value={st.fontFamily}
-                                disabled={fontLocked}
                                 onChange={(e) => setStyle({ fontFamily: e.target.value })}
                                 className="w-full bg-surface2 border border-edge rounded-lg px-2 py-1.5 text-xs text-fg focus:outline-none focus:border-white/30 [color-scheme:dark] disabled:opacity-50"
                             >
@@ -523,9 +531,6 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                             </select>
                         </div>
                     </div>
-                    {fontLocked && (
-                        <p className="text-[10px] text-zinc-500 -mt-2">This effect uses its own font ({currentTpl.font}).</p>
-                    )}
 
                     {/* Uppercase */}
                     <div>
@@ -552,6 +557,19 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                     <ColorField label="Text color" value={st.fontColor} presets={TEXT_PRESETS} onChange={(c) => setStyle({ fontColor: c })} />
                     <ColorField label="Highlight (active word)" value={st.highlightColor} presets={HIGHLIGHTS} onChange={(c) => setStyle({ highlightColor: c })} />
 
+                    <RangeRow
+                        label="Display words"
+                        value={st.maxWords ?? currentTpl.grouping?.maxWords ?? 4}
+                        min={1}
+                        max={6}
+                        onChange={(v) => setStyle({ maxWords: v })}
+                    />
+
+                    {/* Caption placement (scope + position) */}
+                    {placementSection}
+                    </>)}
+
+                    {customTab === 'advanced' && (<>
                     {/* Stroke / outline */}
                     <div>
                         <span className="block text-[11px] text-muted mb-1.5">
@@ -609,13 +627,6 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                     {/* Caption layout + spacing */}
                     <div className="pt-2 border-t border-edge/60 space-y-4">
                         <RangeRow
-                            label="Display words"
-                            value={st.maxWords ?? currentTpl.grouping?.maxWords ?? 4}
-                            min={1}
-                            max={6}
-                            onChange={(v) => setStyle({ maxWords: v })}
-                        />
-                        <RangeRow
                             label="Letter spacing"
                             value={st.letterSpacing ?? 0}
                             min={-0.05}
@@ -665,7 +676,9 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                         <div>
                             <span className="block text-[11px] text-muted mb-1.5">Word animation</span>
                             <select
-                                value={st.wordAnimation ?? 'none'}
+                                value={currentTpl.ownWordMotion ? 'none' : st.wordAnimation ?? 'none'}
+                                disabled={currentTpl.ownWordMotion === true}
+                                title={currentTpl.ownWordMotion ? 'This style animates its own words' : undefined}
                                 onChange={(e) => setStyle({ wordAnimation: e.target.value })}
                                 className="w-full bg-surface2 border border-edge rounded-lg px-2 py-1.5 text-xs text-fg focus:outline-none focus:border-white/30 [color-scheme:dark]"
                             >
@@ -774,20 +787,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                         )}
                     </div>
 
-                    {/* Caption placement (scope + position) */}
-                    {placementSection}
-
-                    {/* Word stacking — vertical (column) vs horizontal (wrapped row).
-                        Default vertical for Podcast (emphasis-aware stack), horizontal otherwise. */}
-                    <div>
-                        <span className="block text-[11px] text-muted mb-1.5">Word stacking</span>
-                        <Toggle
-                            value={st.verticalStack ?? currentTpl.id === 'podcast'}
-                            onChange={(v) => setStyle({ verticalStack: v })}
-                            yes="Vertical"
-                            no="Horizontal"
-                        />
-                    </div>
+                    </>)}
 
                     {SaveDefaultButton}
                 </div>
