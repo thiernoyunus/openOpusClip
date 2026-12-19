@@ -955,6 +955,59 @@ const DoACWord: React.FC<WordRenderArgs> = ({ word, isEmphasis, frame, fps, word
   );
 };
 
+// --- creator styles (2026 short-form) ---------------------------------------
+
+// devin — Devin Jatho look: Montserrat ExtraBold caps that gently float; the
+// spoken word lights up in one of three soft pastel colors with a matching glow.
+const DEVIN_COLORS = ["#BFF4FF", "#FFF4A3", "#C9FFC2"];
+const DevinWord: React.FC<WordRenderArgs> = ({ word, isActive, isPast, frame, fps, wordStartFrame, style, fontStack, seed, uppercase }) => {
+  const t = frame - wordStartFrame;
+  const float = Math.sin((frame / fps) * 2 + seed) * 4;
+  const scale = isActive ? interpolate(entrySpring(t, fps), [0, 1], [1, 1.06]) : 1;
+  const accent = DEVIN_COLORS[seed % DEVIN_COLORS.length];
+  const color = isActive ? accent : style.fontColor;
+  const glow = isActive
+    ? `0 0 14px ${withAlpha(accent, 0.85)}, 0 0 34px ${withAlpha(accent, 0.45)}, 0 3px 10px rgba(0,0,0,0.5)`
+    : `0 0 12px rgba(255,255,255,${isPast ? 0.35 : 0.2}), 0 3px 10px rgba(0,0,0,0.55)`;
+  return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 800, textTransform: uppercase ? "uppercase" : "none", letterSpacing: "0.01em", display: "inline-block", transform: `translateY(${float.toFixed(2)}px) scale(${scale.toFixed(3)})`, color, textShadow: glow }}>{word}</span>;
+};
+
+// one-word — one giant word on screen at a time, punching in as it's said
+const OneWordWord: React.FC<WordRenderArgs> = ({ word, frame, fps, wordStartFrame, style, fontStack, uppercase }) => {
+  const t = frame - wordStartFrame;
+  const p = t >= 0 ? spring({ frame: t, fps, config: { mass: 0.5, stiffness: 260, damping: 13 }, durationInFrames: 10 }) : 0;
+  const scale = interpolate(p, [0, 1], [0.55, 1]);
+  const stroke = strokeShadow(style);
+  return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 900, textTransform: uppercase ? "uppercase" : "none", letterSpacing: "-0.01em", lineHeight: 1, display: "inline-block", opacity: t >= 0 ? 1 : 0, transform: `scale(${scale.toFixed(3)})`, color: style.fontColor, textShadow: [stroke, "0 8px 24px rgba(0,0,0,0.55)"].filter(Boolean).join(", ") }}>{word}</span>;
+};
+
+// serif-mix — clean sans line where the key word switches to a big italic
+// serif (the "aesthetic" IG / podcast look). Words brighten as they're said.
+// ponytail: only the upright Instrument Serif file is bundled, so the browser
+// fakes the italic slant. Looks right at caption sizes; bundle the real italic
+// file if it ever looks off.
+const SERIF_STACK = "'Instrument Serif', Georgia, serif";
+const SerifMixWord: React.FC<WordRenderArgs> = ({ word, isEmphasis, frame, fps, wordStartFrame, style, fontStack }) => {
+  const t = frame - wordStartFrame;
+  const e = interpolate(t, [0, Math.max(1, Math.round(0.2 * fps))], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp", easing: Easing.out(Easing.cubic) });
+  const opacity = 0.35 + 0.65 * e;
+  const lift = (1 - e) * 6;
+  const shadow = "0 2px 12px rgba(0,0,0,0.5)";
+  if (isEmphasis) {
+    return <span style={{ fontFamily: SERIF_STACK, fontSize: Math.round(style.fontSize * 1.35), fontWeight: 400, fontStyle: "italic", lineHeight: 1, letterSpacing: "-0.01em", padding: "0 0.08em", display: "inline-block", opacity, transform: `translateY(${lift.toFixed(2)}px)`, color: style.highlightColor, textShadow: shadow }}>{word}</span>;
+  }
+  return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 600, letterSpacing: "-0.02em", display: "inline-block", opacity, transform: `translateY(${lift.toFixed(2)}px)`, color: style.fontColor, textShadow: shadow }}>{word}</span>;
+};
+
+// outline-fill — hollow outlined words that fill in solid as they're spoken
+const OutlineFillWord: React.FC<WordRenderArgs> = ({ word, isActive, isPast, frame, fps, wordStartFrame, style, fontStack, uppercase }) => {
+  const t = frame - wordStartFrame;
+  const scale = isActive ? interpolate(entrySpring(t, fps), [0, 1], [1, 1.06]) : 1;
+  const line = style.fontColor || "#FFFFFF";
+  const fill = isActive ? style.highlightColor : isPast ? line : "transparent";
+  return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 400, textTransform: uppercase ? "uppercase" : "none", letterSpacing: "0.02em", display: "inline-block", transform: `scale(${scale.toFixed(3)})`, color: fill, WebkitTextFillColor: fill, WebkitTextStroke: `${Math.max(1.5, style.fontSize / 34).toFixed(1)}px ${isActive ? style.highlightColor : line}`, filter: "drop-shadow(0 4px 12px rgba(0,0,0,0.55))" }}>{word}</span>;
+};
+
 // --- registry ---------------------------------------------------------------
 
 export const CAPTION_TEMPLATES: CaptionTemplate[] = [
@@ -1332,6 +1385,61 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     defaultStyle: { template: "pill-karaoke", animation: "none", captionAnimation: "fade-in", wordAnimation: "none", emojiAnimation: "pop-in", fontFamily: "Poppins", fontSize: 58, fontColor: "#A6A6A6", highlightColor: "#1C1E1D", borderColor: "#000000", borderWidth: 0, bgColor: "#E7E5E7", bgOpacity: 0 },
     containerStyle: () => ({ backgroundColor: "#E7E5E7", borderRadius: 22, padding: "10px 32px", boxShadow: "0 2px 8px rgba(0,0,0,0.12)" }),
     renderWord: (args) => <PillKaraokeWord {...args} />,
+  },
+  {
+    id: "devin",
+    label: "Devin Jatho",
+    category: "effects",
+    font: "Montserrat",
+    uppercase: true,
+    grouping: { maxWords: 3, maxChars: 20 },
+    defaultStyle: { template: "devin", animation: "none", captionAnimation: "fade-in", wordAnimation: "none", emojiAnimation: "scale", fontFamily: "Montserrat", fontSize: 72, fontColor: "#FFFFFF", highlightColor: "#BFF4FF", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0, fontWeight: 800 },
+    activeScale: 1.08,
+    settledScale: 1.06,
+    renderWord: (args) => <DevinWord {...args} />,
+  },
+  {
+    id: "iman",
+    label: "Iman Gadzhi",
+    category: "effects",
+    font: "Montserrat",
+    grouping: { maxWords: 4, maxChars: 24 },
+    // all white, lowercase: the spoken word goes from light to bold (no color)
+    defaultStyle: { template: "iman", animation: "none", captionAnimation: "fade-in", wordAnimation: "none", emojiAnimation: "fade-in", fontFamily: "Montserrat", fontSize: 64, fontColor: "#FFFFFF", highlightColor: "#FFFFFF", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
+    activeScale: 1.06,
+    renderWord: (args) => <WeightShiftWord {...args} />,
+  },
+  {
+    id: "one-word",
+    label: "One Word",
+    category: "effects",
+    font: "Montserrat",
+    uppercase: true,
+    grouping: { maxWords: 1, maxChars: 14 },
+    defaultStyle: { template: "one-word", animation: "none", captionAnimation: "none", wordAnimation: "none", emojiAnimation: "pop-in", fontFamily: "Montserrat", fontSize: 112, fontColor: "#FFFFFF", highlightColor: "#FFE000", borderColor: "#000000", borderWidth: 6, bgColor: "#000000", bgOpacity: 0 },
+    renderWord: (args) => <OneWordWord {...args} />,
+  },
+  {
+    id: "serif-mix",
+    label: "Serif Mix",
+    category: "effects",
+    font: "Inter",
+    grouping: { maxWords: 5, maxChars: 28 },
+    defaultStyle: { template: "serif-mix", animation: "none", captionAnimation: "fade-in", wordAnimation: "none", emojiAnimation: "fade-in", fontFamily: "Inter", fontSize: 60, fontColor: "#FFFFFF", highlightColor: "#FFFFFF", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
+    renderWord: (args) => <SerifMixWord {...args} />,
+  },
+  {
+    id: "outline-fill",
+    label: "Outline Fill",
+    category: "effects",
+    font: "Anton",
+    uppercase: true,
+    grouping: { maxWords: 3, maxChars: 18 },
+    defaultStyle: { template: "outline-fill", animation: "none", captionAnimation: "fade-in", wordAnimation: "none", emojiAnimation: "pop-in", fontFamily: "Anton", fontSize: 84, fontColor: "#FFFFFF", highlightColor: "#FFE14D", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
+    activeScale: 1.08,
+    settledScale: 1.06,
+    spreadPx: 3,
+    renderWord: (args) => <OutlineFillWord {...args} />,
   },
 ];
 
