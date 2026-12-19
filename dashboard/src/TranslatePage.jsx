@@ -203,7 +203,11 @@ export default function TranslatePage({ onGoToSettings }) {
         startedAt: Date.now(),
         kind: 'translate',
       });
-      updateProject(resData.job_id, { targetLanguage });
+      // Keep the options so reopening the card can retry with the same ones.
+      updateProject(resData.job_id, {
+        targetLanguage,
+        options: { source, target, otherTarget, notes, transcriptionEngine, whisperModel },
+      });
       setProjects(projectsHere());
       if (mode === 'url') {
         fetchVideoTitle({ type: 'url', payload: url }).then((t) => {
@@ -434,6 +438,15 @@ export default function TranslatePage({ onGoToSettings }) {
                       setJobId(p.id);
                       // Bring back its link so "Sign in & retry" can resend it.
                       if (p.type === 'url' && p.src) { setMode('url'); setUrl(p.src); }
+                      const o = p.options;
+                      if (o) {
+                        if (o.source) setSource(o.source);
+                        if (o.target) setTarget(o.target);
+                        setOtherTarget(o.otherTarget || '');
+                        setNotes(o.notes || '');
+                        if (o.transcriptionEngine) setTranscriptionEngine(o.transcriptionEngine);
+                        if (o.whisperModel) setWhisperModel(o.whisperModel);
+                      }
                       setLogs([]);
                       pollFailures.current = 0;
                       setStatus('processing');
