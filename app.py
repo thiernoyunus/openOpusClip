@@ -2490,13 +2490,13 @@ def _clean_cues(raw) -> list:
             continue
         if not (start >= 0 and end > start):
             continue
-        cues.append({
-            "start": round(start, 3),
-            "end": round(end, 3),
-            # Generous cap (merged lines can be long); nothing real is cut.
-            "source": str(c.get("source") or "")[:20000],
-            "text": str(c.get("text") or "").replace("\r", "")[:20000],
-        })
+        source = str(c.get("source") or "")
+        text = str(c.get("text") or "").replace("\r", "")
+        # Refuse rather than cut, so the editor shows "Not saved" instead of
+        # silently losing words.
+        if len(source) > 20000 or len(text) > 20000:
+            raise HTTPException(status_code=400, detail="A subtitle is too long (over 20,000 characters). Split it first.")
+        cues.append({"start": round(start, 3), "end": round(end, 3), "source": source, "text": text})
     cues.sort(key=lambda c: c["start"])
     for i, c in enumerate(cues, 1):
         c["id"] = i
