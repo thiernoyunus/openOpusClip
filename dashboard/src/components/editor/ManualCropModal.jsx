@@ -1,4 +1,4 @@
-import React, { useRef, useState, useCallback, useEffect } from 'react';
+import { useRef, useState, useCallback, useEffect } from 'react';
 import { X } from 'lucide-react';
 import { centerCropRect } from './useEditorState';
 

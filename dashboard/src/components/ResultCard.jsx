@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Download, Share2, Instagram, Youtube, Video, CheckCircle, AlertCircle, X, Loader2, Copy, Wand2, Calendar, Clock, Play, Pause, ArrowUp, ArrowDown, FileText, Crop, Flame, Check, Trash2 } from 'lucide-react';
+import { Download, Share2, Instagram, Youtube, Video, CheckCircle, AlertCircle, X, Loader2, Wand2, Calendar, Clock, Play, Pause, ArrowUp, ArrowDown, FileText, Crop, Flame, Check, Trash2 } from 'lucide-react';
 import { getApiUrl } from '../config';
 import { captureError, track } from '../analytics';
 import RemotionPreview from './RemotionPreview';
@@ -46,7 +46,7 @@ const YT_VISIBILITIES = [
     { value: 'private', label: 'Private' },
 ];
 
-export default function ResultCard({ clip, index, prevIndex = null, nextIndex = null, jobId, zernioKey, socialAccounts = [], onPlay, onPause, openIndex, setOpenIndex, totalClips: _totalClips, onEdit, framingVersion = 0, scheduled = false, onScheduled, picked = false, onTogglePick, onDelete }) {
+export default function ResultCard({ clip, index, prevIndex = null, nextIndex = null, jobId, zernioKey, socialAccounts = [], openIndex, setOpenIndex, onEdit, framingVersion = 0, scheduled = false, onScheduled, picked = false, onTogglePick, onDelete }) {
     const isOpen = openIndex === index;
     const [showModal, setShowModal] = useState(false);
     const [confirmDelete, setConfirmDelete] = useState(false);
@@ -500,8 +500,8 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
                             loop={false}
                             controls={false}
                             playerRef={previewPlayerRef}
-                            onPlay={(t) => { setPaused(false); lastPreviewTimeRef.current = t; onPlay && onPlay(clip.start + t); }}
-                            onPause={(t) => { setPaused(true); if (typeof t === 'number') lastPreviewTimeRef.current = t; onPause && onPause(); }}
+                            onPlay={(t) => { setPaused(false); lastPreviewTimeRef.current = t; }}
+                            onPause={(t) => { setPaused(true); if (typeof t === 'number') lastPreviewTimeRef.current = t; }}
                             onEnded={() => { setPaused(true); setPlaying(false); }}
                         />
                     ) : (
@@ -511,8 +511,8 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
                         playsInline
                         preload="metadata"
                         className="w-full h-full object-cover"
-                        onPlay={() => { setPaused(false); const t = videoRef.current ? videoRef.current.currentTime : 0; onPlay && onPlay(clip.start + t); }}
-                        onPause={() => { setPaused(true); onPause && onPause(); }}
+                        onPlay={() => { setPaused(false); }}
+                        onPause={() => { setPaused(true); }}
                         onTimeUpdate={(e) => { lastPreviewTimeRef.current = e.currentTarget.currentTime; }}
                         onEnded={() => { setPaused(true); setPlaying(false); if (videoRef.current) videoRef.current.currentTime = 0; }}
                     />

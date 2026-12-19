@@ -3,8 +3,6 @@ import { AbsoluteFill, Sequence, useCurrentFrame, useVideoConfig } from "remotio
 import { Video } from "@remotion/media";
 import type {
   CropRect,
-  CameraKeyframe,
-  FaceTrack,
   FramingConfig,
   FramingSegment,
 } from "../lib/types";

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { Player } from '@remotion/player';
 import { ShortVideo } from '@remotion-src/compositions/ShortVideo';
 

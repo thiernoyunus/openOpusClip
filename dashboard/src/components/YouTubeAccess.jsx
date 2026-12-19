@@ -1,4 +1,3 @@
-import React from 'react';
 import { CheckCircle2, Loader2, LogIn, LogOut, Shield, Youtube } from 'lucide-react';
 
 export default function YouTubeAccess({ available, signedIn, busy, error, onSignIn, onSignOut }) {

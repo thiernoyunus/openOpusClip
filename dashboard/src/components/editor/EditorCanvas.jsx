@@ -1,4 +1,4 @@
-import React, { forwardRef, useMemo, useRef, useState, useEffect, useLayoutEffect } from 'react';
+import { forwardRef, useMemo, useRef, useState, useEffect, useLayoutEffect } from 'react';
 import { Player } from '@remotion/player';
 import { ShortVideo } from '@remotion-src/compositions/ShortVideo';
 import TrackerOverlay from './TrackerOverlay';

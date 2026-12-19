@@ -616,19 +616,6 @@ export function tracksInClip(framing, clip) {
 /** Panels per layout — keep in sync with ReframedVideo.tsx panelsForLayout. */
 export const LAYOUT_PANELS = { fill: 1, fit: 1, split: 2, three: 3, four: 4, screenshare: 1, gameplay: 1 };
 
-/**
- * Absolute panel indices that hold a tracked face (the rest are content/screen
- * capture panels). Must match panelsForLayout in ReframedVideo.tsx.
- */
-export const FACE_PANEL_INDICES = {
-    fill: [0],
-    fit: [],
-    split: [0, 1],
-    three: [0, 1, 2],
-    four: [0, 1, 2, 3],
-    screenshare: [1], // panel 0 = screen, panel 1 = speaker
-    gameplay: [0], // panel 0 = speaker, panel 1 = gameplay
-};
 
 /**
  * Regenerate fill-layout camera keyframes by following one face track through

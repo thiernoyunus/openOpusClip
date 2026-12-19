@@ -1,4 +1,4 @@
-import React, { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { PHONE, TAB_BAR_TOP } from './socialPreviewLayout';
 
 /**

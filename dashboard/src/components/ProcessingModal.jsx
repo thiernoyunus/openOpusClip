@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { X, ArrowDown, Check, ChevronRight, Loader2, RotateCcw, Youtube } from 'lucide-react';
 import { stagesFromLogs, friendlyFailureFromLogs } from '../lib/projectHistory';
 

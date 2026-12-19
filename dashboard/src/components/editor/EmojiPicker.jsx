@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Car, Clock, Flag, Heart, Lightbulb, PawPrint, Pizza, Smile, Trash2, Trophy, X } from 'lucide-react';
 import { animatedSlug, stillUrl, webpUrl } from '@remotion-src/lib/animatedEmoji';

@@ -175,24 +175,6 @@ def wrap(text, max_line=MAX_LINE):
     return " ".join(words[:k]) + "\n" + " ".join(words[k:])
 
 
-def line_issues(text, start, end, max_line=MAX_LINE, max_cps=MAX_CPS):
-    """What breaks the rules for one subtitle (shown as warnings in the editor)."""
-    lines = str(text or "").split("\n")
-    issues = []
-    if len(lines) > MAX_LINES:
-        issues.append("lines")
-    if any(len(l) > max_line for l in lines):
-        issues.append("length")
-    dur = max(0.001, end - start)
-    if len(_plain(text)) / dur > max_cps:
-        issues.append("speed")
-    if dur < MIN_DURATION - 1e-3:
-        issues.append("short")
-    if dur > MAX_DURATION + 1e-3:
-        issues.append("long")
-    return issues
-
-
 # --- 3. Timing -----------------------------------------------------------------
 
 def fix_timing(cues, duration=None):

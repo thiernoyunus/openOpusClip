@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { Upload, FileVideo, Scissors, Youtube, Instagram, Share2, LogOut, ChevronDown, Check, Activity, LayoutDashboard, Settings, ArrowLeft, History, Menu, X, Terminal, Shield, LayoutGrid, Image, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, ExternalLink, Copy, CheckCircle2, Trash2, Film, Captions, Compass, Languages } from 'lucide-react';
+import { useState, useEffect, useRef } from 'react';
+import { Scissors, Youtube, Instagram, Check, Settings, ArrowLeft, X, Terminal, Shield, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, Trash2, Film, Captions, Compass, Languages } from 'lucide-react';
 import KeyInput from './components/KeyInput';
 import MediaInput from './components/MediaInput';
 import ResultCard from './components/ResultCard';
@@ -366,21 +366,6 @@ function App() {
       stopTour();
     }
     setActiveTab('settings');
-  };
-
-  // Sync state for original video playback
-  const [_syncedTime, setSyncedTime] = useState(0);
-  const [_isSyncedPlaying, setIsSyncedPlaying] = useState(false);
-  const [_syncTrigger, setSyncTrigger] = useState(0);
-
-  const handleClipPlay = (startTime) => {
-    setSyncedTime(startTime);
-    setIsSyncedPlaying(true);
-    setSyncTrigger(prev => prev + 1);
-  };
-
-  const handleClipPause = () => {
-    setIsSyncedPlaying(false);
   };
 
   useEffect(() => {
@@ -1742,11 +1727,8 @@ function App() {
                         picked={pickedClips.includes(i)}
                         onTogglePick={() => togglePickedClip(i)}
                         onDelete={() => deleteClip(i)}
-                        onPlay={(time) => handleClipPlay(time)}
-                        onPause={handleClipPause}
                         openIndex={openClip}
                         setOpenIndex={setOpenClip}
-                        totalClips={results.clips.length}
                         onEdit={(clipIndex) => {
                           // Opening the editor hands the tour to the editor phase.
                           if (getPhase() === 'results') {

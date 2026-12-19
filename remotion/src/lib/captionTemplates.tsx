@@ -245,7 +245,6 @@ const ClassicWord: React.FC<WordRenderArgs & { animation: SubtitleAnimation }> =
   word,
   isActive,
   frame,
-  fps,
   wordStartFrame,
   style,
   fontStack,

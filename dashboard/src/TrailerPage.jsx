@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Youtube, Upload, FileVideo, X, Film, KeyRound, Trash2, AlertTriangle } from 'lucide-react';
 import ProcessingModal from './components/ProcessingModal';
 import {

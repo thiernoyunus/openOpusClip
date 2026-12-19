@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Key, Eye, EyeOff, Check, X } from 'lucide-react';
 import { getApiUrl } from '../config';
 import { DEFAULT_GEMINI_MODEL, GEMINI_MODELS } from '../lib/geminiModels';
