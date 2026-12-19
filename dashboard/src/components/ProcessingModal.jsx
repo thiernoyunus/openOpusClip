@@ -46,6 +46,10 @@ export default function ProcessingModal({
   retryError = null,
   onRetry,
   onViewClips,
+  // Wording for tools whose result isn't clips (Translate).
+  doneTitle = 'Your clips are ready',
+  doneText = 'Open the project to review and edit your clips',
+  viewLabel = 'View clips',
 }) {
   const endRef = useRef(null);
   const scrollRef = useRef(null);
@@ -134,11 +138,11 @@ export default function ProcessingModal({
         <div className="flex items-start justify-between p-5 pb-3">
           <div className="min-w-0">
             <h2 className="text-base font-medium text-fg">
-              {done ? 'Your clips are ready' : failed ? 'Processing failed' : 'Your video is processing'}
+              {done ? doneTitle : failed ? 'Processing failed' : 'Your video is processing'}
             </h2>
             <p className="text-xs text-muted mt-1 truncate">
               {done
-                ? `Open the project to review and edit your clips${duration ? ` — finished in ${duration}` : ''}.`
+                ? `${doneText}${duration ? ` — finished in ${duration}` : ''}.`
                 : failed
                   ? 'Something went wrong — the technical details are below.'
                   : `You'll get a notification once it's done${duration ? ` — running ${duration}` : ''}.`}
@@ -304,7 +308,7 @@ export default function ProcessingModal({
               onClick={onViewClips}
               className="px-4 py-2 rounded-lg text-sm font-medium bg-fg text-[#18181b] hover:bg-white active:scale-[0.99] transition-all"
             >
-              View clips
+              {viewLabel}
             </button>
           )}
         </div>

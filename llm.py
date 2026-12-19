@@ -250,7 +250,8 @@ class _CompatClient:
         if wants_json:
             body["response_format"] = {"type": "json_object"}
         url = f"{self.settings.base_url}/chat/completions"
-        headers = {"Authorization": f"Bearer {self.settings.api_key}"}
+        # Local servers (Ollama, LM Studio) take no key; an empty Bearer is invalid.
+        headers = {"Authorization": f"Bearer {self.settings.api_key}"} if self.settings.api_key else {}
         resp = httpx.post(url, json=body, headers=headers, timeout=TIMEOUT)
         if resp.status_code == 400 and wants_json and "response_format" in resp.text:
             # Some models reject JSON mode; the prompts already ask for JSON.

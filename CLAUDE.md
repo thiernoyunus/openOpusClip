@@ -63,6 +63,7 @@ uvicorn app:app --host 0.0.0.0 --port 8000
 | `editor.py` | Gemini AI integration for caption enhancement and b-roll suggestions |
 | `llm.py` | Picks the AI provider for text prompts (Gemini native; ChatGPT plan via sign-in; OpenRouter, Claude, OpenAI, DeepSeek, xAI, MiMo, custom OpenAI-compatible) and lists each provider's live models |
 | `chatgpt_auth.py` | Sign in with ChatGPT (OpenAI's official flow for local open-source apps): loopback login on 127.0.0.1:1455, tokens in `~/.openopusclip/chatgpt-auth.json` (0600, override with `CHATGPT_AUTH_FILE`), locked refresh |
+| `translate.py` | Translate section: cuts the transcript into TV-style subtitle events (Netflix/BBC rules: 2 lines x 42 chars, 20 cps, 5/6-7 s, 2-frame gaps), translates them with the chosen AI provider, writes `subtitles.json`, exports SRT/VTT and burns subtitles in with ffmpeg |
 | `s3_uploader.py` | AWS S3 upload with caching |
 | `dashboard/src/App.jsx` | Main React component with state management |
 
@@ -80,6 +81,10 @@ uvicorn app:app --host 0.0.0.0 --port 8000
 | POST | `/api/process` | Submit video for processing |
 | GET | `/api/status/{job_id}` | Poll job status and logs |
 | POST | `/api/jobs/{job_id}/retry` | Rerun a failed job from where it stopped (reuses the kept video + transcript via `resume.json`) |
+| GET/PUT | `/api/translate/{job_id}` | Load / save a Translate project's subtitles, style and export range |
+| GET | `/api/translate/{job_id}/download` | SRT or VTT (translation, original, or both), optionally for a time range |
+| POST | `/api/translate/{job_id}/retranslate` | Re-translate one subtitle (optionally "shorter") |
+| POST/GET | `/api/translate/{job_id}/export[/{task_id}]` | Burn subtitles into an MP4 (any aspect, optional range) + matching SRT |
 | POST | `/api/social/post` | Publish/schedule a clip via Zernio |
 | GET | `/api/social/accounts` | List connected social accounts (Zernio) |
 | GET | `/api/social/connect/{platform}` | Get OAuth URL to connect an account |
