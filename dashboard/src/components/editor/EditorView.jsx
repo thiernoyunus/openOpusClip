@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState, useCallback } from 'react';
-import { Loader2, AlertCircle, Captions, Crosshair, Sparkles, Type, Clapperboard, ChevronRight, ChevronDown, Check } from 'lucide-react';
+import { Loader2, AlertCircle, Captions, Crosshair, Sparkles, Type, Clapperboard, ChevronRight, ChevronDown, Check, Smartphone } from 'lucide-react';
 import { getApiUrl } from '../../config';
 import useEditorState, { defaultSubtitleConfig, loadDefaultCaptionStyle, tracksInClip, LAYOUT_PANELS } from './useEditorState';
 import { outputDurationFrames, outputToSource, placedClips } from '@remotion-src/lib/edl';
 import EditorTopBar from './EditorTopBar';
 import EditorCanvas, { EDITOR_FPS } from './EditorCanvas';
+import { SOCIAL_PLATFORMS, isSocialPlatform } from './socialPreviewLayout';
 import EditorTimeline from './EditorTimeline';
 import EditorToolRail from './EditorToolRail';
 import TranscriptPanel from './TranscriptPanel';
@@ -62,6 +63,9 @@ const TABS = [
     { id: 'text', label: 'Text', icon: Type },
 ];
 
+
+const SOCIAL_PREVIEW_KEY = 'editor_social_preview';
+
 function MiniLayoutIcon({ layout }) {
     const cell = 'bg-zinc-500 rounded-[1px]';
     if (layout === 'fill') return <div className={`w-3 h-4 ${cell}`} />;
@@ -84,9 +88,10 @@ function AspectIcon({ width, height }) {
     );
 }
 
-function EditorCanvasControls({ framing, selectedIds, trackerOn, onToggleTracker, dispatch, playerRef }) {
+function EditorCanvasControls({ framing, selectedIds, trackerOn, onToggleTracker, dispatch, playerRef, socialPlatform, onSocialPlatform }) {
     const [aspectOpen, setAspectOpen] = useState(false);
     const [layoutOpen, setLayoutOpen] = useState(false);
+    const [socialOpen, setSocialOpen] = useState(false);
     const [globalOpen, setGlobalOpen] = useState(false);
     const controlsRef = useRef(null);
     const selected = framing.clips.filter((c) => selectedIds.includes(c.id));
@@ -121,17 +126,18 @@ function EditorCanvasControls({ framing, selectedIds, trackerOn, onToggleTracker
     };
 
     useEffect(() => {
-        if (!aspectOpen && !layoutOpen) return;
+        if (!aspectOpen && !layoutOpen && !socialOpen) return;
         const onPointerDown = (e) => {
             if (!controlsRef.current?.contains(e.target)) {
                 setAspectOpen(false);
                 setLayoutOpen(false);
                 setGlobalOpen(false);
+                setSocialOpen(false);
             }
         };
         window.addEventListener('pointerdown', onPointerDown);
         return () => window.removeEventListener('pointerdown', onPointerDown);
-    }, [aspectOpen, layoutOpen]);
+    }, [aspectOpen, layoutOpen, socialOpen]);
 
     const layoutRows = (global = false) => (
         <div className="py-1">
@@ -168,7 +174,7 @@ function EditorCanvasControls({ framing, selectedIds, trackerOn, onToggleTracker
             <div className="relative">
                 <button
                     type="button"
-                    onClick={() => { setAspectOpen((v) => !v); setLayoutOpen(false); setGlobalOpen(false); }}
+                    onClick={() => { setAspectOpen((v) => !v); setLayoutOpen(false); setGlobalOpen(false); setSocialOpen(false); }}
                     className="h-8 px-2.5 rounded-lg hover:bg-white/[0.05] flex items-center gap-1.5 text-zinc-300 focus-visible:outline-none"
                     aria-haspopup="menu"
                     aria-expanded={aspectOpen}
@@ -214,7 +220,7 @@ function EditorCanvasControls({ framing, selectedIds, trackerOn, onToggleTracker
             <div className="relative">
                 <button
                     type="button"
-                    onClick={() => { setLayoutOpen((v) => !v); setAspectOpen(false); setGlobalOpen(false); }}
+                    onClick={() => { setLayoutOpen((v) => !v); setAspectOpen(false); setGlobalOpen(false); setSocialOpen(false); }}
                     className="h-8 px-2.5 rounded-lg hover:bg-white/[0.05] flex items-center gap-1.5 text-zinc-300 focus-visible:outline-none"
                     aria-haspopup="menu"
                     aria-expanded={layoutOpen}
@@ -255,6 +261,54 @@ function EditorCanvasControls({ framing, selectedIds, trackerOn, onToggleTracker
                                 {layoutRows(false)}
                             </>
                         )}
+                    </div>
+                )}
+            </div>
+
+            {/* Preview on social media: draws TikTok / Shorts / Reels' own
+                buttons and text over the preview, on a real phone shape. */}
+            <div className="relative">
+                <button
+                    type="button"
+                    onClick={() => { setSocialOpen((v) => !v); setAspectOpen(false); setLayoutOpen(false); setGlobalOpen(false); }}
+                    title="Preview your video for social media"
+                    className={`h-8 px-2.5 rounded-lg flex items-center gap-1.5 focus-visible:outline-none ${
+                        socialPlatform ? 'bg-white/[0.06] text-zinc-100' : 'text-zinc-300 hover:bg-white/[0.05]'
+                    }`}
+                    aria-haspopup="menu"
+                    aria-expanded={socialOpen}
+                    data-social-preview-toggle
+                >
+                    <Smartphone size={13} />
+                    <span>{SOCIAL_PLATFORMS.find((p) => p.id === socialPlatform)?.label || 'App view'}</span>
+                    <ChevronDown size={12} className="opacity-60" />
+                </button>
+                {socialOpen && (
+                    <div className="absolute left-1/2 -translate-x-1/2 top-full mt-1 w-64 rounded-lg border border-white/[0.08] bg-[#1a1a1d] shadow-xl py-1 z-50" role="menu">
+                        <div className="px-3 pt-2 pb-1.5">
+                            <div className="text-[12px] font-medium text-zinc-100">Preview your video for social media</div>
+                            <div className="text-[11px] text-zinc-500 leading-snug mt-0.5">
+                                Shows the app's buttons and text on an iPhone screen, so you can keep captions clear of them.
+                            </div>
+                        </div>
+                        {[...SOCIAL_PLATFORMS, { id: null, label: 'None' }].map((opt) => {
+                            const active = (socialPlatform || null) === opt.id;
+                            return (
+                                <button
+                                    type="button"
+                                    role="menuitemradio"
+                                    aria-checked={active}
+                                    key={opt.id || 'none'}
+                                    onClick={() => { onSocialPlatform(opt.id); setSocialOpen(false); }}
+                                    className={`w-full h-9 px-3 flex items-center gap-2 text-xs text-left transition-colors ${
+                                        opt.id ? '' : 'border-t border-white/[0.06] mt-1'
+                                    } ${active ? 'text-white bg-white/[0.06]' : 'text-zinc-300 hover:bg-white/[0.05] hover:text-white'}`}
+                                >
+                                    <span className="flex-1">{opt.label}</span>
+                                    {active && <Check size={13} className="text-zinc-200" />}
+                                </button>
+                            );
+                        })}
                     </div>
                 )}
             </div>
@@ -314,6 +368,26 @@ export default function EditorView({ clip, index, jobId, onClose, onExported }) 
     // opens it, clicking the active tool (or the header chevron) collapses it.
     const [panelOpen, setPanelOpen] = useState(false);
     const [trackerOn, setTrackerOn] = useState(false);
+    // Social-media app view over the preview (editor-only, never exported).
+    // Remembered across clips so it stays on while you work through a batch.
+    const [socialPlatform, setSocialPlatformState] = useState(() => {
+        try {
+            const v = localStorage.getItem(SOCIAL_PREVIEW_KEY);
+            return isSocialPlatform(v) ? v : null;
+        } catch {
+            return null;
+        }
+    });
+    const setSocialPlatform = (id) => {
+        setSocialPlatformState(id);
+        try {
+            if (id) localStorage.setItem(SOCIAL_PREVIEW_KEY, id);
+            else localStorage.removeItem(SOCIAL_PREVIEW_KEY);
+        } catch {
+            // storage unavailable: keep it for this session only
+        }
+        if (id) track('editor_social_preview_shown', { social_app: id });
+    };
     // "Extend a clip": modal open + a background flag while the appended section
     // is being cut/concatenated on the server (editing stays usable meanwhile).
     const [showExtendModal, setShowExtendModal] = useState(false);
@@ -756,6 +830,8 @@ export default function EditorView({ clip, index, jobId, onClose, onExported }) 
                                         onToggleTracker={() => setTrackerOn((v) => !v)}
                                         dispatch={dispatch}
                                         playerRef={playerRef}
+                                        socialPlatform={socialPlatform}
+                                        onSocialPlatform={setSocialPlatform}
                                     />
                                 </div>
                                 <div className="relative flex-1 min-h-0 w-full px-6 pb-3 pt-1">
@@ -769,6 +845,7 @@ export default function EditorView({ clip, index, jobId, onClose, onExported }) 
                                             trackerOn={trackerOn}
                                             captionScope={captionScope}
                                             dispatch={dispatch}
+                                            socialPlatform={socialPlatform}
                                         />
                                     </div>
                                 </div>

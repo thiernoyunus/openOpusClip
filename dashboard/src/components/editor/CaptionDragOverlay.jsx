@@ -28,9 +28,9 @@ const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
 // like / comment / share / save action rail; the bottom clears the username +
 // caption row; the top clears the progress bar / header. This intentionally
 // nudges captions left-of-center, matching Reels / TikTok / Opus.
-// ponytail: fixed fractions; lift to per-platform presets if TikTok vs Reels
-// vs Shorts ever need different rails.
-const SAFE = { left: 0.06, right: 0.8, top: 0.12, bottom: 0.8 };
+// When the social-media phone preview is on, EditorCanvas passes that app's
+// measured clear area instead (socialPreviewLayout.platformSafeZone).
+const DEFAULT_SAFE = { left: 0.06, right: 0.8, top: 0.12, bottom: 0.8 };
 
 // The selection box drawn around the caption block, as a fraction of frame.
 const BOX_W = 0.62;
@@ -52,7 +52,8 @@ const clampToFrame = ({ x, y }) => ({
     y: clamp(y, BOX_H / 2, 1 - BOX_H / 2),
 });
 
-export default function CaptionDragOverlay({ subtitles, dispatch, framing, playerRef, scope = 'all', fps = 30 }) {
+export default function CaptionDragOverlay({ subtitles, dispatch, framing, playerRef, scope = 'all', fps = 30, safe = null }) {
+    const SAFE = safe || DEFAULT_SAFE;
     const layerRef = useRef(null);
     const rafRef = useRef(0);
     const latestRef = useRef(null);
