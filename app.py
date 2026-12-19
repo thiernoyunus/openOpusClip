@@ -25,6 +25,7 @@ import transcription
 from transcription import WHISPER_ALIASES, WHISPER_MODELS
 from gemini_models import DEFAULT_GEMINI_MODEL, get_gemini_model
 import llm
+import translate as translate_mod
 import chatgpt_auth
 
 try:
@@ -66,7 +67,7 @@ MCP_KEYRING_USERNAME = "gemini"
 # stderr remains in the job log for local debugging and is never promoted to
 # analytics. Provider/model are optional so older workers remain compatible.
 PIPELINE_STAGES = frozenset({
-    "download", "transcribe", "analyze", "extract", "reframe", "finalize",
+    "download", "transcribe", "analyze", "translate", "extract", "reframe", "finalize",
 })
 PIPELINE_FAILURE_CODES = frozenset({
     "input_missing", "download_error", "transcription_error",
@@ -868,6 +869,12 @@ async def run_job(job_id, job_data):
             loop = asyncio.get_event_loop()
             loop.run_in_executor(None, upload_job_artifacts, output_dir, job_id)
             
+            # Translate jobs write subtitles.json instead of clip metadata.
+            if os.path.isfile(os.path.join(output_dir, translate_mod.SUBTITLES_FILE)):
+                jobs[job_id]['result'] = {'translation': _translation_summary(job_id, output_dir)}
+                _persist_result(job_id)
+                return
+
             # Find result JSON
             json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
             if not json_files:
@@ -1077,6 +1084,9 @@ async def process_endpoint(
     mode: Optional[str] = Form("normal"),
     trailer_pace: Optional[str] = Form("standard"),
     smart_placement: Optional[str] = Form(None),
+    source_language: Optional[str] = Form("auto"),
+    target_language: Optional[str] = Form("English"),
+    translate_notes: Optional[str] = Form(None),
 ):
     """Validate a media job request and enqueue its isolated worker process."""
     ai = _request_ai(request)
@@ -1101,6 +1111,9 @@ async def process_endpoint(
         mode = body.get("mode", mode)
         trailer_pace = body.get("trailer_pace", trailer_pace)
         smart_placement = body.get("smart_placement", smart_placement)
+        source_language = body.get("source_language", source_language)
+        target_language = body.get("target_language", target_language)
+        translate_notes = body.get("translate_notes", translate_notes)
 
     skip_flag = str(skip_analysis).lower() in ("1", "true", "yes")
     # Keep in sync with main.ASPECT_PRESETS. Intentionally NOT importing main here:
@@ -1111,7 +1124,7 @@ async def process_endpoint(
 
     # Keep in sync with main.py's --mode choices.
     mode = str(mode or "normal").strip().lower()
-    if mode not in {"normal", "trailer"}:
+    if mode not in {"normal", "trailer", "translate"}:
         mode = "normal"
 
     # Keep in sync with main.TRAILER_PACE_PRESETS keys.
@@ -1217,6 +1230,14 @@ async def process_endpoint(
     cmd.extend(["--trailer-pace", trailer_pace])
     if smart_placement_flag:
         cmd.append("--smart-placement")
+    if mode == "translate":
+        # Free text from the form, passed as single argv entries (no shell).
+        cmd.extend(["--source-language", _language_arg(source_language, "auto")])
+        cmd.extend(["--target-language", _language_arg(target_language, "English")])
+        if translate_notes and str(translate_notes).strip():
+            cmd.extend(["--translate-notes", str(translate_notes).strip()[:2000]])
+        # The editor plays and exports from original.mp4, so always keep it.
+        env["OPENSHORTS_KEEP_ORIGINAL"] = "1"
     cmd.extend(["-o", job_output_dir])
 
     print(f"[attestation] job={job_id} ip={attestation['ip']} source={attestation['source']} ack=true")
@@ -1250,6 +1271,7 @@ async def process_endpoint(
         'attestation': attestation,
         'created_at': time.time(),
         'retry_spec': retry_spec,
+        'mode': mode,
     }
 
     await job_queue.put(job_id)
@@ -1834,6 +1856,10 @@ async def retry_job(job_id: str, request: Request):
             cmd.extend(["--transcript-file", _resume_transcript(output_dir, resume)])
     cmd.extend(spec.get("option_args") or [])
     cmd.extend(["-o", output_dir])
+    retry_env = _job_env(ai, engine, soniox_key)
+    if job.get("mode") == "translate" or "translate" in (spec.get("option_args") or []):
+        # The Translate editor plays and burns from the kept original.
+        retry_env["OPENSHORTS_KEEP_ORIGINAL"] = "1"
 
     job.update({
         "status": "queued",
@@ -1848,7 +1874,7 @@ async def retry_job(job_id: str, request: Request):
         "failure_model": None,
         "failure_exit_code": None,
         "cmd": cmd,
-        "env": _job_env(ai, engine, soniox_key),
+        "env": retry_env,
         "output_dir": output_dir,
         "created_at": job.get("created_at") or time.time(),
         "started_at": None,
@@ -2412,6 +2438,246 @@ async def get_clip_transcript(job_id: str, clip_index: int):
         "durationSec": duration_sec,
         "language": transcript.get('language', 'en'),
     }
+
+
+# --- Translate section --------------------------------------------------------
+# A translate job (mode=translate) keeps original.mp4 and writes subtitles.json
+# (see translate.py). The Translate editor reads and saves that file, and
+# exports SRT/VTT or an MP4 with the subtitles burned in.
+
+_LANGUAGE_RE = re.compile(r"^[^\x00-\x1f]{1,40}$")
+translate_exports: Dict[str, Dict] = {}
+translate_exports_lock = threading.Lock()
+
+
+def _language_arg(value, default):
+    value = str(value or "").strip()
+    return value if _LANGUAGE_RE.fullmatch(value) else default
+
+
+def _translation_dir(job_id: str) -> str:
+    if not _safe_job_id(job_id):
+        raise HTTPException(status_code=400, detail="Invalid job id")
+    out = os.path.join(OUTPUT_DIR, job_id)
+    if not os.path.isfile(os.path.join(out, translate_mod.SUBTITLES_FILE)):
+        raise HTTPException(status_code=404, detail="No translation for this project")
+    return out
+
+
+def _translation_summary(job_id: str, output_dir: str) -> dict:
+    try:
+        data = translate_mod.load(output_dir)
+    except (OSError, ValueError):
+        data = {}
+    return {
+        "video_url": _video_url(job_id, "original.mp4"),
+        "title": data.get("title"),
+        "target_language": data.get("target_language"),
+        "cue_count": len(data.get("cues") or []),
+    }
+
+
+def _clean_cues(raw) -> list:
+    if not isinstance(raw, list) or len(raw) > 20000:
+        raise HTTPException(status_code=400, detail="cues must be a list")
+    cues = []
+    for c in raw:
+        if not isinstance(c, dict):
+            continue
+        try:
+            start, end = float(c.get("start")), float(c.get("end"))
+        except (TypeError, ValueError):
+            continue
+        if not (start >= 0 and end > start):
+            continue
+        source = str(c.get("source") or "")
+        text = str(c.get("text") or "").replace("\r", "")
+        # Refuse rather than cut, so the editor shows "Not saved" instead of
+        # silently losing words.
+        if len(source) > 20000 or len(text) > 20000:
+            raise HTTPException(status_code=400, detail="A subtitle is too long (over 20,000 characters). Split it first.")
+        cues.append({"start": round(start, 3), "end": round(end, 3), "source": source, "text": text})
+    cues.sort(key=lambda c: c["start"])
+    for i, c in enumerate(cues, 1):
+        c["id"] = i
+    return cues
+
+
+def _clean_style(raw) -> dict:
+    raw = raw if isinstance(raw, dict) else {}
+    preset = raw.get("preset") if raw.get("preset") in translate_mod.STYLES else "netflix"
+    try:
+        size = min(2.0, max(0.5, float(raw.get("size", 1.0))))
+    except (TypeError, ValueError):
+        size = 1.0
+    position = raw.get("position") if raw.get("position") in ("bottom", "top", "middle") else "bottom"
+    return {"preset": preset, "size": size, "position": position, "show_source": bool(raw.get("show_source"))}
+
+
+def _opt_time(value):
+    if value in (None, ""):
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid time")
+    return max(0.0, v)
+
+
+@app.get("/api/translate/{job_id}")
+async def get_translation(job_id: str):
+    out = _translation_dir(job_id)
+    data = translate_mod.load(out)
+    data["video_url"] = _video_url(job_id, data.get("video") or "original.mp4")
+    data["rules"] = {
+        "max_line": translate_mod.MAX_LINE, "max_lines": translate_mod.MAX_LINES,
+        "max_cps": translate_mod.MAX_CPS, "min_duration": translate_mod.MIN_DURATION,
+        "max_duration": translate_mod.MAX_DURATION, "min_gap": translate_mod.MIN_GAP,
+    }
+    return data
+
+
+@app.put("/api/translate/{job_id}")
+async def save_translation(job_id: str, request: Request):
+    out = _translation_dir(job_id)
+    body = await request.json()
+    data = translate_mod.load(out)
+    if "cues" in body:
+        data["cues"] = _clean_cues(body.get("cues"))
+    if "style" in body:
+        data["style"] = _clean_style(body.get("style"))
+    if isinstance(body.get("range"), dict):
+        data["range"] = {"start": _opt_time(body["range"].get("start")),
+                         "end": _opt_time(body["range"].get("end"))}
+    translate_mod.save(out, data)
+    with open(os.path.join(out, "subtitles.srt"), "w", encoding="utf-8") as f:
+        f.write(translate_mod.to_srt(data["cues"]))
+    return {"ok": True, "cue_count": len(data["cues"])}
+
+
+@app.get("/api/translate/{job_id}/download")
+async def download_translation(job_id: str, format: str = "srt", original: str = "0",
+                               start: Optional[str] = None, end: Optional[str] = None):
+    from fastapi.responses import Response
+    out = _translation_dir(job_id)
+    data = translate_mod.load(out)
+    include = {"1": True, "only": "only"}.get(original, False)
+    s, e = _opt_time(start), _opt_time(end)
+    if format == "vtt":
+        body, mime = translate_mod.to_vtt(data["cues"], include, s, e), "text/vtt"
+    else:
+        format, body, mime = "srt", translate_mod.to_srt(data["cues"], include, s, e), "application/x-subrip"
+    base = re.sub(r"[^\w\-]+", "_", str(data.get("title") or "subtitles"))[:60] or "subtitles"
+    lang_label = {"only": "original", True: "bilingual"}.get(include) or str(data.get("target_language") or "")
+    lang = re.sub(r"[^\w\-]+", "_", lang_label)
+    name = f"{base}.{lang}.{format}" if lang else f"{base}.{format}"
+    # Titles can be Arabic etc.; headers are Latin-1, so send an ASCII
+    # fallback plus the real name UTF-8 encoded (RFC 6266 filename*).
+    ascii_name = name.encode("ascii", "ignore").decode() or f"subtitles.{format}"
+    ascii_name = re.sub(r"_+", "_", ascii_name).strip("._") or f"subtitles.{format}"
+    disposition = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name)}"
+    return Response(content=body.encode("utf-8"), media_type=f"{mime}; charset=utf-8",
+                    headers={"Content-Disposition": disposition})
+
+
+@app.post("/api/translate/{job_id}/retranslate")
+async def retranslate_cue(job_id: str, request: Request):
+    """Translate one subtitle again (optionally with an instruction like
+    'shorter'), using its neighbours as context. Returns the new text only;
+    the editor decides whether to keep it."""
+    ai = _request_ai(request)
+    out = _translation_dir(job_id)
+    body = await request.json()
+    raw = body.get("cues") if body.get("cues") else translate_mod.load(out)["cues"]
+    # Pick the line from the list the editor sent, before cleaning sorts or
+    # drops anything, so the index means the line the person clicked.
+    try:
+        index = int(body.get("index"))
+        if not isinstance(raw, list) or not 0 <= index < len(raw):
+            raise IndexError
+        picked = _clean_cues([raw[index]])
+        if not picked:
+            raise IndexError
+        cue = picked[0]
+    except (TypeError, ValueError, IndexError):
+        raise HTTPException(status_code=400, detail="Invalid subtitle index")
+    cues = [c for c in _clean_cues(raw[:index]) if c["start"] <= cue["start"]] + [cue]
+    index = len(cues) - 1
+    data = translate_mod.load(out)
+    instruction = str(body.get("instruction") or "").strip()[:300]
+    notes = "\n".join(x for x in [data.get("notes") or "", instruction and f"For this line: {instruction}"] if x)
+    event = {"start": cue["start"], "end": cue["end"], "source": cue["source"]}
+    context = [{"start": c["start"], "end": c["end"], "source": c["source"], "text": translate_mod._plain(c["text"])}
+               for c in cues[max(0, index - 6):index]]
+
+    def work():
+        client = llm.make_client(ai)
+        translate_mod.translate_events(
+            [event], client, ai.model, prior=context,
+            source=data.get("source_language") or "the spoken language",
+            target=data.get("target_language") or "English", notes=notes, log=lambda *_: None)
+        return event.get("text", "")
+
+    try:
+        loop = asyncio.get_event_loop()
+        text = await loop.run_in_executor(None, work)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"{ai.label} could not translate this line: {str(e)[:200]}")
+    return {"text": translate_mod.wrap(text)}
+
+
+def _translate_export_worker(task_id: str, job_id: str, out: str, params: dict):
+    def update(**kw):
+        with translate_exports_lock:
+            translate_exports[task_id] = {**translate_exports.get(task_id, {}), **kw}
+    try:
+        data = translate_mod.load(out)
+        # The task id keeps two exports running at once from sharing a file.
+        name = f"translated_{task_id[:12]}.mp4"
+        style = params["style"]
+        translate_mod.burn(
+            os.path.join(out, data.get("video") or "original.mp4"), data["cues"],
+            os.path.join(out, name), style=style["preset"], size=style["size"],
+            position=style["position"], show_source=style["show_source"],
+            aspect=params["aspect"], start=params["start"], end=params["end"],
+            fonts_dir=os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts"),
+        )
+        srt_name = name.replace(".mp4", ".srt")
+        with open(os.path.join(out, srt_name), "w", encoding="utf-8") as f:
+            f.write(translate_mod.to_srt(data["cues"], bool(style["show_source"]), params["start"], params["end"]))
+        update(status="done", video_url=_video_url(job_id, name), srt_url=_video_url(job_id, srt_name))
+    except Exception as e:
+        update(status="error", error=str(e)[:400])
+
+
+@app.post("/api/translate/{job_id}/export")
+async def export_translation(job_id: str, request: Request):
+    out = _translation_dir(job_id)
+    body = await request.json()
+    aspect = body.get("aspect") if body.get("aspect") in translate_mod.ASPECTS else "original"
+    s, e = _opt_time(body.get("start")), _opt_time(body.get("end"))
+    if s is not None and e is not None and e <= s:
+        raise HTTPException(status_code=400, detail="The end must be after the start")
+    params = {"style": _clean_style(body.get("style")), "aspect": aspect, "start": s, "end": e}
+    task_id = uuid.uuid4().hex
+    with translate_exports_lock:
+        now = time.time()
+        for tid, t in list(translate_exports.items()):
+            if now - t.get("created_at", now) > 6 * 3600:
+                translate_exports.pop(tid, None)
+        translate_exports[task_id] = {"status": "running", "created_at": now, "job_id": job_id}
+    threading.Thread(target=_translate_export_worker, args=(task_id, job_id, out, params), daemon=True).start()
+    return {"task_id": task_id}
+
+
+@app.get("/api/translate/{job_id}/export/{task_id}")
+async def translation_export_status(job_id: str, task_id: str):
+    with translate_exports_lock:
+        task = dict(translate_exports.get(task_id) or {})
+    if not task or task.get("job_id") != job_id:
+        raise HTTPException(status_code=404, detail="Export not found")
+    task.pop("job_id", None)
+    return task
 
 
 # --- Remotion Render Proxy ---

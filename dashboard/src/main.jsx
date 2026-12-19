@@ -5,6 +5,7 @@ import './index.css'
 import App from './App.jsx'
 import Legal from './Legal.jsx'
 import EditorView from './components/editor/EditorView.jsx'
+import TranslateEditor from './components/translate/TranslateEditor.jsx'
 import ResultCard from './components/ResultCard.jsx'
 import FeedbackModal from './components/FeedbackModal.jsx'
 import { analyticsClient, analyticsRuntime, captureError, initAnalytics, track, trackPageview } from './analytics.js'
@@ -198,6 +199,16 @@ function Root() {
   if (params.get('cardDev')) {
     stubTranscriptFetch();
     return <CardDevHarness />;
+  }
+  // Subtitle editor for a Translate project: /?translateJob=<jobId>
+  const translateJob = params.get('translateJob');
+  if (translateJob) {
+    return (
+      <TranslateEditor
+        jobId={translateJob}
+        onClose={() => window.location.assign(`${window.location.pathname}#translate`)}
+      />
+    );
   }
   // Open the editor on a real processed clip: /?editorJob=<jobId>&clip=<index>
   const editorJob = params.get('editorJob');

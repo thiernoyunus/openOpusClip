@@ -69,6 +69,16 @@ export function isTrailerProject(p) {
   return p?.kind === 'trailer' || (p?.title || '').startsWith('Trailer ·');
 }
 
+// A project belongs to the Translate page when tagged kind:'translate'.
+export function isTranslateProject(p) {
+  return p?.kind === 'translate';
+}
+
+// Projects owned by a tool page (Trailer, Translate), not the Clip Generator.
+export function isToolProject(p) {
+  return isTrailerProject(p) || isTranslateProject(p);
+}
+
 export function updateProject(id, patch) {
   const list = getProjects();
   const i = list.findIndex((p) => p.id === id);
@@ -105,8 +115,9 @@ const STAGES = [
   { key: 'download', label: 'Loading video', re: /(download|fetch|yt-dlp|ingest)/i },
   { key: 'model', label: 'Downloading transcription model (first use only)', optional: true },
   { key: 'transcribe', label: 'Transcribing audio', re: /(transcrib|whisper|cohere|word-level)/i },
-  { key: 'analyze', label: 'Finding the best moments', re: /(gemini|analy|viral|moment|curation)/i },
-  { key: 'extract', label: 'Cutting and reframing clips', re: /(ffmpeg|extract|cut|clip|crop|reframe|track|mediapipe|yolo|scene)/i },
+  { key: 'analyze', label: 'Finding the best moments', re: /(gemini|analy|viral|moment|curation)/i, clipsOnly: true },
+  { key: 'translate', label: 'Translating subtitles', re: /(translat)/i, translateOnly: true },
+  { key: 'extract', label: 'Cutting and reframing clips', re: /(ffmpeg|extract|cut|clip|crop|reframe|track|mediapipe|yolo|scene)/i, clipsOnly: true },
   { key: 'finalize', label: 'Finalizing', re: /(subtitle|caption|render|compil|upload|s3|total execution)/i },
 ];
 const STAGE_RE = /OPENSHORTS_STAGE:([a-z]+):(start|done)/i;
@@ -158,7 +169,13 @@ function scanLogs(logs) {
 // failed. `status` is the job status ('complete' | 'error' | anything else).
 export function stagesFromLogs(logs, status) {
   const { started, done, reframed, explicit } = scanLogs(logs);
-  const rows = STAGES.filter((s) => !s.optional || started.has(s.key)).map((s) => ({ ...s }));
+  // Translate jobs announce themselves (OPENSHORTS_MODE:translate): they have
+  // no clip steps, and a translate step instead.
+  const translating = (logs || []).some((l) => String(l || '').includes('OPENSHORTS_MODE:translate'));
+  const rows = STAGES
+    .filter((s) => !s.optional || started.has(s.key))
+    .filter((s) => (translating ? !s.clipsOnly : !s.translateOnly))
+    .map((s) => ({ ...s }));
 
   if (!explicit) {
     // Old jobs without markers: fall back to keyword matching on log lines.
@@ -379,7 +396,7 @@ export function isDarkImage(src) {
 
 // How far along a running job is, 0..1, for the thumbnail fill. Each step
 // counts by roughly how long it takes; the step in progress counts half.
-const STAGE_WEIGHT = { download: 1, model: 1, transcribe: 3, analyze: 2, extract: 4, finalize: 0.5 };
+const STAGE_WEIGHT = { download: 1, model: 1, transcribe: 3, analyze: 2, translate: 3, extract: 4, finalize: 0.5 };
 export function progressFromLogs(logs, status) {
   if (status === 'complete' || status === 'completed') return 1;
   if (!logs || logs.length === 0) return 0.03;
