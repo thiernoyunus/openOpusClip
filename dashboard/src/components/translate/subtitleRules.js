@@ -76,7 +76,10 @@ function splitWords(text, share) {
   return [words.slice(0, k).join(' '), words.slice(k).join(' ')];
 }
 
+// Splits a subtitle at a time. Returns null when it is too short to hold two
+// parts of 0.2 s each with the gap between them.
 export function splitCue(cue, at) {
+  if (cue.end - cue.start < 0.4 + RULES.minGap) return null;
   const t = Math.min(cue.end - 0.2, Math.max(cue.start + 0.2, at));
   const share = (t - cue.start) / (cue.end - cue.start);
   const [a, b] = splitWords(cue.text, share);

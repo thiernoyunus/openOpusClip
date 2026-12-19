@@ -18,6 +18,11 @@ export default function ExportPanel({ jobId, style, range, targetLanguage, befor
   const [part, setPart] = useState(hasRange ? 'range' : 'all');
   const [aspect, setAspect] = useState('original');
   const [task, setTask] = useState(null); // {id, status, video_url, srt_url, error}
+  const busy = task?.status === 'running';
+  // A finished export belongs to the options it was made with.
+  const choose = (setter) => (v) => { setter(v); setTask((t) => (t?.status === 'running' ? t : null)); };
+  const pickPart = choose(setPart);
+  const pickAspect = choose(setAspect);
 
   const span = part === 'range' && hasRange ? { start: range.start ?? null, end: range.end ?? null } : { start: null, end: null };
   const q = new URLSearchParams();
@@ -35,6 +40,10 @@ export default function ExportPanel({ jobId, style, range, targetLanguage, befor
     const iv = setInterval(async () => {
       try {
         const res = await fetch(getApiUrl(`/api/translate/${jobId}/export/${task.id}`));
+        if (res.status === 404) {
+          setTask((t) => ({ ...t, status: 'error', error: 'This export was lost (the app may have restarted). Please export again.' }));
+          return;
+        }
         if (!res.ok) return;
         const data = await res.json();
         if (data.status !== 'running') setTask((t) => ({ ...t, ...data }));
@@ -46,7 +55,7 @@ export default function ExportPanel({ jobId, style, range, targetLanguage, befor
   const exportVideo = async () => {
     setTask({ status: 'running' });
     try {
-      await beforeExport();
+      if (!(await beforeExport())) throw new Error('Your latest changes could not be saved, so the export was not started.');
       const res = await fetch(getApiUrl(`/api/translate/${jobId}/export`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -63,7 +72,15 @@ export default function ExportPanel({ jobId, style, range, targetLanguage, befor
   const fileLink = (label, format, original) => (
     <a
       href={fileUrl(format, original)}
-      onClick={() => beforeExport()}
+      onClick={async (e) => {
+        // Save first so the file has the latest edits, then download.
+        e.preventDefault();
+        if (!(await beforeExport())) {
+          setTask({ status: 'error', error: 'Your latest changes could not be saved. Try again in a moment.' });
+          return;
+        }
+        window.location.href = fileUrl(format, original);
+      }}
       className="flex items-center gap-2 px-3 py-2 rounded-lg border border-edge hover:bg-white/5 text-sm text-fg"
     >
       <FileText size={15} className="text-muted" /> {label}
@@ -81,13 +98,13 @@ export default function ExportPanel({ jobId, style, range, targetLanguage, befor
           <div>
             <span className="block text-xs font-medium text-zinc-400 mb-2">What to export</span>
             <div className="grid grid-cols-2 gap-2">
-              <button type="button" onClick={() => setPart('all')} className={`px-3 py-2 rounded-lg border text-sm ${part === 'all' ? 'border-fg text-fg' : 'border-edge text-muted hover:text-fg'}`}>
+              <button type="button" disabled={busy} onClick={() => pickPart('all')} className={`px-3 py-2 rounded-lg border text-sm disabled:opacity-40 ${part === 'all' ? 'border-fg text-fg' : 'border-edge text-muted hover:text-fg'}`}>
                 Whole video
               </button>
               <button
                 type="button"
-                disabled={!hasRange}
-                onClick={() => setPart('range')}
+                disabled={!hasRange || busy}
+                onClick={() => pickPart('range')}
                 title={hasRange ? '' : 'Set In and Out on the timeline first'}
                 className={`px-3 py-2 rounded-lg border text-sm disabled:opacity-40 ${part === 'range' ? 'border-fg text-fg' : 'border-edge text-muted hover:text-fg'}`}
               >
@@ -98,7 +115,7 @@ export default function ExportPanel({ jobId, style, range, targetLanguage, befor
 
           <div className="border border-edge rounded-lg p-4">
             <div className="flex items-center gap-2 text-sm text-fg mb-3"><Film size={15} /> Video with subtitles</div>
-            <select value={aspect} onChange={(e) => setAspect(e.target.value)} className="input-field cursor-pointer">
+            <select value={aspect} disabled={busy} onChange={(e) => pickAspect(e.target.value)} className="input-field cursor-pointer disabled:opacity-60">
               {ASPECTS.map((a) => <option key={a.value} value={a.value}>{a.label}</option>)}
             </select>
             <p className="text-[11px] text-muted mt-2">

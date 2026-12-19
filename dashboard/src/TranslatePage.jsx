@@ -77,10 +77,22 @@ export default function TranslatePage({ onGoToSettings }) {
     if (status !== 'processing' || !jobId) return;
     let cancelled = false;
     const poll = async () => {
+      let res;
       try {
-        const res = await fetch(getApiUrl(`/api/status/${jobId}`));
-        if (res.status === 404 || res.status === 410) throw new Error('Job expired or server restarted');
-        if (!res.ok) throw new Error(`Status check failed (${res.status})`);
+        res = await fetch(getApiUrl(`/api/status/${jobId}`));
+      } catch {
+        res = null;
+      }
+      if (cancelled) return;
+      if (res && (res.status === 404 || res.status === 410)) {
+        setStatus('error');
+        updateProject(jobId, { status: 'expired' });
+        setProjects(projectsHere());
+        setLogs((prev) => [...prev, 'Error: Job expired or server restarted']);
+        return;
+      }
+      try {
+        if (!res || !res.ok) throw new Error(`Status check failed${res ? ` (${res.status})` : ''}`);
         const data = await res.json();
         if (cancelled) return;
         pollFailures.current = 0;
@@ -100,10 +112,10 @@ export default function TranslatePage({ onGoToSettings }) {
         }
       } catch (e) {
         if (cancelled) return;
+        // A dropped connection is not a failed job: say so once, keep trying.
         pollFailures.current += 1;
-        if (pollFailures.current >= MAX_POLL_FAILURES) {
-          setStatus('error');
-          setLogs((prev) => [...prev, `Error: ${e.message}`]);
+        if (pollFailures.current === MAX_POLL_FAILURES) {
+          setLogs((prev) => [...prev, `Lost contact with the app (${e.message}). Still trying…`]);
         }
       }
     };
@@ -414,7 +426,19 @@ export default function TranslatePage({ onGoToSettings }) {
               const phaseLabel = p.id === jobId ? phaseFromLogs(logs) : (p.phase || 'Processing');
               return (
                 <div key={p.id} className="text-left group relative">
-                  <button type="button" onClick={done ? () => openTranslation(p.id) : undefined} className={`text-left w-full block ${done ? '' : 'cursor-default'}`}>
+                  <button
+                    type="button"
+                    onClick={done ? () => openTranslation(p.id) : () => {
+                      // Reopen the progress window; polling fills in the logs
+                      // (or the failure reason) from the server.
+                      setJobId(p.id);
+                      setLogs([]);
+                      pollFailures.current = 0;
+                      setStatus('processing');
+                      setShowModal(true);
+                    }}
+                    className="text-left w-full block"
+                  >
                     <ProjectThumb
                       cover={p.thumb || coverFromString(p.src || p.title)}
                       processing={proc}

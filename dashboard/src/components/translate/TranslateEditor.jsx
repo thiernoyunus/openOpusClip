@@ -21,6 +21,7 @@ const stripUids = (cues) => cues.map(({ uid, ...c }) => c); // eslint-disable-li
 // One editable time box (start or end of a subtitle).
 function TimeBox({ value, onCommit }) {
   const [draft, setDraft] = useState(null);
+  const cancelled = useRef(false);
   return (
     <input
       value={draft ?? fmtTime(value)}
@@ -28,10 +29,14 @@ function TimeBox({ value, onCommit }) {
       onFocus={(e) => e.target.select()}
       onBlur={() => {
         const t = parseTime(draft);
-        if (draft != null && t != null) onCommit(t);
+        if (!cancelled.current && draft != null && t != null) onCommit(t);
+        cancelled.current = false;
         setDraft(null);
       }}
-      onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); if (e.key === 'Escape') { setDraft(null); e.currentTarget.blur(); } }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') e.currentTarget.blur();
+        if (e.key === 'Escape') { cancelled.current = true; e.currentTarget.blur(); }
+      }}
       className="w-[84px] bg-transparent border border-transparent hover:border-edge focus:border-sky-400 rounded px-1 py-0.5 text-[11px] font-mono text-muted focus:text-fg outline-none"
     />
   );
@@ -121,9 +126,15 @@ export default function TranslateEditor({ jobId, onClose }) {
       })();
       inflight.current = run;
       try { await run; } finally { inflight.current = null; }
-      if (failed) break;
+      if (failed) return false;
     }
+    return true;
   }, [jobId]);
+  // Back / Export wait for the save. If it fails, stay so nothing is lost
+  // unless the person chooses to leave anyway.
+  const saveOrAsk = useCallback(async () => (
+    (await saveNow()) || window.confirm('Your latest changes could not be saved. Leave without them?')
+  ), [saveNow]);
   const scheduleSave = useCallback(() => {
     dirty.current = true;
     setSaveState('pending');
@@ -255,7 +266,9 @@ export default function TranslateEditor({ jobId, onClose }) {
   const split = (i) => {
     const c = cues[i];
     const at = currentTime > c.start + 0.2 && currentTime < c.end - 0.2 ? currentTime : (c.start + c.end) / 2;
-    const [a, b] = splitCue(c, at);
+    const parts = splitCue(c, at);
+    if (!parts) return;
+    const [a, b] = parts;
     commit([...cues.slice(0, i), a, b, ...cues.slice(i + 1)]);
   };
   const merge = (i) => {
@@ -279,12 +292,14 @@ export default function TranslateEditor({ jobId, onClose }) {
   };
   const setTime = (i, key, t) => {
     const c = cues[i];
+    if (!Number.isFinite(t) || t < 0) return;
     const patch = { [key]: +t.toFixed(3) };
     if (key === 'start' && t >= c.end) return;
     if (key === 'end' && t <= c.start) return;
     updateCue(i, patch);
   };
   const askAi = async (i, instruction) => {
+    const uid = cues[i]?.uid;
     setAiBusy(i);
     setAiError(null);
     try {
@@ -295,7 +310,9 @@ export default function TranslateEditor({ jobId, onClose }) {
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.detail || `Failed (${res.status})`);
-      if (body.text) updateCue(i, { text: body.text });
+      // Apply to the same subtitle even if lines were added or removed meanwhile.
+      const now = latest.current.cues.findIndex((c) => c.uid === uid);
+      if (body.text && now >= 0) updateCue(now, { text: body.text });
     } catch (e) {
       setAiError(e.message);
     } finally {
@@ -336,7 +353,7 @@ export default function TranslateEditor({ jobId, onClose }) {
     <div className="h-screen flex flex-col bg-background text-fg overflow-hidden">
       {/* Top bar */}
       <div className="h-12 shrink-0 border-b border-edge flex items-center gap-3 px-3">
-        <button onClick={async () => { await saveNow(); onClose(); }} className="p-1.5 rounded-lg hover:bg-white/5 text-muted hover:text-fg" aria-label="Back"><ArrowLeft size={18} /></button>
+        <button onClick={async () => { if (await saveOrAsk()) onClose(); }} className="p-1.5 rounded-lg hover:bg-white/5 text-muted hover:text-fg" aria-label="Back"><ArrowLeft size={18} /></button>
         <div className="min-w-0">
           <div className="ph-mask text-sm truncate">{data.title || 'Translation'}</div>
           <div className="text-[11px] text-muted">{data.source_language && data.source_language !== 'auto' ? `${data.source_language} → ` : ''}{data.target_language} · {cues.length} subtitles</div>
@@ -347,7 +364,7 @@ export default function TranslateEditor({ jobId, onClose }) {
         <span className="text-[11px] text-muted w-16 text-right">
           {saveState === 'saved' ? <span className="inline-flex items-center gap-1"><Check size={12} /> Saved</span> : saveState === 'error' ? <span className="text-red-400">Not saved</span> : 'Saving…'}
         </span>
-        <button onClick={async () => { await saveNow(); setShowExport(true); }} className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-fg text-[#18181b] text-sm font-medium hover:bg-white">
+        <button onClick={async () => { if (await saveNow()) setShowExport(true); }} className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-fg text-[#18181b] text-sm font-medium hover:bg-white">
           <Download size={15} /> Export
         </button>
       </div>
@@ -471,6 +488,7 @@ export default function TranslateEditor({ jobId, onClose }) {
                       {editing === i ? (
                         <textarea
                           autoFocus
+                          maxLength={1000}
                           dir={tgtRtl ? 'rtl' : 'auto'}
                           defaultValue={c.text}
                           rows={Math.max(2, lines.length)}

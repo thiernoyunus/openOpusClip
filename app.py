@@ -1856,6 +1856,10 @@ async def retry_job(job_id: str, request: Request):
             cmd.extend(["--transcript-file", _resume_transcript(output_dir, resume)])
     cmd.extend(spec.get("option_args") or [])
     cmd.extend(["-o", output_dir])
+    retry_env = _job_env(ai, engine, soniox_key)
+    if job.get("mode") == "translate" or "translate" in (spec.get("option_args") or []):
+        # The Translate editor plays and burns from the kept original.
+        retry_env["OPENSHORTS_KEEP_ORIGINAL"] = "1"
 
     job.update({
         "status": "queued",
@@ -1870,7 +1874,7 @@ async def retry_job(job_id: str, request: Request):
         "failure_model": None,
         "failure_exit_code": None,
         "cmd": cmd,
-        "env": _job_env(ai, engine, soniox_key),
+        "env": retry_env,
         "output_dir": output_dir,
         "created_at": job.get("created_at") or time.time(),
         "started_at": None,
@@ -2583,12 +2587,21 @@ async def retranslate_cue(job_id: str, request: Request):
     ai = _request_ai(request)
     out = _translation_dir(job_id)
     body = await request.json()
-    cues = _clean_cues(body.get("cues")) if body.get("cues") else translate_mod.load(out)["cues"]
+    raw = body.get("cues") if body.get("cues") else translate_mod.load(out)["cues"]
+    # Pick the line from the list the editor sent, before cleaning sorts or
+    # drops anything, so the index means the line the person clicked.
     try:
         index = int(body.get("index"))
-        cue = cues[index]
+        if not isinstance(raw, list) or not 0 <= index < len(raw):
+            raise IndexError
+        picked = _clean_cues([raw[index]])
+        if not picked:
+            raise IndexError
+        cue = picked[0]
     except (TypeError, ValueError, IndexError):
         raise HTTPException(status_code=400, detail="Invalid subtitle index")
+    cues = [c for c in _clean_cues(raw[:index]) if c["start"] <= cue["start"]] + [cue]
+    index = len(cues) - 1
     data = translate_mod.load(out)
     instruction = str(body.get("instruction") or "").strip()[:300]
     notes = "\n".join(x for x in [data.get("notes") or "", instruction and f"For this line: {instruction}"] if x)
@@ -2618,11 +2631,8 @@ def _translate_export_worker(task_id: str, job_id: str, out: str, params: dict):
             translate_exports[task_id] = {**translate_exports.get(task_id, {}), **kw}
     try:
         data = translate_mod.load(out)
-        n = len(glob.glob(os.path.join(out, "translated_*.mp4"))) + 1
-        name = f"translated_{n}.mp4"
-        while os.path.exists(os.path.join(out, name)):
-            n += 1
-            name = f"translated_{n}.mp4"
+        # The task id keeps two exports running at once from sharing a file.
+        name = f"translated_{task_id[:12]}.mp4"
         style = params["style"]
         translate_mod.burn(
             os.path.join(out, data.get("video") or "original.mp4"), data["cues"],
@@ -2633,7 +2643,7 @@ def _translate_export_worker(task_id: str, job_id: str, out: str, params: dict):
         )
         srt_name = name.replace(".mp4", ".srt")
         with open(os.path.join(out, srt_name), "w", encoding="utf-8") as f:
-            f.write(translate_mod.to_srt(data["cues"], False, params["start"], params["end"]))
+            f.write(translate_mod.to_srt(data["cues"], bool(style["show_source"]), params["start"], params["end"]))
         update(status="done", video_url=_video_url(job_id, name), srt_url=_video_url(job_id, srt_name))
     except Exception as e:
         update(status="error", error=str(e)[:400])

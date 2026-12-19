@@ -79,6 +79,11 @@ export default function SubtitleTimeline({
     } else {
       end = Math.max(Math.min(nextStart, end + dt), start + 0.2);
     }
+    // No room (neighbours too close): leave the subtitle as it is rather than
+    // give it a negative length or push it into its neighbour.
+    const eps = 1e-6;
+    if (start < 0 || end - start < 0.2 - eps) return;
+    if (start < Math.min(prevEnd, d.start) - eps || end > Math.max(nextStart, d.end) + eps) return;
     onChange(d.i, { start: +start.toFixed(3), end: +end.toFixed(3) });
   };
 

@@ -3561,6 +3561,12 @@ if __name__ == '__main__':
         report_stage("translate", "done")
         report_stage("finalize", "start")
         retain_or_cleanup_original(input_video, output_dir, source_owned, args.keep_original)
+        # The editor plays and burns subtitles from original.mp4, so a
+        # translation without it is not usable: fail with a clear reason.
+        if not os.path.exists(os.path.join(output_dir, "original.mp4")):
+            report_failure('finalize', 'unknown')
+            print("❌ Could not keep the video next to the translation. Check free disk space and try again.")
+            sys.exit(2)
         clear_resume_checkpoint(output_dir)
         print(f"\n⏱️  Total execution time: {time.time() - script_start_time:.2f}s")
         report_stage("finalize", "done")
