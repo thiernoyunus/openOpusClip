@@ -1,7 +1,6 @@
 import math
 import time
 import cv2
-import scenedetect
 import subprocess
 import argparse
 import re
@@ -9,14 +8,12 @@ import sys
 import threading
 from scenedetect import open_video, SceneManager
 from scenedetect.detectors import ContentDetector
-import torch
 import os
 import shutil
 import tempfile
 import numpy as np
 from tqdm import tqdm
 import yt_dlp
-# import whisper (replaced by faster_whisper inside function)
 from google.genai import types
 from dotenv import load_dotenv
 import json
@@ -1195,9 +1192,6 @@ def download_youtube_video(url, output_dir="."):
             else:
                 print(f"🎞️  Selected YouTube format: {info.get('format_id', 'unknown')} {info.get('resolution', '')}")
     except Exception as e:
-        import sys
-        import traceback
-
         print("🚨 YOUTUBE DOWNLOAD ERROR 🚨", file=sys.stderr)
         error_msg = _youtube_download_error_message(e)
         print(error_msg, file=sys.stdout)
@@ -1467,8 +1461,6 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
     the input is the padded source they are already padded-source coordinates
     (the framing writer applies no extra offset in that case).
     """
-    script_start_time = time.time()
-    
     # Define temporary file paths based on the output name
     base_name = os.path.splitext(final_output_video)[0]
     temp_video_output = f"{base_name}_temp_video.mp4"

@@ -513,7 +513,6 @@ export default function TranslatePage({ onGoToSettings }) {
       <ProcessingModal
         open={showModal}
         onClose={() => setShowModal(false)}
-        title="Translate"
         logs={logs}
         status={status}
         phase={phaseFromLogs(logs)}

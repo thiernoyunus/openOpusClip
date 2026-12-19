@@ -1868,7 +1868,6 @@ function App() {
         <ProcessingModal
           open={showProcessingModal}
           onClose={() => setShowProcessingModal(false)}
-          title={processingMedia ? titleFromPayload(processingMedia) : 'Processing'}
           logs={logs}
           status={status}
           phase={phaseFromLogs(logs)}

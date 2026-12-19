@@ -810,7 +810,6 @@ async def run_job(job_id, job_data):
         t_log.start()
         
         # Async wait for process with incremental updates
-        start_wait = time.time()
         while process.poll() is None:
             await asyncio.sleep(2)
             
@@ -845,7 +844,7 @@ async def run_job(job_id, job_data):
                         
                         if ready_clips:
                              jobs[job_id]['result'] = {'clips': ready_clips, 'cost_analysis': cost_analysis}
-            except Exception as e:
+            except Exception:
                 # Ignore read errors during processing
                 pass
 

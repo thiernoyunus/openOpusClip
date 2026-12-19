@@ -31,7 +31,6 @@ const RETRY_COPY = {
 export default function ProcessingModal({
   open,
   onClose,
-  title: _title,
   logs = [],
   status,
   phase,

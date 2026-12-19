@@ -814,23 +814,3 @@ export function defaultSubtitleConfig(captions) {
     const { position, style } = loadDefaultCaptionStyle();
     return { captions, position, style };
 }
-
-// Caption styles are now defined as templates in
-// remotion/src/lib/captionTemplates.tsx (CAPTION_TEMPLATES) and
-// surfaced by CaptionsPanel — the old CAPTION_PRESETS list lived here.
-
-/** Center crop with a given pixel aspect, in normalized coords. */
-export function centerCropRect(panelAspect, srcW, srcH) {
-    let cropHpx = srcH;
-    let cropWpx = cropHpx * panelAspect;
-    if (cropWpx > srcW) {
-        cropWpx = srcW;
-        cropHpx = cropWpx / panelAspect;
-    }
-    return {
-        x: (srcW - cropWpx) / 2 / srcW,
-        y: (srcH - cropHpx) / 2 / srcH,
-        w: cropWpx / srcW,
-        h: cropHpx / srcH,
-    };
-}

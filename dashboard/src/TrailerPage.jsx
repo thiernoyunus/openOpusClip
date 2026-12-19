@@ -674,7 +674,6 @@ export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGem
       <ProcessingModal
         open={showModal}
         onClose={() => setShowModal(false)}
-        title="Podcast Trailer"
         logs={logs}
         status={status}
         phase={phase}
