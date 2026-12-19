@@ -33,7 +33,7 @@ const buildDevTranscript = (items) => {
   return words;
 };
 
-const TEST_TRANSCRIPT = buildDevTranscript([
+const TEST_TRANSCRIPT = import.meta.env.DEV && buildDevTranscript([
   "It's", 0.46, 'just', 'what', 'I', 'need', 0.34,
   { text: 'Something', highlight: true }, 'like', 'this', "doesn't", { text: 'exist', highlight: true }, { text: 'anywhere', highlight: true },
   'in', 'the', 'world', 'where', 0.42, 'young', 0.82,
@@ -184,7 +184,7 @@ function Root() {
   }, []);
 
   const params = new URLSearchParams(window.location.search);
-  const editorDevMode = params.get('editorDev');
+  const editorDevMode = import.meta.env.DEV && params.get('editorDev');
   if (editorDevMode) {
     return (
       <EditorView
@@ -196,7 +196,7 @@ function Root() {
     );
   }
   // Card preview dev harness: /?cardDev=1 (see CardDevHarness above)
-  if (params.get('cardDev')) {
+  if (import.meta.env.DEV && params.get('cardDev')) {
     stubTranscriptFetch();
     return <CardDevHarness />;
   }

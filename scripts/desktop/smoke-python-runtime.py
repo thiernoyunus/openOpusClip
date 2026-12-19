@@ -44,7 +44,6 @@ import scenedetect
 import boto3
 import httpx
 import keyring
-import mcp
 from google import genai
 from dotenv import load_dotenv
 from pydantic import BaseModel

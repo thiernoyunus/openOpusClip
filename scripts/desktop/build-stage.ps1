@@ -15,7 +15,6 @@
 #
 # Staged layout (mirrors the macOS stage; consumed by electron/main.js):
 #   desktop-stage-win-x64/
-#     dashboard/                 built Vite dashboard (copy of dashboard/dist)
 #     backend/                   Python runtime source (app.py, main.py, ...)
 #       dashboard/dist/          copy of the built dashboard (app.py mounts this)
 #     render-service/dist/       compiled TS renderer (node dist/server.js)
@@ -177,8 +176,8 @@ $env:VITE_API_URL = ''
 Invoke-Native { npm run build } 'dashboard build'
 Remove-Item Env:\VITE_API_URL -ErrorAction SilentlyContinue
 Pop-Location
-Copy-Tree (Join-Path $RepoRoot 'dashboard\dist') (Join-Path $Stage 'dashboard')
-Write-Info "dashboard -> $Stage\dashboard"
+$OldDashboard = Join-Path $Stage 'dashboard'
+if (Test-Path $OldDashboard) { Remove-Item -Recurse -Force $OldDashboard }
 
 # --- b. Renderer code + prebuilt Remotion bundle -----------------------------
 Write-Log 'b. Building renderer (tsc) + prebuilding Remotion bundle'
@@ -234,7 +233,7 @@ $PyCached = Join-Path $Cache $PyTarball
 Get-Pinned -Url $PyUrl -Destination $PyCached -Sha256 $PySha256
 
 $PyExe = Join-Path $Stage 'python\python.exe'
-if (-not (Test-Path $PyExe)) {
+if ((-not (Test-Path $PyExe)) -or (Test-Path (Join-Path $Stage 'python\Lib\site-packages\mcp'))) {
     Write-Info 'extracting Python ...'
     $PyDir = Join-Path $Stage 'python'
     if (Test-Path $PyDir) { Remove-Item -Recurse -Force $PyDir }
@@ -245,9 +244,9 @@ if (-not (Test-Path $PyExe)) {
 if (-not (Test-Path $PyExe)) { Die "portable python missing at $PyExe" }
 Write-Info "python: $(& $PyExe --version)"
 
-Write-Info 'pip install -r requirements.txt (all Python runtime dependencies; may be slow) ...'
+Write-Info 'pip install -r requirements-runtime.txt (all Python runtime dependencies; may be slow) ...'
 Invoke-Native { & $PyExe -m pip install --upgrade pip --quiet } 'pip self-upgrade'
-Invoke-Native { & $PyExe -m pip install -r (Join-Path $RepoRoot 'requirements.txt') } 'pip install requirements'
+Invoke-Native { & $PyExe -m pip install -r (Join-Path $RepoRoot 'requirements-runtime.txt') } 'pip install requirements'
 
 # Keep the complete pip-resolved runtime. These packages are not optional from
 # the installer's point of view: faster-whisper, mediapipe, ultralytics and
@@ -291,15 +290,18 @@ Remove-Item -Force $SmokeFile -ErrorAction SilentlyContinue
 # --- e. Backend source -------------------------------------------------------
 Write-Log 'e. Staging backend Python source + fonts'
 $Backend = Join-Path $Stage 'backend'
+if (Test-Path $Backend) { Remove-Item -Recurse -Force $Backend }
 New-Item -ItemType Directory -Force -Path $Backend | Out-Null
 # Exact set of local modules the app imports (grep-verified in app.py/main.py/etc.).
 foreach ($f in @('app.py', 'main.py', 'editor.py', 'gemini_models.py', 'llm.py', 'chatgpt_auth.py', 'translate.py',
                  'transcription.py', 'transcription_worker.py', 's3_uploader.py',
-                 'ffmpeg_utils.py', 'requirements.txt')) {
+                 'ffmpeg_utils.py', 'requirements-runtime.txt')) {
     Copy-Item -Force (Join-Path $RepoRoot $f) (Join-Path $Backend $f)
 }
 # app.py mounts <module dir>/dashboard/dist as the SPA root.
-Copy-Tree (Join-Path $Stage 'dashboard') (Join-Path $Backend 'dashboard\dist')
+Copy-Tree (Join-Path $RepoRoot 'dashboard\dist') (Join-Path $Backend 'dashboard\dist')
+$Fixtures = Join-Path $Backend 'dashboard\dist\dev-fixtures'
+if (Test-Path $Fixtures) { Remove-Item -Recurse -Force $Fixtures }
 Write-Info "backend -> $Backend (modules + fonts + dashboard/dist)"
 
 # --- f. Static ffmpeg + ffprobe ----------------------------------------------
@@ -387,7 +389,7 @@ Write-Info "chrome-headless-shell -> $StagedShell"
 
 # --- h. Size report ----------------------------------------------------------
 Write-Log 'h. Stage size report'
-foreach ($d in @('dashboard', 'backend', 'render-service', 'remotion-bundle', 'python', 'bin', 'chrome-headless-shell')) {
+foreach ($d in @('backend', 'render-service', 'remotion-bundle', 'python', 'bin', 'chrome-headless-shell')) {
     $p = Join-Path $Stage $d
     if (Test-Path $p) { Write-Host ("    {0,-22} {1} MB" -f $d, (Get-FolderSizeMB $p)) }
 }
