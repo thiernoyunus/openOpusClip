@@ -59,7 +59,6 @@ from faster_whisper.vad import get_vad_model
 import app
 import editor
 import main
-import thumbnail
 import transcription_worker
 import transcription
 import ffmpeg_utils

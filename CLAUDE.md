@@ -102,7 +102,7 @@ Async job queue with semaphore-based concurrency control. Configure via `MAX_CON
 - `VITE_API_URL` - Production API URL override
 
 **Client-side (localStorage, encrypted):**
-- `GEMINI_API_KEY` - Google Gemini API key (default AI provider; always used for thumbnails)
+- `GEMINI_API_KEY` - Google Gemini API key (default AI provider)
 - `ai_provider` / `ai_providers_v1` - chosen AI provider plus its key/model/address (optional; `dashboard/src/lib/aiSettings.js`)
 - `ZERNIO_API_KEY` - Zernio API key for social posting, scheduling & analytics (optional)
 

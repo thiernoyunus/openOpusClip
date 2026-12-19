@@ -204,9 +204,6 @@ TRAILER_PACE_PRESETS = {
 TRAILER_PROVIDER, TRAILER_MODEL = VIRAL_ANALYSIS_PROVIDER, VIRAL_ANALYSIS_MODEL
 TRAILER_JUDGE_MODEL = DEFAULT_GEMINI_MODEL
 
-# All text-based Gemini features use the one model selected in Settings. Image
-# generation keeps its own image-capable model in thumbnail.py.
-
 # How many candidate selections to sample. 1 = single-shot (the judge is skipped).
 # Best-of-N only helps against random variance, not the systematic biases above,
 # so we run single-shot on the better model. Bump this to re-enable best-of-N.

@@ -37,7 +37,7 @@ help.opus.pro, changelog — checked 2026-07-07). Supersedes the gap tables in
 | 8 | **XML export (Premiere/DaVinci)** | XML + SRT + segments handoff | M | Phase 4 spec in video-editor-plan-3. |
 | 9 | **More import sources** | Twitch, Drive, Vimeo, Zoom, Rumble… | S | yt-dlp likely already handles Twitch/Vimeo/etc. — test, relabel the input, whitelist. Drive/Dropbox = direct-download URLs. |
 | 10 | **Auto-censor curse words** | Beep/mute + caption asterisks, reversible | M | Word list vs transcript → audio mute ranges + caption mask. |
-| 11 | **Custom per-clip thumbnail** | Pick a frame per clip | S | ThumbnailStudio is unrelated (YouTube titles). |
+| 11 | **Custom per-clip thumbnail** | Pick a frame per clip | S | Frame selection belongs in the clip editor. |
 | 12 | **More transitions + auto-transitions** | 6 manual + auto at jump cuts | S–M | We have fade + dip/zoom cut only. |
 
 New-in-2026 Opus features we deliberately skip for now: AI Upscaler, OpusSearch
@@ -53,7 +53,7 @@ product; revisit only if asked.
 3. **No progress % / ETA** — jobs look stalled; ProcessingModal just colorizes logs. D3.
 4. **27 `alert()`/`confirm()` calls** across the dashboard. D4.
 5. **Trailer is a separate page** (`#trailer`, main.jsx:100) with duplicated
-   key/submit/poll code; AI Agent + YouTube Studio tabs still visible. D1/D2 unstarted.
+   key/submit/poll code; AI Agent tab still visible. D1/D2 unstarted.
 6. **1-hour job expiry** surfaces as an alert with no re-run. D7.
 7. **Unverified perf work** — A1 (VideoToolbox) merged but needs one end-to-end
    clipping + trailer job watched; A4/A5/A9 sit on unmerged `perf/track-a-*` branches.
@@ -112,7 +112,7 @@ Chosen approach — **append-only source growth**, no schema surgery:
    Full-video preview in the modal streams `original.mp4` via the /videos mount.
 
 **Phase 4 — pro/nice-to-have**
-12. #8 XML export, #10 auto-censor, D1/D2 IA cleanup (hide AI Agent/Studio, merge
+12. #8 XML export, #10 auto-censor, D1/D2 IA cleanup (hide AI Agent, merge
     Trailer into the shell), D7 graceful expiry.
 
 Verification per PR: checklist at the bottom of `performance-and-parity-plan.md`.

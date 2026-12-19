@@ -3,7 +3,7 @@
 Written 2026-07-02. Each task is self-contained so a smaller model can implement it
 without extra context. Line numbers are from commit `61d45ab` — re-locate by the quoted
 code if drifted. Scope per the owner: the app is **AI Clipping + Podcast Trailer**;
-everything else (Studio, AI Agent tab) gets hidden, not built on.
+the AI Agent tab stays hidden.
 
 **Suggested order:** Track A (perf quick wins) → Track D (IA cleanup) → Track B
 (timeline) → Track C (models/emotion) → remaining UX polish. Tasks within a track are
@@ -260,8 +260,7 @@ Recommended path (M effort, ~1–2 days):
 ## Track D — UX / IA / Opus parity (frontend)
 
 ### D1. Focus the navigation — S effort, do first
-- Hide the **AI Agent** tab (`App.jsx:1042-1155`, marketing page) and **YouTube Studio**
-  (`ThumbnailStudio.jsx` + shortcut row entry `App.jsx:1180`) from the rail. Keep the code.
+- Hide the **AI Agent** tab (`App.jsx:1042-1155`, marketing page) from the rail. Keep the code.
 - Promote **Trailer** to a first-class rail tab.
 
 ### D2. Merge TrailerPage into the App shell — M effort
@@ -290,7 +289,7 @@ No numeric progress anywhere; long jobs feel stalled.
   good defaults (Opus never exposes this).
 
 ### D5. Finish the token migration — M effort
-Stale legacy indigo/glass styling remains in: `ThumbnailStudio.jsx` (skip — hidden by D1),
+Stale legacy indigo/glass styling remains in:
 `Landing.jsx`, `TrailerPage.jsx` (8 hits), `SubtitleModal.jsx`, `KeyInput.jsx`, Settings tab
 in `App.jsx`. Restyle to the zinc token set, then delete legacy `primary`/`accent` from
 `tailwind.config.js`.

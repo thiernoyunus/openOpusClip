@@ -36,10 +36,6 @@ export default defineConfig(({ mode }) => {
           target: backendTarget,
           changeOrigin: true,
         },
-        '/thumbnails': {
-          target: backendTarget,
-          changeOrigin: true,
-        },
       }
     }
   }
