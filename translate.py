@@ -1,0 +1,559 @@
+"""Translate a lecture into TV-style subtitles (the Translate section).
+
+No moment finding and no reframing: transcribe, cut the speech into subtitle
+events, translate them with the AI provider chosen in Settings, and save an
+editable subtitles.json next to the kept original video. The editor then
+tweaks text and timing, and exports SRT / VTT or an MP4 with the subtitles
+burned in (see burn()).
+
+The rules follow the Netflix Timed Text Style Guide (English) and the BBC
+Subtitle Guidelines, the two references broadcast subtitlers use:
+- at most 2 lines, 42 characters a line (Netflix), centred at the bottom
+- reading speed up to 20 characters a second for adults (Netflix)
+- each subtitle on screen 5/6 s to 7 s (Netflix general requirements)
+- a 2-frame gap between subtitles; gaps under ~0.5 s are closed to 2 frames
+  so the text does not flicker (Netflix timing guidelines)
+- break lines after punctuation, before conjunctions and prepositions; never
+  split an article/adjective from its noun or a name; bottom-heavy shape
+"""
+
+import json
+import os
+import re
+import subprocess
+
+MAX_LINE = 42
+MAX_LINES = 2
+MAX_CPS = 20.0
+MIN_DURATION = 5 / 6
+MAX_DURATION = 7.0
+FRAME = 1 / 25  # gap math uses 25 fps frames; close enough for any frame rate
+MIN_GAP = 2 * FRAME
+CLOSE_GAP = 0.5  # gaps shorter than this are closed down to MIN_GAP
+
+SUBTITLES_FILE = "subtitles.json"
+
+# Sentence enders, Latin and Arabic (؟ question mark, ۔ full stop).
+_SENTENCE_END = re.compile(r"[.!?؟۔…]['\"”’)\]]*$")
+_SOFT_END = re.compile(r"[,;:،؛\-–—]['\"”’)\]]*$")
+
+# Words a line should not END with (they belong with what follows).
+_NO_BREAK_AFTER = {
+    "a", "an", "the", "my", "your", "his", "her", "its", "our", "their", "this", "that",
+    "these", "those", "to", "of", "mr.", "mrs.", "dr.", "shaykh", "sheikh", "imam",
+    "very", "so", "not", "no", "will", "would", "can", "could", "should", "must", "is",
+    "are", "was", "were", "be", "has", "have", "had", "do", "does", "did", "i", "we",
+    "you", "he", "she", "they", "it", "le", "la", "les", "un", "une", "des", "el", "los",
+    "in", "on", "at", "for", "from", "with", "by", "into", "upon", "and", "or", "but",
+}
+# Words a new line likes to START with (conjunctions, prepositions).
+_BREAK_BEFORE = {
+    "and", "but", "or", "nor", "so", "yet", "because", "when", "while", "if", "unless",
+    "although", "though", "that", "which", "who", "whom", "whose", "where", "until",
+    "in", "on", "at", "for", "from", "with", "without", "about", "into", "upon", "after",
+    "before", "by", "through", "between", "against", "like", "than", "as",
+}
+
+
+def _clean(text):
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def _plain(text):
+    """The text with line breaks turned back into spaces."""
+    return _clean(str(text or "").replace("\n", " "))
+
+
+# --- 1. Cut the speech into subtitle events -----------------------------------
+
+def _words(transcript):
+    out = []
+    for seg in transcript.get("segments", []) or []:
+        for w in seg.get("words", []) or []:
+            s, e = w.get("start"), w.get("end")
+            text = _clean(w.get("word"))
+            if s is None or e is None or not text:
+                continue
+            out.append({"w": text, "s": float(s), "e": max(float(e), float(s))})
+    out.sort(key=lambda w: w["s"])
+    return out
+
+
+def segment_events(transcript, max_chars=2 * MAX_LINE, max_dur=6.0, pause=0.7):
+    """Group the transcript's words into subtitle-sized events.
+
+    A new event starts after a sentence end, at a pause, or when the event
+    would run too long to read. Commas are used as a softer place to break
+    once the event already holds a few seconds of speech. Sized on the source
+    language; the translation is fitted to these slots afterwards.
+    """
+    words = _words(transcript)
+    events = []
+    cur = []
+
+    def flush():
+        if cur:
+            events.append({
+                "start": cur[0]["s"],
+                "end": cur[-1]["e"],
+                "source": " ".join(w["w"] for w in cur),
+            })
+            cur.clear()
+
+    def flush_at_best_pause():
+        # Too long with no sentence end: cut at the longest pause in its
+        # second half (speakers pause between phrases), keep the rest.
+        if len(cur) < 4:
+            return flush()
+        k = max(range(len(cur) // 2, len(cur)), key=lambda j: cur[j]["s"] - cur[j - 1]["e"])
+        rest = cur[k:]
+        del cur[k:]
+        flush()
+        cur.extend(rest)
+
+    for w in words:
+        if cur:
+            gap = w["s"] - cur[-1]["e"]
+            if gap >= pause:
+                flush()
+        while cur:
+            text_len = len(" ".join(x["w"] for x in cur)) + 1 + len(w["w"])
+            dur = w["e"] - cur[0]["s"]
+            if text_len <= max_chars and dur <= max_dur:
+                break
+            flush_at_best_pause()
+        cur.append(w)
+        dur = cur[-1]["e"] - cur[0]["s"]
+        if _SENTENCE_END.search(w["w"]) and dur >= 0.6:
+            flush()
+        elif _SOFT_END.search(w["w"]) and dur >= 3.0:
+            flush()
+    flush()
+    return events
+
+
+# --- 2. Line breaking ----------------------------------------------------------
+
+def _break_score(left, right):
+    """Lower is better. left/right are word lists of the two lines."""
+    a, b = " ".join(left), " ".join(right)
+    score = 0.0
+    over = max(0, len(a) - MAX_LINE) + max(0, len(b) - MAX_LINE)
+    score += over * 10
+    # Balanced, slightly bottom-heavy (top line shorter is preferred).
+    diff = len(a) - len(b)
+    score += abs(diff) * (1.0 if diff > 0 else 0.6)
+    last = left[-1].lower().strip("\"'“”‘’(")
+    first = right[0].lower().strip("\"'“”‘’(")
+    if _SENTENCE_END.search(left[-1]):
+        score -= 30
+    elif _SOFT_END.search(left[-1]):
+        score -= 18
+    if first in _BREAK_BEFORE:
+        score -= 8
+    if last in _NO_BREAK_AFTER:
+        score += 14
+    if len(left) <= 2 and len(a) < 12:
+        score += 10  # don't strand one or two words on top
+    return score
+
+
+def wrap(text, max_line=MAX_LINE):
+    """Split a subtitle into at most two lines the way broadcast subtitles do."""
+    text = _plain(text)
+    if len(text) <= max_line:
+        return text
+    words = text.split(" ")
+    if len(words) < 2:
+        return text
+    best = None
+    for k in range(1, len(words)):
+        s = _break_score(words[:k], words[k:])
+        if best is None or s < best[0]:
+            best = (s, k)
+    k = best[1]
+    return " ".join(words[:k]) + "\n" + " ".join(words[k:])
+
+
+def line_issues(text, start, end, max_line=MAX_LINE, max_cps=MAX_CPS):
+    """What breaks the rules for one subtitle (shown as warnings in the editor)."""
+    lines = str(text or "").split("\n")
+    issues = []
+    if len(lines) > MAX_LINES:
+        issues.append("lines")
+    if any(len(l) > max_line for l in lines):
+        issues.append("length")
+    dur = max(0.001, end - start)
+    if len(_plain(text)) / dur > max_cps:
+        issues.append("speed")
+    if dur < MIN_DURATION - 1e-3:
+        issues.append("short")
+    if dur > MAX_DURATION + 1e-3:
+        issues.append("long")
+    return issues
+
+
+# --- 3. Timing -----------------------------------------------------------------
+
+def fix_timing(cues, duration=None):
+    """Apply min/max duration and the 2-frame gap rule, in place."""
+    cues.sort(key=lambda c: c["start"])
+    for i, c in enumerate(cues):
+        nxt = cues[i + 1]["start"] if i + 1 < len(cues) else (duration or c["end"] + 2.0)
+        limit = nxt - MIN_GAP
+        # Short gap to the next subtitle: close it so the text doesn't flash off.
+        if 0 < nxt - c["end"] < CLOSE_GAP:
+            c["end"] = limit
+        # Give fast subtitles a little longer to read, into the pause after them.
+        need = max(MIN_DURATION, len(_plain(c.get("text", ""))) / MAX_CPS)
+        if c["end"] - c["start"] < need:
+            c["end"] = min(c["start"] + need, limit)
+        c["end"] = min(c["end"], c["start"] + MAX_DURATION, max(limit, c["start"] + 0.2))
+        c["start"] = round(c["start"], 3)
+        c["end"] = round(max(c["end"], c["start"] + 0.2), 3)
+    return cues
+
+
+# --- 4. Translation ------------------------------------------------------------
+
+TRANSLATE_PROMPT = """You are a professional subtitle translator for Islamic lectures and talks (and any other talk).
+Translate the numbered subtitle events below from {source} into {target}.
+
+Rules:
+- Return EXACTLY one translation per event id, same ids, same order. Never merge or drop events.
+- Each event is a time slot on screen. The translation of an event must say what is said in that slot.
+  Inside one sentence you may move a word or two between neighbouring events so the {target} reads naturally.
+- Aim for at most the "max" characters given per event (that is what a viewer can read in time).
+  If needed, condense like a broadcast subtitler: drop fillers, repetitions and false starts, never the meaning.
+- Natural, fluent {target}. Keep the speaker's tone. No notes or explanations in the text.
+- Keep well-known Islamic terms the way English-speaking Muslims write them when that reads better
+  (Allah, the Prophet ﷺ, Qur'an, salah, du'a, sunnah, hadith, jannah, iman, taqwa, in sha' Allah, subhan Allah...).
+  Write ﷺ after the Prophet's name when the speaker says the salawat. Write (عز وجل) style praise as "the Exalted" or keep it short.
+- Qur'an verses: give a faithful meaning translation; do not invent verse references.
+- Do not add a translation for words that were not said.
+{notes}
+Earlier events, already translated (for context only, do not return them):
+{context}
+
+Events to translate (JSON):
+{events}
+
+Reply with JSON only: {{"events": [{{"id": <id>, "text": "<translation>"}}, ...]}}"""
+
+
+def _parse_reply(text):
+    text = (text or "").strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
+    try:
+        data = json.loads(text)
+    except ValueError:
+        m = re.search(r"\{.*\}", text, re.S)
+        if not m:
+            raise
+        data = json.loads(m.group(0))
+    items = data.get("events") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        raise ValueError("reply has no events list")
+    out = {}
+    for it in items:
+        if isinstance(it, dict) and "id" in it:
+            try:
+                out[int(it["id"])] = _plain(it.get("text"))
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def _generate(client, model, prompt):
+    from google.genai import types
+    resp = client.models.generate_content(
+        model=model, contents=prompt,
+        config=types.GenerateContentConfig(response_mime_type="application/json"),
+    )
+    return resp.text
+
+
+def translate_events(events, client, model, source="the spoken language", target="English",
+                     notes="", batch=60, context_n=8, retries=3, log=print, prior=None):
+    """Fill events[i]['text'] with the translation, batch by batch.
+
+    prior: already-translated events before these ({source, text}), shown to
+    the model as context for the first batch."""
+    notes_block = f"\nUser instructions / glossary (follow these):\n{notes.strip()}\n" if notes and notes.strip() else ""
+    for b in range(0, len(events), batch):
+        chunk = events[b:b + batch]
+        before = (list(prior or []) + events[:b])[-context_n:]
+        ctx = [{"source": e["source"], "translation": e.get("text", "")} for e in before]
+        payload = [{
+            "id": b + i,
+            "source": e["source"],
+            "max": max(12, min(2 * MAX_LINE, int((e["end"] - e["start"]) * MAX_CPS + 6))),
+        } for i, e in enumerate(chunk)]
+        prompt = TRANSLATE_PROMPT.format(
+            source=source, target=target, notes=notes_block,
+            context=json.dumps(ctx, ensure_ascii=False) if ctx else "(none)",
+            events=json.dumps(payload, ensure_ascii=False),
+        )
+        got = {}
+        last = None
+        for attempt in range(1, retries + 1):
+            try:
+                got = _parse_reply(_generate(client, model, prompt))
+                missing = [p["id"] for p in payload if not got.get(p["id"])]
+                if len(missing) <= max(1, len(payload) // 10):
+                    break
+                last = ValueError(f"{len(missing)} event(s) missing from the reply")
+            except Exception as e:  # provider error or bad JSON: try again
+                last = e
+            log(f"   ⚠️ Translation batch {b // batch + 1} attempt {attempt} failed: {last}")
+        else:
+            if not got:
+                raise last or RuntimeError("translation failed")
+        for i, e in enumerate(chunk):
+            e["text"] = got.get(b + i, "")
+        log(f"🌐 Translated {min(b + batch, len(events))}/{len(events)} subtitles")
+    return events
+
+
+def build_cues(events):
+    cues = []
+    for i, e in enumerate(events):
+        cues.append({
+            "id": i + 1,
+            "start": round(e["start"], 3),
+            "end": round(e["end"], 3),
+            "source": e["source"],
+            "text": wrap(e.get("text", "")),
+        })
+    return cues
+
+
+# --- 5. Files ------------------------------------------------------------------
+
+def _ts(t, sep=","):
+    t = max(0.0, float(t))
+    ms = int(round(t * 1000))
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d}{sep}{ms:03d}"
+
+
+def _cue_lines(c, include_source):
+    text = c.get("text", "")
+    if include_source == "only":
+        return _clean(c.get("source", ""))
+    if include_source and c.get("source"):
+        return f"{_clean(c['source'])}\n{text}"
+    return text
+
+
+def _range(cues, start=None, end=None):
+    """Cues inside [start, end], shifted so start becomes 0."""
+    if start is None and end is None:
+        return [dict(c) for c in cues]
+    s0 = float(start or 0)
+    e0 = float(end) if end is not None else float("inf")
+    out = []
+    for c in cues:
+        if c["end"] <= s0 or c["start"] >= e0:
+            continue
+        out.append({**c, "start": max(c["start"], s0) - s0, "end": min(c["end"], e0) - s0})
+    return out
+
+
+def to_srt(cues, include_source=False, start=None, end=None):
+    parts = []
+    for i, c in enumerate(_range(cues, start, end), 1):
+        if not _plain(c.get("text")) and include_source != "only":
+            continue
+        parts.append(f"{i}\n{_ts(c['start'])} --> {_ts(c['end'])}\n{_cue_lines(c, include_source)}\n")
+    return "\n".join(parts)
+
+
+def to_vtt(cues, include_source=False, start=None, end=None):
+    parts = ["WEBVTT\n"]
+    for c in _range(cues, start, end):
+        if not _plain(c.get("text")) and include_source != "only":
+            continue
+        parts.append(f"{_ts(c['start'], '.')} --> {_ts(c['end'], '.')}\n{_cue_lines(c, include_source)}\n")
+    return "\n".join(parts)
+
+
+# Subtitle looks for burning in. Colours are ASS &HAABBGGRR.
+STYLES = {
+    # Netflix-like: white, thin black outline and soft shadow, no box.
+    "netflix": {"font": "Arial", "primary": "&H00FFFFFF", "outline": "&H00000000",
+                "back": "&H80000000", "border_style": 1, "outline_w": 2.2, "shadow": 1.2, "bold": 0},
+    # BBC-like: white text on a black box.
+    "bbc": {"font": "Arial", "primary": "&H00FFFFFF", "outline": "&H00000000",
+            "back": "&H00000000", "border_style": 3, "outline_w": 6, "shadow": 0, "bold": 0},
+    # Classic yellow, common on lecture translations.
+    "yellow": {"font": "Arial", "primary": "&H0000E6FF", "outline": "&H00000000",
+               "back": "&H80000000", "border_style": 1, "outline_w": 2.6, "shadow": 1.0, "bold": 1},
+    # Soft translucent box.
+    "box": {"font": "Arial", "primary": "&H00FFFFFF", "outline": "&H66000000",
+            "back": "&H66000000", "border_style": 3, "outline_w": 8, "shadow": 0, "bold": 0},
+}
+
+
+def _ass_text(text):
+    return (str(text or "").replace("\\", "\\\\").replace("{", "(").replace("}", ")")
+            .replace("\n", "\\N"))
+
+
+def to_ass(cues, width, height, style="netflix", size=1.0, position="bottom",
+           show_source=False, start=None, end=None):
+    st = STYLES.get(style, STYLES["netflix"])
+    short = min(width, height)
+    margin_v = int(round(height * (0.07 if height >= width else 0.06)))
+    margin_h = int(round(width * 0.08))
+    # ~5.5% of the short side matches broadcast subtitle size on 16:9. On a
+    # narrow (vertical) frame that is too big for a 42-character line, so the
+    # font is capped to fit one (Arial averages ~0.52 em a character).
+    fit_px = (width - 2 * margin_h) / (MAX_LINE * 0.52)
+    font_px = max(16, int(round(min(short * 0.055, fit_px) * float(size or 1))))
+    src_px = max(12, int(round(font_px * 0.8)))
+    align = 8 if position == "top" else 2
+    if position == "middle":
+        align = 5
+
+    def style_line(name, px, colour):
+        return (f"Style: {name},{st['font']},{px},{colour},&H000000FF,{st['outline']},{st['back']},"
+                f"{-1 if st['bold'] else 0},0,0,0,100,100,0,0,{st['border_style']},"
+                f"{st['outline_w'] * px / 40:.2f},{st['shadow'] * px / 40:.2f},{align},"
+                f"{margin_h},{margin_h},{margin_v},1")
+
+    head = [
+        "[Script Info]", "ScriptType: v4.00+", f"PlayResX: {width}", f"PlayResY: {height}",
+        "WrapStyle: 0", "ScaledBorderAndShadow: yes", "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+        "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        style_line("Main", font_px, st["primary"]),
+        style_line("Source", src_px, "&H00E0E0E0"),
+        "", "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+
+    def at(t):
+        cs = int(round(max(0.0, t) * 100))
+        h, cs = divmod(cs, 360000)
+        m, cs = divmod(cs, 6000)
+        s, cs = divmod(cs, 100)
+        return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+    lines = []
+    for c in _range(cues, start, end):
+        text = c.get("text", "")
+        if not _plain(text):
+            continue
+        if any(len(line) > MAX_LINE for line in str(text).split("\n")):
+            text = wrap(text)  # a hand-typed long line: break it like the rest
+        body = _ass_text(text)
+        if show_source and c.get("source"):
+            # Original on top in its own (smaller) style, translation below.
+            body = "{\\rSource}" + _ass_text(c["source"]) + "{\\rMain}\\N" + body
+        lines.append(f"Dialogue: 0,{at(c['start'])},{at(c['end'])},Main,,0,0,0,,{body}")
+    return "\n".join(head + lines) + "\n"
+
+
+def probe_size(path):
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+         "stream=width,height:stream_side_data=rotation", "-of", "json", path],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    st = (json.loads(out).get("streams") or [{}])[0]
+    w, h = int(st.get("width") or 1920), int(st.get("height") or 1080)
+    rot = 0
+    for sd in st.get("side_data_list") or []:
+        rot = int(sd.get("rotation") or 0)
+    if abs(rot) in (90, 270):
+        w, h = h, w
+    return w, h
+
+
+ASPECTS = {"original": None, "9:16": (1080, 1920), "1:1": (1080, 1080), "16:9": (1920, 1080), "4:5": (1080, 1350)}
+
+
+def burn(video, cues, out_path, style="netflix", size=1.0, position="bottom", show_source=False,
+         aspect="original", start=None, end=None, fonts_dir=None):
+    """Write an MP4 with the subtitles burned in. Other aspects fit the whole
+    picture on a blurred fill of itself (nothing is cropped off a lecture)."""
+    src_w, src_h = probe_size(video)
+    target = ASPECTS.get(aspect)
+    w, h = target if target else (src_w - src_w % 2, src_h - src_h % 2)
+    ass_path = os.path.splitext(out_path)[0] + ".ass"
+    with open(ass_path, "w", encoding="utf-8") as f:
+        f.write(to_ass(cues, w, h, style=style, size=size, position=position,
+                       show_source=show_source, start=start, end=end))
+    esc = ass_path.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+    sub = f"subtitles='{esc}'"
+    if fonts_dir and os.path.isdir(fonts_dir):
+        fd = fonts_dir.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+        sub += f":fontsdir='{fd}'"
+    if target:
+        vf = (f"[0:v]split[a][b];[a]scale={w}:{h}:force_original_aspect_ratio=increase,"
+              f"crop={w}:{h},boxblur=24:2[bg];[b]scale={w}:{h}:force_original_aspect_ratio=decrease[fg];"
+              f"[bg][fg]overlay=(W-w)/2:(H-h)/2,{sub}[v]")
+    else:
+        vf = f"[0:v]scale={w}:{h},{sub}[v]"
+    cmd = ["ffmpeg", "-hide_banner", "-y"]
+    if start is not None:
+        cmd += ["-ss", f"{float(start):.3f}"]
+    if end is not None:
+        cmd += ["-to", f"{float(end):.3f}"]
+    cmd += ["-i", video, "-filter_complex", vf, "-map", "[v]", "-map", "0:a?",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out_path]
+    # With -ss before -i the timestamps restart at 0, matching the shifted cues.
+    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or "ffmpeg failed").strip()[-600:])
+    return out_path
+
+
+# --- Pipeline entry (main.py --mode translate) ---------------------------------
+
+def run(transcript, output_dir, video_title, duration, client, model, source_language="auto",
+        target_language="English", notes="", log=print):
+    events = segment_events(transcript)
+    if not events:
+        raise RuntimeError("No speech found to translate.")
+    log(f"✂️  {len(events)} subtitle events from {sum(len(e['source']) for e in events)} characters of speech")
+    detected = transcript.get("language")
+    source = source_language if source_language and source_language != "auto" else (
+        detected or "the spoken language (detect it)")
+    translate_events(events, client, model, source=source, target=target_language, notes=notes, log=log)
+    cues = fix_timing(build_cues(events), duration)
+    # Uploads are saved as "<job id>_<file name>"; show just the file name.
+    video_title = re.sub(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_", "", str(video_title or ""))
+    data = {
+        "version": 1,
+        "title": video_title,
+        "video": "original.mp4",
+        "duration": duration,
+        "source_language": source_language if source_language != "auto" else (detected or "auto"),
+        "target_language": target_language,
+        "notes": notes,
+        "style": {"preset": "netflix", "size": 1.0, "position": "bottom", "show_source": False},
+        "cues": cues,
+    }
+    save(output_dir, data)
+    with open(os.path.join(output_dir, "subtitles.srt"), "w", encoding="utf-8") as f:
+        f.write(to_srt(cues))
+    return data
+
+
+def save(output_dir, data):
+    path = os.path.join(output_dir, SUBTITLES_FILE)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(path + ".tmp", path)
+
+
+def load(output_dir):
+    with open(os.path.join(output_dir, SUBTITLES_FILE), encoding="utf-8") as f:
+        return json.load(f)

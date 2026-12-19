@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Upload, FileVideo, Scissors, Youtube, Instagram, Share2, LogOut, ChevronDown, Check, Activity, LayoutDashboard, Settings, ArrowLeft, History, Menu, X, Terminal, Shield, LayoutGrid, Image, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, ExternalLink, Copy, CheckCircle2, Trash2, Film, Captions, Compass } from 'lucide-react';
+import { Upload, FileVideo, Scissors, Youtube, Instagram, Share2, LogOut, ChevronDown, Check, Activity, LayoutDashboard, Settings, ArrowLeft, History, Menu, X, Terminal, Shield, LayoutGrid, Image, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, ExternalLink, Copy, CheckCircle2, Trash2, Film, Captions, Compass, Languages } from 'lucide-react';
 import KeyInput from './components/KeyInput';
 import MediaInput from './components/MediaInput';
 import ResultCard from './components/ResultCard';
@@ -7,10 +7,11 @@ import { GhostClipCard, SkeletonClipCard } from './components/GenerateMoreCards'
 import ScheduleWeekModal from './components/ScheduleWeekModal';
 import SocialCalendar from './components/SocialCalendar';
 import TrailerPage from './TrailerPage';
+import TranslatePage from './TranslatePage';
 import ProcessingModal from './components/ProcessingModal';
 import YouTubeAccess from './components/YouTubeAccess';
 import EditorView from './components/editor/EditorView';
-import { getProjects, addProject, updateProject, deleteProject, phaseFromLogs, titleFromPayload, thumbFromPayload, coverFromString, fetchVideoTitle, captureVideoFrame, isTrailerProject, progressFromLogs, repairDarkThumbnails } from './lib/projectHistory';
+import { getProjects, addProject, updateProject, deleteProject, phaseFromLogs, titleFromPayload, thumbFromPayload, coverFromString, fetchVideoTitle, captureVideoFrame, isToolProject, progressFromLogs, repairDarkThumbnails } from './lib/projectHistory';
 import ProjectThumb from './components/ProjectThumb';
 import { getClipList, setClipList, addToClipList } from './lib/clipState';
 import { GEMINI_MODEL_STORAGE_KEY, getStoredGeminiModel } from './lib/geminiModels';
@@ -46,6 +47,7 @@ const Sidebar = ({ activeTab, onNavigate, onOpenSettings }) => (
     <nav className="flex-1 flex flex-col gap-1.5 w-full">
       <RailItem icon={Scissors} label="Clip Generator" active={activeTab === 'dashboard'} onClick={() => onNavigate('dashboard')} />
       <RailItem icon={Film} label="Podcast Trailer" active={activeTab === 'trailer'} onClick={() => onNavigate('trailer')} />
+      <RailItem icon={Languages} label="Translate" active={activeTab === 'translate'} onClick={() => onNavigate('translate')} />
       <RailItem icon={Calendar} label="Calendar" active={activeTab === 'calendar'} onClick={() => onNavigate('calendar')} />
     </nav>
 
@@ -208,7 +210,9 @@ function App() {
   const youtubeBridgeAvailable = Boolean(window.openOpusYouTube?.signIn);
   // dashboard, settings, trailer.
   // #trailer is a legacy deep link from when the trailer tool was its own page.
-  const [activeTab, setActiveTab] = useState(() => (window.location.hash === '#trailer' ? 'trailer' : 'dashboard'));
+  const [activeTab, setActiveTab] = useState(() => (
+    window.location.hash === '#trailer' ? 'trailer' : window.location.hash === '#translate' ? 'translate' : 'dashboard'
+  ));
 
   const [sessionRecovered, setSessionRecovered] = useState(false);
   const [showScheduleWeek, setShowScheduleWeek] = useState(false);
@@ -233,7 +237,7 @@ function App() {
   const [quickTool, setQuickTool] = useState(null); // null | 'captions' | 'editor'
   const [quickToolJobId, setQuickToolJobId] = useState(null);
   const [processingJobIds, setProcessingJobIds] = useState(() => (
-    getProjects().filter((p) => p.status === 'processing' && !isTrailerProject(p)).map((p) => p.id)
+    getProjects().filter((p) => p.status === 'processing' && !isToolProject(p)).map((p) => p.id)
   ));
   const pollFailureCounts = useRef({});
   const pollRetryAt = useRef({});
@@ -336,6 +340,7 @@ function App() {
     const applyHash = () => {
       const h = window.location.hash;
       if (h === '#trailer') setActiveTab('trailer');
+      else if (h === '#translate') setActiveTab('translate');
       else if (!h || h === '#app') setActiveTab('dashboard');
     };
     applyHash();
@@ -470,7 +475,7 @@ function App() {
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const repaired = await repairDarkThumbnails(getApiUrl, (p) => !isTrailerProject(p));
+      const repaired = await repairDarkThumbnails(getApiUrl, (p) => !isToolProject(p));
       if (!cancelled && repaired) setProjects(repaired);
     })();
     return () => { cancelled = true; };
@@ -487,7 +492,7 @@ function App() {
       // error/expired) -- writing this effect's generic 'failed' there would
       // match neither, leaving a failed trailer stuck looking like it's still
       // processing.
-      const candidates = getProjects().filter((p) => p.status === 'expired' && !isTrailerProject(p));
+      const candidates = getProjects().filter((p) => p.status === 'expired' && !isToolProject(p));
       if (candidates.length === 0) return;
 
       const patches = await Promise.all(candidates.map(async (p) => {
@@ -1595,6 +1600,13 @@ function App() {
             </div>
           )}
 
+          {/* View: Translate (lecture subtitles) */}
+          {activeTab === 'translate' && (
+            <div className="h-full overflow-y-auto custom-scrollbar p-6 md:p-10 animate-[fadeIn_0.3s_ease-out]">
+              <TranslatePage onGoToSettings={() => setActiveTab('settings')} />
+            </div>
+          )}
+
           {/* View: Social Calendar & Analytics */}
           {activeTab === 'calendar' && (
             <SocialCalendar
@@ -1628,7 +1640,7 @@ function App() {
 
               {/* Recent projects (clip jobs only — trailers live on the Podcast Trailer tab) */}
               {(() => {
-                const clipProjects = projects.filter((p) => !isTrailerProject(p));
+                const clipProjects = projects.filter((p) => !isToolProject(p));
                 return (
               <div data-tour="recent-projects" className="max-w-5xl mx-auto px-6 pb-14">
                 <div className="flex items-center gap-4 mb-3">

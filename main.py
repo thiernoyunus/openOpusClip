@@ -33,7 +33,7 @@ load_dotenv()
 
 def report_stage(name, state):
     """Emit a machine-readable stage marker for the dashboard checklist."""
-    if name not in {'download', 'transcribe', 'analyze', 'extract', 'reframe', 'finalize'}:
+    if name not in {'download', 'transcribe', 'analyze', 'translate', 'extract', 'reframe', 'finalize'}:
         name = 'unknown'
     if state not in {'start', 'done'}:
         state = 'start'
@@ -41,7 +41,7 @@ def report_stage(name, state):
 
 
 PIPELINE_STAGES = frozenset({
-    'download', 'transcribe', 'analyze', 'extract', 'reframe', 'finalize',
+    'download', 'transcribe', 'analyze', 'translate', 'extract', 'reframe', 'finalize',
 })
 PIPELINE_FAILURE_CODES = frozenset({
     'input_missing', 'download_error', 'transcription_error',
@@ -3386,7 +3386,10 @@ if __name__ == '__main__':
     parser.add_argument('--trim-start', type=float, default=None, help="Don't-clip mode: start of the range to process (seconds).")
     parser.add_argument('--trim-end', type=float, default=None, help="Don't-clip mode: end of the range to process (seconds).")
     parser.add_argument('--aspect-ratio', choices=sorted(ASPECT_PRESETS), default='9:16', help="Output aspect ratio.")
-    parser.add_argument('--mode', choices=['normal', 'trailer'], default='normal', help="Processing mode: 'normal' viral clips, or 'trailer' (Diary-of-a-CEO cold-open).")
+    parser.add_argument('--mode', choices=['normal', 'trailer', 'translate'], default='normal', help="Processing mode: 'normal' viral clips, 'trailer' (Diary-of-a-CEO cold-open), or 'translate' (whole video, translated TV-style subtitles; no clipping).")
+    parser.add_argument('--source-language', type=str, default='auto', help="Translate mode: the spoken language ('auto' to detect).")
+    parser.add_argument('--target-language', type=str, default='English', help="Translate mode: the language to translate the subtitles into.")
+    parser.add_argument('--translate-notes', type=str, default='', help="Translate mode: extra instructions or a glossary for the translator.")
     parser.add_argument('--trailer-pace', choices=sorted(TRAILER_PACE_PRESETS), default='standard', help="Trailer length/cut-density preset (trailer mode): punchy ~35s, standard ~60s, extended ~90s.")
     parser.add_argument('--smart-placement', action='store_true', help="Trailer mode: auto-position captions to avoid the speaker's face (DOAC smart placement; effective on wide/square output).")
 
@@ -3409,6 +3412,9 @@ if __name__ == '__main__':
         sys.exit(0)
 
     script_start_time = time.time()
+    if args.mode == 'translate':
+        # Lets the dashboard show the translate checklist (no clip steps).
+        print("📍 OPENSHORTS_MODE:translate", flush=True)
     
     def _ensure_dir(path: str) -> str:
         """Create directory if missing and return the same path."""
@@ -3524,6 +3530,41 @@ if __name__ == '__main__':
     frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     duration = frame_count / fps if fps > 0 else 0.0
     cap.release()
+
+    # Translate mode: the whole video, translated subtitles, no clipping.
+    if args.mode == 'translate':
+        import translate as translate_mod
+        report_stage("translate", "start")
+        try:
+            ai = llm.settings_from_env()
+        except ValueError as e:
+            report_failure('translate', 'provider_invalid_response', VIRAL_ANALYSIS_PROVIDER, VIRAL_ANALYSIS_MODEL)
+            print(f"❌ {e}")
+            sys.exit(2)
+        if not llm.has_credentials(ai):
+            report_failure('translate', 'provider_missing_credentials', ai.provider, ai.model)
+            print(f"❌ No API key for {ai.label}. Add it in Settings.")
+            sys.exit(2)
+        print(f"🌐 Translating into {args.target_language} with {ai.label} ({ai.model})...")
+        try:
+            translate_mod.run(
+                transcript, output_dir, video_title, duration,
+                llm.make_client(ai), ai.model,
+                source_language=args.source_language,
+                target_language=args.target_language,
+                notes=args.translate_notes,
+            )
+        except Exception as e:
+            report_failure('translate', classify_provider_error(e), ai.provider, ai.model)
+            print(f"❌ Translation failed: {e}")
+            sys.exit(2)
+        report_stage("translate", "done")
+        report_stage("finalize", "start")
+        retain_or_cleanup_original(input_video, output_dir, source_owned, args.keep_original)
+        clear_resume_checkpoint(output_dir)
+        print(f"\n⏱️  Total execution time: {time.time() - script_start_time:.2f}s")
+        report_stage("finalize", "done")
+        sys.exit(0)
 
     # Trailer mode: concat-then-frame-once cold-open. Skips the normal
     # viral-clip detection + per-clip loop entirely (no silent fallback).
