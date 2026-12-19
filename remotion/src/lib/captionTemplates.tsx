@@ -249,13 +249,14 @@ const ClassicWord: React.FC<WordRenderArgs & { animation: SubtitleAnimation }> =
 
   if (isActive) {
     if (animation === "pop") {
-      const s = spring({
-        frame: frame - wordStartFrame,
-        fps,
-        config: { mass: 0.5, stiffness: 300, damping: 12 },
-        durationInFrames: 10,
-      });
-      transform = `scale(${interpolate(s, [0, 1], [1, 1.2])})`;
+      // Quick pop up, then settle back near normal size. (It used to hold at
+      // 1.2x for the whole word, which looked stuck.) Same curve as
+      // wordGrowth(), so the neighbour push matches exactly.
+      const t = frame - wordStartFrame;
+      const g = t <= 3
+        ? 0.2 * Math.max(0, t / 3)
+        : interpolate(t, [3, 10], [0.2, 0.04], { extrapolateRight: "clamp", easing: Easing.out(Easing.quad) });
+      transform = `scale(${(1 + g).toFixed(3)})`;
     } else if (animation === "karaoke") {
       extra = {
         ...extra,
@@ -326,8 +327,8 @@ function classicTemplate(
       ...extra,
     },
     containerStyle: boxStyle,
-    activeScale: animation === "pop" ? 1.24 : 1,
-    settledScale: animation === "pop" ? 1.2 : 1,
+    activeScale: animation === "pop" ? 1.2 : 1,
+    settledScale: animation === "pop" ? 1.04 : 1,
     renderWord: (args) => <ClassicWord {...args} animation={animation} />,
   };
 }
@@ -598,7 +599,7 @@ const NeonAccentWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, 
   return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 800, textTransform: uppercase ? "uppercase" : "none", display: "inline-block", transform: `scale(${scale})`, color: isActive ? accent : style.fontColor, textShadow: isActive ? `0 0 12px ${withAlpha(accent, 0.6)}` : "0 4px 14px rgba(0,0,0,0.5)" }}>{word}</span>;
 };
 
-// weight-shift — thin base, the spoken word swells to a heavy weight
+// weight-shift — thin base, the spoken word swells to a heavy weight (used by Iman Gadzhi)
 const WeightShiftWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, wordStartFrame, style, fontStack }) => {
   const scale = isActive ? interpolate(entrySpring(frame - wordStartFrame, fps), [0, 1], [0.96, 1.05]) : 1;
   return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: isActive ? 800 : 300, textTransform: "lowercase", letterSpacing: "-0.03em", display: "inline-block", transform: `scale(${scale})`, color: isActive ? style.highlightColor : style.fontColor, textShadow: "0 2px 6px rgba(0,0,0,0.4)" }}>{word}</span>;
@@ -654,19 +655,6 @@ const BlendDifferenceWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, 
   return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 900, textTransform: uppercase ? "uppercase" : "none", display: "inline-block", transform: `scale(${scale})`, color: "#ffffff", mixBlendMode: "difference" }}>{word}</span>;
 };
 
-// parallax-layers — bold serif with a scaled echo behind for depth
-const ParallaxLayersWord: React.FC<WordRenderArgs> = ({ word, frame, fps, wordStartFrame, style, fontStack }) => {
-  const t = frame - wordStartFrame;
-  const opacity = interpolate(t, [0, Math.max(1, Math.round(0.18 * fps))], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
-  const c = style.fontColor || "#E50914";
-  return (
-    <span style={{ position: "relative", display: "inline-block", fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 400, lineHeight: 1, color: c, opacity, WebkitTextStroke: `2px ${c}` }}>
-      <span aria-hidden="true" style={{ position: "absolute", left: "50%", top: "50%", transform: "translate(-50%,-50%) scale(1.7)", opacity: 0.12, whiteSpace: "nowrap", pointerEvents: "none" }}>{word}</span>
-      <span style={{ position: "relative", textShadow: "2px 4px 4px rgba(0,0,0,0.5)" }}>{word}</span>
-    </span>
-  );
-};
-
 // texture — warm gradient-filled display type with a fiery glow
 const TextureWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, wordStartFrame, style, fontStack, uppercase }) => {
   const t = frame - wordStartFrame;
@@ -693,16 +681,6 @@ function darken(color: string, factor: number): string {
   return `#${ch(1)}${ch(3)}${ch(5)}`;
 }
 
-// glossy-gradient — Devin Jatho signature: soft glassy gradient that floats + glows
-const GlossyGradientWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, wordStartFrame, style, fontStack, uppercase }) => {
-  const t = frame - wordStartFrame;
-  const float = Math.sin(frame / fps * 1.6 + wordStartFrame) * 3;
-  const intro = interpolate(t, [0, Math.max(1, Math.round(0.3 * fps))], [12, 0], { extrapolateLeft: "clamp", extrapolateRight: "clamp", easing: Easing.out(Easing.cubic) });
-  const grad = isActive ? "linear-gradient(180deg,#FFFFFF 0%,#EAF2FF 100%)" : "linear-gradient(180deg,#FFFFFF 0%,#BFD9FF 100%)";
-  const glow = isActive ? 0.9 : 0.4;
-  return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 800, textTransform: uppercase ? "uppercase" : "none", letterSpacing: "-0.02em", display: "inline-block", transform: `translateY(${(float + intro).toFixed(2)}px) scale(${isActive ? 1.05 : 1})`, opacity: isActive ? 1 : 0.72, backgroundImage: grad, WebkitBackgroundClip: "text", backgroundClip: "text", WebkitTextFillColor: "transparent", color: "transparent", filter: `drop-shadow(0 0 8px rgba(190,217,255,${glow})) drop-shadow(0 4px 18px rgba(120,160,255,${glow * 0.5}))` }}>{word}</span>;
-};
-
 // extrude-3d — hard isometric 3D block that punches toward camera
 const Extrude3DWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, wordStartFrame, style, fontStack, uppercase }) => {
   const t = frame - wordStartFrame;
@@ -721,27 +699,15 @@ const Extrude3DWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, w
   return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 400, textTransform: uppercase ? "uppercase" : "none", letterSpacing: "0.01em", display: "inline-block", transform: `translateY(${lift.toFixed(2)}px) scale(${scale.toFixed(3)})`, color, textShadow: ts }}>{word}</span>;
 };
 
-// flip-3d — each word hinges down into place on the X axis (perspective)
-const Flip3DWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, wordStartFrame, style, fontStack, uppercase }) => {
-  const t = frame - wordStartFrame;
-  const p = t < 0 ? 0 : spring({ frame: t, fps, config: { mass: 0.5, stiffness: 170, damping: 14 }, durationInFrames: 12 });
-  const rotX = interpolate(p, [0, 1], [-92, 0]);
-  const opacity = t < 0 ? 0 : interpolate(t, [0, 3], [0, 1], { extrapolateRight: "clamp" });
-  const b = interpolate(p, [0, 1], [0.4, 1]);
-  return (
-    <span style={{ perspective: "620px", display: "inline-block" }}>
-      <span style={{ display: "inline-block", fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 800, textTransform: uppercase ? "uppercase" : "none", transform: `rotateX(${rotX.toFixed(1)}deg)`, transformOrigin: "center top", filter: `brightness(${b.toFixed(2)})`, opacity, color: isActive ? style.highlightColor : style.fontColor, textShadow: strokeShadow(style) || "0 3px 10px rgba(0,0,0,0.5)" }}>{word}</span>
-    </span>
-  );
-};
-
 // whip-blur — word streaks in from the side with directional motion-blur ghosts
-const WhipBlurWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, wordStartFrame, style, fontStack, seed, uppercase }) => {
+const WhipBlurWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, wordStartFrame, style, fontStack, uppercase }) => {
   const t = frame - wordStartFrame;
   if (t < 0) return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, opacity: 0, display: "inline-block" }}>{word}</span>;
-  const dir = seed % 2 ? 1 : -1;
+  // Always whips in from the right: coming from the left slid it over the
+  // word before it. Lines read left to right, so the space on the right is free.
+  const dir = 1;
   const e = interpolate(t, [0, Math.max(1, Math.round(0.23 * fps))], [0, 1], { extrapolateRight: "clamp", easing: Easing.out(Easing.cubic) });
-  const x = interpolate(e, [0, 1], [dir * 120, 0]);
+  const x = interpolate(e, [0, 1], [dir * 90, 0]);
   const color = isActive ? style.highlightColor : style.fontColor;
   const tt: React.CSSProperties["textTransform"] = uppercase ? "uppercase" : "none";
   return (
@@ -755,17 +721,24 @@ const WhipBlurWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, wo
 };
 
 // zoom-rush — word rushes from oversize+blurred to crisp with chromatic fringe
+const ZOOM_RUSH_FROM = 1.35;
+function zoomRushEase(t: number, fps: number): number {
+  return interpolate(t, [0, Math.max(1, Math.round(0.2 * fps))], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp", easing: Easing.out(Easing.cubic) });
+}
 const ZoomRushWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, wordStartFrame, style, fontStack, uppercase }) => {
   const t = frame - wordStartFrame;
   if (t < 0) return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, opacity: 0, display: "inline-block" }}>{word}</span>;
-  const e = interpolate(t, [0, Math.max(1, Math.round(0.2 * fps))], [0, 1], { extrapolateRight: "clamp", easing: Easing.out(Easing.cubic) });
-  const scale = interpolate(e, [0, 1], [1.9, 1]) * (isActive ? 1.06 : 1);
+  const e = zoomRushEase(t, fps);
+  // Starts 1.35x (was 1.9x, which covered the words beside it). The template's
+  // growthCurve uses the same numbers, so its neighbours slide aside meanwhile.
+  const scale = interpolate(e, [0, 1], [ZOOM_RUSH_FROM, 1]) * (isActive ? 1.06 : 1);
+  const fadeIn = interpolate(t, [0, Math.max(1, Math.round(0.08 * fps))], [0, 1], { extrapolateRight: "clamp" });
   const blurPx = interpolate(e, [0, 1], [10, 0]);
   const split = (1 - e) * 8;
   const color = isActive ? style.highlightColor : style.fontColor;
   const frontFilter = isActive ? `blur(${blurPx.toFixed(1)}px) drop-shadow(0 0 10px ${color})` : `blur(${blurPx.toFixed(1)}px)`;
   return (
-    <span style={{ position: "relative", display: "inline-block", transform: `scale(${scale.toFixed(3)})` }}>
+    <span style={{ position: "relative", display: "inline-block", transform: `scale(${scale.toFixed(3)})`, opacity: fadeIn }}>
       {e < 1 && (
         <>
           <span style={{ position: "absolute", left: 0, top: 0, fontFamily: fontStack, fontWeight: style.fontWeight ?? 400, fontSize: style.fontSize, textTransform: uppercase ? "uppercase" : "none", color: "#FF0044", mixBlendMode: "screen", transform: `translateX(${(-split).toFixed(1)}px)` }}>{word}</span>
@@ -855,14 +828,16 @@ const TypewriterWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, 
 };
 
 // mrbeast — chunky rounded type, big bouncy pop, vibrant per-word color + wiggle
-const MRBEAST_PALETTE = ["#FFE000", "#00E676", "#FF1744", "#2979FF", "#FF6D00", "#D500F9"];
+// White words, the spoken one in MrBeast yellow or green (his captions stick
+// to these two; the old rainbow palette didn't match his videos).
+const MRBEAST_PALETTE = ["#FFE000", "#2BFF5B"];
 const MrBeastWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, wordStartFrame, style, fontStack, seed, uppercase }) => {
   const t = frame - wordStartFrame;
   const s = isActive ? spring({ frame: t, fps, config: { mass: 0.45, stiffness: 240, damping: 9 }, durationInFrames: 9 }) : 0;
   const scale = isActive ? interpolate(s, [0, 1], [1, 1.22]) : 1;
   const wiggle = isActive ? Math.sin((t / fps) * 22) * 2 : 0;
   const stroke = strokeShadow(style);
-  return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 900, textTransform: uppercase ? "uppercase" : "none", display: "inline-block", transform: `scale(${scale}) rotate(${wiggle.toFixed(2)}deg)`, color: isActive ? MRBEAST_PALETTE[seed % MRBEAST_PALETTE.length] : style.fontColor, textShadow: stroke || "0 4px 14px rgba(0,0,0,0.6)" }}>{word}</span>;
+  return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 900, textTransform: uppercase ? "uppercase" : "none", display: "inline-block", transform: `scale(${scale}) rotate(${wiggle.toFixed(2)}deg)`, color: isActive ? MRBEAST_PALETTE[seed % MRBEAST_PALETTE.length] : style.fontColor, textShadow: [stroke, "0 7px 0 rgba(0,0,0,0.85)"].filter(Boolean).join(", ") }}>{word}</span>;
 };
 
 // dynamic-minimal — the 2026 "minimalism" meta: clean, no outline, subtle emphasis
@@ -1020,7 +995,6 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     borderWidth: 0,
     bgOpacity: 0.65,
   }),
-  classicTemplate("classic-clean", "Clean", "none"),
   {
     id: "hormozi",
     label: "Hormozi",
@@ -1058,10 +1032,10 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     id: "mrbeast",
     label: "MrBeast",
     category: "effects",
-    font: "Gabarito",
+    font: "Luckiest Guy",
     uppercase: true,
-    grouping: { maxWords: 3, maxChars: 20 },
-    defaultStyle: { template: "mrbeast", animation: "none", captionAnimation: "scale-bounce", wordAnimation: "none", emojiAnimation: "bounce-in", fontFamily: "Gabarito", fontSize: 74, fontColor: "#FFFFFF", highlightColor: "#FFE000", borderColor: "#000000", borderWidth: 7, bgColor: "#000000", bgOpacity: 0 },
+    grouping: { maxWords: 3, maxChars: 14 },
+    defaultStyle: { template: "mrbeast", animation: "none", captionAnimation: "scale-bounce", wordAnimation: "none", emojiAnimation: "bounce-in", fontFamily: "Luckiest Guy", fontSize: 88, wordSpacing: 1.6, fontColor: "#FFFFFF", highlightColor: "#FFE000", borderColor: "#000000", borderWidth: 8, bgColor: "#000000", bgOpacity: 0 },
     activeScale: 1.32,
     settledScale: 1.22,
     renderWord: (args) => <MrBeastWord {...args} />,
@@ -1097,17 +1071,6 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     renderWord: (args) => <DoACWord {...args} />,
   },
   {
-    id: "glossy-gradient",
-    label: "Glossy",
-    category: "effects",
-    font: "Montserrat",
-    uppercase: true,
-    grouping: { maxWords: 3, maxChars: 20 },
-    defaultStyle: { template: "glossy-gradient", animation: "none", captionAnimation: "fade-in", wordAnimation: "none", emojiAnimation: "scale", fontFamily: "Montserrat", fontSize: 78, fontColor: "#FFFFFF", highlightColor: "#EAF2FF", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
-    activeScale: 1.06,
-    renderWord: (args) => <GlossyGradientWord {...args} />,
-  },
-  {
     id: "extrude-3d",
     label: "3D Extrude",
     category: "effects",
@@ -1118,16 +1081,6 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     activeScale: 1.09,
     spreadPx: 8,
     renderWord: (args) => <Extrude3DWord {...args} />,
-  },
-  {
-    id: "flip-3d",
-    label: "3D Flip",
-    category: "effects",
-    font: "Montserrat",
-    uppercase: true,
-    grouping: { maxWords: 3, maxChars: 20 },
-    defaultStyle: { template: "flip-3d", animation: "none", captionAnimation: "rotate-wiggle-small", wordAnimation: "none", emojiAnimation: "rotate", fontFamily: "Montserrat", fontSize: 70, fontColor: "#F2F2F2", highlightColor: "#3DDC97", borderColor: "#0E0E0E", borderWidth: 2, bgColor: "#000000", bgOpacity: 0 },
-    renderWord: (args) => <Flip3DWord {...args} />,
   },
   {
     id: "whip-blur",
@@ -1146,8 +1099,9 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     uppercase: true,
     grouping: { maxWords: 3, maxChars: 18 },
     defaultStyle: { template: "zoom-rush", animation: "none", captionAnimation: "zoom-in", wordAnimation: "none", emojiAnimation: "pop-in", fontFamily: "Anton", fontSize: 84, fontColor: "#FFFFFF", highlightColor: "#00E0FF", borderColor: "#0A0A0A", borderWidth: 2, bgColor: "#000000", bgOpacity: 0 },
-    activeScale: 1.07,
+    activeScale: ZOOM_RUSH_FROM * 1.06,
     settledScale: 1.06,
+    growthCurve: (t, fps) => interpolate(zoomRushEase(t, fps), [0, 1], [ZOOM_RUSH_FROM, 1]) * 1.06 - 1,
     renderWord: (args) => <ZoomRushWord {...args} />,
   },
   {
@@ -1290,16 +1244,6 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     renderWord: (args) => <NeonAccentWord {...args} />,
   },
   {
-    id: "weight-shift",
-    label: "Weight Shift",
-    category: "effects",
-    font: "Montserrat",
-    grouping: { maxWords: 4, maxChars: 24 },
-    defaultStyle: { template: "weight-shift", animation: "none", captionAnimation: "fade-in", wordAnimation: "none", emojiAnimation: "scale", fontFamily: "Montserrat", fontSize: 64, fontColor: "#FFFFFF", highlightColor: "#FFDD00", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
-    activeScale: 1.06,
-    renderWord: (args) => <WeightShiftWord {...args} />,
-  },
-  {
     id: "editorial-emphasis",
     label: "Editorial",
     category: "effects",
@@ -1356,15 +1300,6 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     defaultStyle: { template: "blend-difference", animation: "none", captionAnimation: "fade-in", wordAnimation: "none", emojiAnimation: "scale", fontFamily: "Montserrat", fontSize: 72, fontColor: "#FFFFFF", highlightColor: "#FFFFFF", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
     activeScale: 1.09,
     renderWord: (args) => <BlendDifferenceWord {...args} />,
-  },
-  {
-    id: "parallax-layers",
-    label: "Parallax",
-    category: "effects",
-    font: "Instrument Serif",
-    grouping: { maxWords: 2, maxChars: 16 },
-    defaultStyle: { template: "parallax-layers", animation: "none", captionAnimation: "slide-up", wordAnimation: "none", emojiAnimation: "fade-in", fontFamily: "Instrument Serif", fontSize: 108, fontColor: "#E50914", highlightColor: "#E50914", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
-    renderWord: (args) => <ParallaxLayersWord {...args} />,
   },
   {
     id: "texture",
@@ -1447,15 +1382,28 @@ const ANIMATION_TO_TEMPLATE: Record<SubtitleAnimation, string> = {
   pop: "classic-pop",
   karaoke: "classic-karaoke",
   "word-highlight": "classic-highlight",
-  none: "classic-clean",
+  none: "dynamic-minimal",
+};
+
+/**
+ * Styles taken out of the picker (2026-12-19), and the closest style left.
+ * Saved projects that still name one of them render with its replacement.
+ */
+const REMOVED_TEMPLATES: Record<string, string> = {
+  "classic-clean": "dynamic-minimal",
+  "glossy-gradient": "devin",
+  "weight-shift": "iman",
+  "parallax-layers": "serif-mix",
+  "flip-3d": "kinetic-slam",
 };
 
 /** Resolve the template id for a style, falling back via its legacy `animation`. */
 export function resolveTemplateId(style: SubtitleStyle): string {
-  if (style.template) return style.template;
+  if (style.template) return REMOVED_TEMPLATES[style.template] ?? style.template;
   return ANIMATION_TO_TEMPLATE[style.animation] ?? "classic-pop";
 }
 
 export function getCaptionTemplate(id: string): CaptionTemplate {
-  return CAPTION_TEMPLATES.find((t) => t.id === id) ?? CAPTION_TEMPLATES[0];
+  const want = REMOVED_TEMPLATES[id] ?? id;
+  return CAPTION_TEMPLATES.find((t) => t.id === want) ?? CAPTION_TEMPLATES[0];
 }

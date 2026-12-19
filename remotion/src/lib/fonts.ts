@@ -79,6 +79,14 @@ export const captionFontFaces = `
   font-display: block;
 }
 @font-face {
+  /* Chunky comic caps for the MrBeast style (Apache 2.0, Google Fonts). */
+  font-family: 'Luckiest Guy';
+  src: url('${staticFile("fonts/LuckiestGuy-Regular.ttf")}') format('truetype');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: block;
+}
+@font-face {
   /* Arabic/RTL fallback. Bold static covers every requested weight (it's a
      fallback for non-Latin glyphs, not a primary weight-variable face). */
   font-family: 'Noto Sans Arabic';
@@ -99,6 +107,7 @@ export const BUNDLED_CAPTION_FONTS = [
   "Anton",
   "Poppins",
   "Instrument Serif",
+  "Luckiest Guy",
   // Not user-selectable; appended as the RTL fallback in getFontStack. Listed
   // here so the render service waits for it to load before rendering frames.
   "Noto Sans Arabic",
@@ -118,6 +127,7 @@ export const SUBTITLE_FONTS: Record<string, string> = {
   Anton: "'Anton', Impact, sans-serif",
   Poppins: "'Poppins', system-ui, sans-serif",
   "Instrument Serif": "'Instrument Serif', Georgia, serif",
+  "Luckiest Guy": "'Luckiest Guy', Impact, sans-serif",
   Verdana: "Verdana, Geneva, sans-serif",
   Arial: "Arial, Helvetica, sans-serif",
   Impact: "Impact, Haettenschweiler, sans-serif",
