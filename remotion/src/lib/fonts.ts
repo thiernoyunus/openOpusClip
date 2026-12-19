@@ -79,6 +79,29 @@ export const captionFontFaces = `
   font-display: block;
 }
 @font-face {
+  /* Real italic for Instrument Serif (Luxe, Serif Mix) instead of a faked slant. */
+  font-family: 'Instrument Serif';
+  src: url('${staticFile("fonts/InstrumentSerif-Italic.ttf")}') format('truetype');
+  font-weight: 100 900;
+  font-style: italic;
+  font-display: block;
+}
+@font-face {
+  font-family: 'Playfair Display';
+  src: url('${staticFile("fonts/PlayfairDisplay-Variable.ttf")}') format('truetype');
+  font-weight: 400 900;
+  font-style: normal;
+  font-display: block;
+}
+@font-face {
+  /* Pixel font for the Arcade style. */
+  font-family: 'Press Start 2P';
+  src: url('${staticFile("fonts/PressStart2P-Regular.ttf")}') format('truetype');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: block;
+}
+@font-face {
   /* Chunky comic caps for the MrBeast style (Apache 2.0, Google Fonts). */
   font-family: 'Luckiest Guy';
   src: url('${staticFile("fonts/LuckiestGuy-Regular.ttf")}') format('truetype');
@@ -108,6 +131,8 @@ export const BUNDLED_CAPTION_FONTS = [
   "Poppins",
   "Instrument Serif",
   "Luckiest Guy",
+  "Playfair Display",
+  "Press Start 2P",
   // Not user-selectable; appended as the RTL fallback in getFontStack. Listed
   // here so the render service waits for it to load before rendering frames.
   "Noto Sans Arabic",
@@ -128,6 +153,8 @@ export const SUBTITLE_FONTS: Record<string, string> = {
   Poppins: "'Poppins', system-ui, sans-serif",
   "Instrument Serif": "'Instrument Serif', Georgia, serif",
   "Luckiest Guy": "'Luckiest Guy', Impact, sans-serif",
+  "Playfair Display": "'Playfair Display', Georgia, serif",
+  "Press Start 2P": "'Press Start 2P', 'Courier New', monospace",
   Verdana: "Verdana, Geneva, sans-serif",
   Arial: "Arial, Helvetica, sans-serif",
   Impact: "Impact, Haettenschweiler, sans-serif",

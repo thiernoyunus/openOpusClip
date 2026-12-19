@@ -958,9 +958,6 @@ const OneWordWord: React.FC<WordRenderArgs> = ({ word, frame, fps, wordStartFram
 
 // serif-mix — clean sans line where the key word switches to a big italic
 // serif (the "aesthetic" IG / podcast look). Words brighten as they're said.
-// ponytail: only the upright Instrument Serif file is bundled, so the browser
-// fakes the italic slant. Looks right at caption sizes; bundle the real italic
-// file if it ever looks off.
 const SERIF_STACK = "'Instrument Serif', Georgia, serif";
 const SerifMixWord: React.FC<WordRenderArgs> = ({ word, isEmphasis, frame, fps, wordStartFrame, style, fontStack }) => {
   const t = frame - wordStartFrame;
@@ -981,6 +978,54 @@ const OutlineFillWord: React.FC<WordRenderArgs> = ({ word, isActive, isPast, fra
   const line = style.fontColor || "#FFFFFF";
   const fill = isActive ? style.highlightColor : isPast ? line : "transparent";
   return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 400, textTransform: uppercase ? "uppercase" : "none", letterSpacing: "0.02em", display: "inline-block", transform: `scale(${scale.toFixed(3)})`, color: fill, WebkitTextFillColor: fill, WebkitTextStroke: `${Math.max(1.5, style.fontSize / 34).toFixed(1)}px ${isActive ? style.highlightColor : line}`, filter: "drop-shadow(0 4px 12px rgba(0,0,0,0.55))" }}>{word}</span>;
+};
+
+// --- Filmscribe-inspired styles ---------------------------------------------
+
+// aura — rounded lowercase type wrapped in a big soft white halo (dreamy)
+const AuraWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, wordStartFrame, style, fontStack }) => {
+  const t = frame - wordStartFrame;
+  const lit = isActive ? interpolate(t, [0, Math.max(1, Math.round(0.15 * fps))], [0.6, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" }) : 0.6;
+  const halo = style.highlightColor || "#FFFFFF";
+  return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 800, textTransform: "lowercase", letterSpacing: "0.01em", display: "inline-block", color: style.fontColor, textShadow: `0 0 ${Math.round(8 * lit)}px ${withAlpha(halo, lit)}, 0 0 ${Math.round(24 * lit)}px ${withAlpha(halo, 0.85 * lit)}, 0 0 ${Math.round(56 * lit)}px ${withAlpha(halo, 0.6 * lit)}, 0 0 ${Math.round(100 * lit)}px ${withAlpha(halo, 0.35 * lit)}` }}>{word}</span>;
+};
+
+// luxe — lowercase italic serif; each word eases out of a blur as it's said
+const LuxeWord: React.FC<WordRenderArgs> = ({ word, frame, fps, wordStartFrame, style, fontStack }) => {
+  const t = frame - wordStartFrame;
+  const e = interpolate(t, [0, Math.max(1, Math.round(0.35 * fps))], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp", easing: Easing.out(Easing.cubic) });
+  const blur = (1 - e) * 10;
+  return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: 400, fontStyle: "italic", textTransform: "lowercase", display: "inline-block", opacity: e, filter: blur > 0.1 ? `blur(${blur.toFixed(1)}px)` : "none", color: style.fontColor, textShadow: "0 2px 14px rgba(0,0,0,0.45)" }}>{word}</span>;
+};
+
+// champagne — cream serif; a golden line grows under each word as it's said
+const ChampagneWord: React.FC<WordRenderArgs> = ({ word, frame, fps, wordStartFrame, style, fontStack }) => {
+  const t = frame - wordStartFrame;
+  const grow = interpolate(t, [0, Math.max(1, Math.round(0.25 * fps))], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp", easing: Easing.out(Easing.cubic) });
+  const gold = style.highlightColor || "#E9C46A";
+  return (
+    <span style={{ position: "relative", display: "inline-block", fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 600, color: style.fontColor, textShadow: "0 2px 12px rgba(0,0,0,0.5)" }}>
+      {word}
+      <span style={{ position: "absolute", left: 0, right: 0, bottom: "-0.02em", height: Math.max(2, Math.round(style.fontSize / 22)), borderRadius: 2, background: gold, transform: `scaleX(${grow.toFixed(3)})`, transformOrigin: "left center", boxShadow: "0 1px 4px rgba(0,0,0,0.35)" }} />
+    </span>
+  );
+};
+
+// arcade — pixel letters typed in like an old game, yellow-to-red fill
+const ARCADE_FILL = "linear-gradient(180deg, #FFF36B 0%, #FFC21A 45%, #FF6A1A 75%, #E8231C 100%)";
+const ArcadeWord: React.FC<WordRenderArgs> = ({ word, frame, fps, wordStartFrame, style, fontStack, uppercase }) => {
+  const t = frame - wordStartFrame;
+  const chars = Array.from(word);
+  // one letter every ~40ms; RTL shows whole words (partial Arabic breaks shaping)
+  const shown = t < 0 ? 0 : isRTL(word) ? chars.length : Math.min(chars.length, Math.floor(t / Math.max(1, 0.04 * fps)) + 1);
+  const fill: React.CSSProperties = { backgroundImage: ARCADE_FILL, WebkitBackgroundClip: "text", backgroundClip: "text", WebkitTextFillColor: "transparent", color: "transparent" };
+  return (
+    // the untyped letters keep their space so the line never shifts
+    <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: 400, textTransform: uppercase ? "uppercase" : "none", lineHeight: 1.4, display: "inline-block", filter: "drop-shadow(3px 3px 0 #2A0A00)" }}>
+      <span style={fill}>{chars.slice(0, shown).join("")}</span>
+      <span style={{ visibility: "hidden" }}>{chars.slice(shown).join("")}</span>
+    </span>
+  );
 };
 
 // --- registry ---------------------------------------------------------------
@@ -1375,6 +1420,44 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     settledScale: 1.06,
     spreadPx: 3,
     renderWord: (args) => <OutlineFillWord {...args} />,
+  },
+  {
+    id: "aura",
+    label: "Aura",
+    category: "effects",
+    font: "Gabarito",
+    grouping: { maxWords: 5, maxChars: 24 },
+    defaultStyle: { template: "aura", animation: "none", captionAnimation: "fade-in", wordAnimation: "none", emojiAnimation: "fade-in", fontFamily: "Gabarito", fontSize: 60, fontColor: "#FFFFFF", highlightColor: "#FFFFFF", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
+    spreadPx: 2,
+    renderWord: (args) => <AuraWord {...args} />,
+  },
+  {
+    id: "luxe",
+    label: "Luxe",
+    category: "effects",
+    font: "Instrument Serif",
+    grouping: { maxWords: 5, maxChars: 26 },
+    defaultStyle: { template: "luxe", animation: "none", captionAnimation: "none", wordAnimation: "none", emojiAnimation: "fade-in", fontFamily: "Instrument Serif", fontSize: 80, fontColor: "#FFFFFF", highlightColor: "#FFFFFF", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
+    renderWord: (args) => <LuxeWord {...args} />,
+  },
+  {
+    id: "champagne",
+    label: "Champagne",
+    category: "effects",
+    font: "Playfair Display",
+    grouping: { maxWords: 5, maxChars: 28 },
+    defaultStyle: { template: "champagne", animation: "none", captionAnimation: "fade-in", wordAnimation: "none", emojiAnimation: "fade-in", fontFamily: "Playfair Display", fontSize: 62, fontColor: "#FFF4DC", highlightColor: "#E9C46A", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
+    renderWord: (args) => <ChampagneWord {...args} />,
+  },
+  {
+    id: "arcade",
+    label: "Arcade",
+    category: "effects",
+    font: "Press Start 2P",
+    uppercase: true,
+    grouping: { maxWords: 4, maxChars: 20 },
+    defaultStyle: { template: "arcade", animation: "none", captionAnimation: "none", wordAnimation: "none", emojiAnimation: "pop-in", fontFamily: "Press Start 2P", fontSize: 40, fontColor: "#FFD23F", highlightColor: "#FFD23F", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
+    renderWord: (args) => <ArcadeWord {...args} />,
   },
 ];
 
