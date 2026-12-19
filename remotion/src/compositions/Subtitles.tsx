@@ -13,7 +13,7 @@ import type { SubtitleConfig, SubtitleStyle } from "../lib/types";
 import { groupCaptionsIntoBlocks, getActiveWordIndex } from "../lib/captions";
 import { dominantDir } from "../lib/rtl";
 import { getFontStack, captionFontFaces, BUNDLED_CAPTION_FONTS } from "../lib/fonts";
-import { getCaptionTemplate, resolveTemplateId, captionWordSpacing, wordGrowth, useWordPush } from "../lib/captionTemplates";
+import { getCaptionTemplate, resolveTemplateId, captionWordSpacing, wordGrowth, useWordPush, captionOutlineStyle } from "../lib/captionTemplates";
 import { Lottie, type LottieAnimationData } from "@remotion/lottie";
 import { animatedSlug, lottieUrl } from "../lib/animatedEmoji.ts";
 
@@ -722,7 +722,7 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
         justifyContent: "center",
         ...(POSITION_MAP[placePosition] ?? POSITION_MAP.bottom),
       };
-  const containerStyle = template.containerStyle?.(style) ?? {};
+  const containerStyle = { ...captionOutlineStyle(template, style), ...(template.containerStyle?.(style) ?? {}) };
   // Generic vertical stacking: lay the words out in a centered column. Templates
   // that draw their own stack (podcast's emphasis-aware layout) opt out and keep
   // the row-wrap container.

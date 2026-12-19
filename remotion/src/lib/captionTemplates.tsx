@@ -53,6 +53,12 @@ export interface CaptionTemplate {
    * because stacking a second entrance on top looks broken.
    */
   ownWordMotion?: boolean;
+  /**
+   * True when renderWord draws style.borderWidth itself (strokeShadow). Every
+   * other style gets the Outline setting from captionOutlineStyle() on the
+   * caption block, so the slider works on all styles.
+   */
+  ownOutline?: boolean;
   uppercase?: boolean;
   grouping?: GroupingOptions;
   /** Applied to the style when this template is picked in the panel. */
@@ -337,6 +343,7 @@ function classicTemplate(
     activeScale: animation === "pop" ? 1.2 : 1,
     settledScale: animation === "pop" ? 1.04 : 1,
     renderWord: (args) => <ClassicWord {...args} animation={animation} />,
+    ownOutline: true,
   };
 }
 
@@ -1116,6 +1123,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     activeScale: 1.2,
     settledScale: 1.16,
     renderWord: (args) => <HormoziWord {...args} />,
+    ownOutline: true,
   },
   {
     id: "tiktok-bounce",
@@ -1128,6 +1136,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     activeScale: 1.1,
     settledScale: 1,
     renderWord: (args) => <TikTokBounceWord {...args} />,
+    ownOutline: true,
   },
   {
     id: "typewriter",
@@ -1151,6 +1160,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     activeScale: 1.32,
     settledScale: 1.22,
     renderWord: (args) => <MrBeastWord {...args} />,
+    ownOutline: true,
   },
   {
     id: "dynamic-minimal",
@@ -1194,6 +1204,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     activeScale: 1.09,
     spreadPx: 8,
     renderWord: (args) => <Extrude3DWord {...args} />,
+    ownOutline: true,
   },
   {
     id: "whip-blur",
@@ -1204,6 +1215,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     grouping: { maxWords: 4, maxChars: 22 },
     defaultStyle: { template: "whip-blur", animation: "none", captionAnimation: "slide-up", wordAnimation: "none", emojiAnimation: "slide-up", fontFamily: "Outfit", fontSize: 66, fontColor: "#FFFFFF", highlightColor: "#FF4D6D", borderColor: "#111111", borderWidth: 2, bgColor: "#000000", bgOpacity: 0 },
     renderWord: (args) => <WhipBlurWord {...args} />,
+    ownOutline: true,
   },
   {
     id: "zoom-rush",
@@ -1218,6 +1230,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     settledScale: 1.06,
     growthCurve: (t, fps) => interpolate(zoomRushEase(t, fps), [0, 1], [ZOOM_RUSH_FROM, 1]) * 1.06 - 1,
     renderWord: (args) => <ZoomRushWord {...args} />,
+    ownOutline: true,
   },
   {
     id: "squash-pop",
@@ -1229,6 +1242,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     activeScale: 1.18,
     settledScale: 1,
     renderWord: (args) => <SquashPopWord {...args} />,
+    ownOutline: true,
   },
   {
     id: "chrome-shine",
@@ -1243,6 +1257,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     growthCurve: (t, fps) => 0.08 * (1 - spring({ frame: t, fps, config: { mass: 0.5, stiffness: 200, damping: 12 }, durationInFrames: 9 })),
     spreadPx: 1,
     renderWord: (args) => <ChromeShineWord {...args} />,
+    ownOutline: true,
   },
   {
     id: "apple",
@@ -1253,6 +1268,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     grouping: { maxWords: 4, maxChars: 26 },
     defaultStyle: { template: "apple", animation: "none", captionAnimation: "slide-up", wordAnimation: "none", emojiAnimation: "fade-in", fontFamily: "Inter", fontSize: 62, fontColor: "#FFFFFF", highlightColor: "#FFFFFF", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
     renderWord: (args) => <AppleWord {...args} />,
+    ownOutline: true,
   },
   {
     id: "glitch-rgb",
@@ -1274,6 +1290,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
       bgOpacity: 0,
     },
     renderWord: (args) => <GlitchWord {...args} />,
+    ownOutline: true,
   },
   {
     id: "matrix-decode",
@@ -1318,6 +1335,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     },
     activeScale: 1.14,
     renderWord: (args) => <ParticleWord {...args} />,
+    ownOutline: true,
   },
   {
     id: "highlight",
@@ -1473,6 +1491,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     grouping: { maxWords: 1, maxChars: 14 },
     defaultStyle: { template: "one-word", maxWords: 1, animation: "none", captionAnimation: "none", wordAnimation: "none", emojiAnimation: "pop-in", fontFamily: "Montserrat", fontSize: 112, fontColor: "#FFFFFF", highlightColor: "#FFE000", borderColor: "#000000", borderWidth: 6, bgColor: "#000000", bgOpacity: 0 },
     renderWord: (args) => <OneWordWord {...args} />,
+    ownOutline: true,
   },
   {
     id: "serif-mix",
@@ -1546,6 +1565,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     grouping: { maxWords: 1, maxChars: 14 },
     defaultStyle: { template: "yellow-pop", animation: "none", wordAnimation: "none", captionAnimation: "none", emojiAnimation: "pop-in", fontFamily: "Fredoka", fontWeight: 700, fontSize: 104, fontColor: "#FFFB00", highlightColor: "#FFFB00", borderWidth: 6, bgColor: "#000000", maxWords: 1, borderColor: "#000000", bgOpacity: 0 },
     renderWord: (args) => <OneWordWord {...args} />,
+    ownOutline: true,
   },
   {
     id: "bebas-accent",
@@ -1605,6 +1625,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     settledScale: 1.16,
     defaultStyle: { template: "red-line", animation: "none", wordAnimation: "none", captionAnimation: "pop-in", emojiAnimation: "pop-in", fontFamily: "Inter", fontWeight: 800, fontSize: 66, fontColor: "#FFFFFF", highlightColor: "#FF2A2A", borderWidth: 5, bgColor: "#000000", borderColor: "#000000", bgOpacity: 0 },
     renderWord: (args) => <HormoziWord {...args} />,
+    ownOutline: true,
   },
   {
     id: "hormozi-anton",
@@ -1617,6 +1638,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     settledScale: 1.16,
     defaultStyle: { template: "hormozi-anton", animation: "none", wordAnimation: "none", captionAnimation: "slide-up", emojiAnimation: "bounce-in", fontFamily: "Anton", fontWeight: 400, fontSize: 96, fontColor: "#FFC00B", highlightColor: "#FFFFFF", borderWidth: 4, bgColor: "#000000", borderColor: "#000000", bgOpacity: 0 },
     renderWord: (args) => <HormoziWord {...args} />,
+    ownOutline: true,
   },
   {
     id: "cream-box",
@@ -1706,4 +1728,20 @@ export function resolveTemplateId(style: SubtitleStyle): string {
 export function getCaptionTemplate(id: string): CaptionTemplate {
   const want = REMOVED_TEMPLATES[id] ?? id;
   return CAPTION_TEMPLATES.find((t) => t.id === want) ?? CAPTION_TEMPLATES[0];
+}
+
+/**
+ * Outline for styles that don't draw one themselves: a real text stroke set on
+ * the caption block (it inherits down to every word). paint-order keeps the
+ * stroke behind the letters, so the width is doubled to show the full amount.
+ * ponytail: styles with a transparent text fill (gradient, chrome) show the
+ * stroke as the letter edge, which reads fine but isn't the same as a halo.
+ */
+export function captionOutlineStyle(template: CaptionTemplate, style: SubtitleStyle): React.CSSProperties {
+  const w = style.borderWidth ?? 0;
+  if (template.ownOutline || w <= 0) return {};
+  return {
+    WebkitTextStroke: `${w * 2}px ${style.borderColor || "#000000"}`,
+    paintOrder: "stroke fill",
+  };
 }
