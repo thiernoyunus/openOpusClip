@@ -44,8 +44,15 @@ export interface CaptionTemplate {
   id: string;
   label: string;
   category: "classic" | "effects";
-  /** Overrides style.fontFamily (signature font for effect templates). */
+  /** The style's signature font. Picking the style sets style.fontFamily to
+   * it; the user can still change the font afterwards (style.fontFamily wins). */
   font?: string;
+  /**
+   * The style already animates each word in on its own (typing, blur-in,
+   * slam, bounce...). The "Word animation" setting is then ignored for it,
+   * because stacking a second entrance on top looks broken.
+   */
+  ownWordMotion?: boolean;
   uppercase?: boolean;
   grouping?: GroupingOptions;
   /** Applied to the style when this template is picked in the panel. */
@@ -1112,6 +1119,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
   },
   {
     id: "tiktok-bounce",
+    ownWordMotion: true,
     label: "TikTok Bounce",
     category: "effects",
     font: "Inter",
@@ -1123,6 +1131,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
   },
   {
     id: "typewriter",
+    ownWordMotion: true,
     label: "Typewriter",
     category: "effects",
     font: "Inter",
@@ -1155,6 +1164,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
   },
   {
     id: "podcast",
+    ownWordMotion: true,
     label: "Podcast",
     category: "effects",
     font: "Inter",
@@ -1187,6 +1197,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
   },
   {
     id: "whip-blur",
+    ownWordMotion: true,
     label: "Whip Blur",
     category: "effects",
     font: "Outfit",
@@ -1196,6 +1207,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
   },
   {
     id: "zoom-rush",
+    ownWordMotion: true,
     label: "Zoom Rush",
     category: "effects",
     font: "Anton",
@@ -1234,6 +1246,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
   },
   {
     id: "apple",
+    ownWordMotion: true,
     label: "Apple",
     category: "effects",
     font: "Inter",
@@ -1264,6 +1277,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
   },
   {
     id: "matrix-decode",
+    ownWordMotion: true,
     label: "Matrix",
     category: "effects",
     font: "Space Grotesk",
@@ -1375,6 +1389,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
   },
   {
     id: "kinetic-slam",
+    ownWordMotion: true,
     label: "Kinetic Slam",
     category: "effects",
     font: "Anton",
@@ -1385,6 +1400,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
   },
   {
     id: "clip-wipe",
+    ownWordMotion: true,
     label: "Clip Wipe",
     category: "effects",
     font: "Poppins",
@@ -1449,6 +1465,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
   },
   {
     id: "one-word",
+    ownWordMotion: true,
     label: "One Word",
     category: "effects",
     font: "Montserrat",
@@ -1459,6 +1476,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
   },
   {
     id: "serif-mix",
+    ownWordMotion: true,
     label: "Serif Mix",
     category: "effects",
     font: "Inter",
@@ -1491,6 +1509,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
   },
   {
     id: "luxe",
+    ownWordMotion: true,
     label: "Luxe",
     category: "effects",
     font: "Instrument Serif",
@@ -1509,6 +1528,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
   },
   {
     id: "arcade",
+    ownWordMotion: true,
     label: "Arcade",
     category: "effects",
     font: "Press Start 2P",
@@ -1519,6 +1539,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
   },
   {
     id: "yellow-pop",
+    ownWordMotion: true,
     label: "Yellow Pop",
     category: "effects",
     font: "Fredoka",
@@ -1537,6 +1558,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
   },
   {
     id: "soft-serif",
+    ownWordMotion: true,
     label: "Soft Serif",
     category: "effects",
     font: "Playfair Display",
@@ -1555,6 +1577,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
   },
   {
     id: "vintage",
+    ownWordMotion: true,
     label: "Vintage",
     category: "effects",
     font: "IM Fell English",
@@ -1597,6 +1620,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
   },
   {
     id: "cream-box",
+    ownWordMotion: true,
     label: "Cream Box",
     category: "effects",
     font: "Inter",

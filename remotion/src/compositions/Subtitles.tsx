@@ -664,7 +664,9 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
   const { style, position } = config;
 
   const template = getCaptionTemplate(resolveTemplateId(style));
-  const fontStack = getFontStack(template.font ?? style.fontFamily);
+  // The user's font choice wins; the template's font is only the fallback
+  // (picking a style already sets style.fontFamily to its signature font).
+  const fontStack = getFontStack(style.fontFamily ?? template.font);
   const uppercase = style.uppercase ?? template.uppercase ?? false;
 
   const currentTimeMs = block.startMs + (frame / fps) * 1000;
@@ -730,7 +732,9 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
   // word. Inline emojis stay baked into the word text below. "none" → no emojis.
   const emojiPlacement = style.emojiPlacement ?? "above-word";
   const emojiAnimation = style.emojiAnimation ?? "pop-in";
-  const wordAnimation = style.wordAnimation ?? "none";
+  // Styles that animate their own words skip the extra word animation, so the
+  // two entrances don't stack on top of each other.
+  const wordAnimation = template.ownWordMotion ? "none" : style.wordAnimation ?? "none";
   // Animated is chosen per emoji in the picker, so each one carries its own
   // flag. Anything Google has no artwork for stays the plain character.
   // A phrase emoji is carried by every word of its phrase but shows once per

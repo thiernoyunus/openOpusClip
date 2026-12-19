@@ -455,7 +455,6 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
 
     const currentId = subs ? resolveTemplateId(subs.style) : null;
     const currentTpl = subs ? getCaptionTemplate(currentId) : null;
-    const fontLocked = !!(currentTpl && currentTpl.font);
 
     const saveDefault = () => {
         saveDefaultCaptionStyle(subs.position, subs.style);
@@ -501,7 +500,6 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                             <span className="block text-[11px] text-muted mb-1.5">Font</span>
                             <select
                                 value={st.fontFamily}
-                                disabled={fontLocked}
                                 onChange={(e) => setStyle({ fontFamily: e.target.value })}
                                 className="w-full bg-surface2 border border-edge rounded-lg px-2 py-1.5 text-xs text-fg focus:outline-none focus:border-white/30 [color-scheme:dark] disabled:opacity-50"
                             >
@@ -523,9 +521,6 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                             </select>
                         </div>
                     </div>
-                    {fontLocked && (
-                        <p className="text-[10px] text-zinc-500 -mt-2">This effect uses its own font ({currentTpl.font}).</p>
-                    )}
 
                     {/* Uppercase */}
                     <div>
@@ -665,7 +660,9 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                         <div>
                             <span className="block text-[11px] text-muted mb-1.5">Word animation</span>
                             <select
-                                value={st.wordAnimation ?? 'none'}
+                                value={currentTpl.ownWordMotion ? 'none' : st.wordAnimation ?? 'none'}
+                                disabled={currentTpl.ownWordMotion === true}
+                                title={currentTpl.ownWordMotion ? 'This style animates its own words' : undefined}
                                 onChange={(e) => setStyle({ wordAnimation: e.target.value })}
                                 className="w-full bg-surface2 border border-edge rounded-lg px-2 py-1.5 text-xs text-fg focus:outline-none focus:border-white/30 [color-scheme:dark]"
                             >
