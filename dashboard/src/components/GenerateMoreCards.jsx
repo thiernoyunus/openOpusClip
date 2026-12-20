@@ -1,4 +1,3 @@
-import React from 'react';
 import { CopyPlus, Scissors } from 'lucide-react';
 
 // A "+" tile that lives at the end of the clip grid and triggers a

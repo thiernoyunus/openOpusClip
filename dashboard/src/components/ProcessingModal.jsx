@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { X, ArrowDown, Check, ChevronRight, Loader2, RotateCcw, Youtube } from 'lucide-react';
 import { stagesFromLogs, friendlyFailureFromLogs } from '../lib/projectHistory';
 
@@ -31,7 +31,6 @@ const RETRY_COPY = {
 export default function ProcessingModal({
   open,
   onClose,
-  title: _title,
   logs = [],
   status,
   phase,

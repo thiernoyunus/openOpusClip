@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { EDITOR_FPS } from './EditorCanvas';
 import { buildFillKeyframes } from './useEditorState';
 import { outputToSource, clipAtOutputFrame } from '@remotion-src/lib/edl';

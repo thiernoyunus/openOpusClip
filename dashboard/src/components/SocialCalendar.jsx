@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { Calendar, ChevronLeft, ChevronRight, RotateCcw, Loader2, X, Trash2, Clock, ExternalLink, Instagram, Youtube, Video, Globe, AlertCircle, Eye, Heart, MessageCircle, Share2, TrendingUp, Users } from 'lucide-react';
 import { getApiUrl } from '../config';
 

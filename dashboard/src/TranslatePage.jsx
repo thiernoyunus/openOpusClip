@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Youtube, Upload, FileVideo, X, Languages, KeyRound, Trash2, AlertTriangle } from 'lucide-react';
 import ProcessingModal from './components/ProcessingModal';
 import ProjectThumb from './components/ProjectThumb';
@@ -513,7 +513,6 @@ export default function TranslatePage({ onGoToSettings }) {
       <ProcessingModal
         open={showModal}
         onClose={() => setShowModal(false)}
-        title="Translate"
         logs={logs}
         status={status}
         phase={phaseFromLogs(logs)}

@@ -616,19 +616,6 @@ export function tracksInClip(framing, clip) {
 /** Panels per layout — keep in sync with ReframedVideo.tsx panelsForLayout. */
 export const LAYOUT_PANELS = { fill: 1, fit: 1, split: 2, three: 3, four: 4, screenshare: 1, gameplay: 1 };
 
-/**
- * Absolute panel indices that hold a tracked face (the rest are content/screen
- * capture panels). Must match panelsForLayout in ReframedVideo.tsx.
- */
-export const FACE_PANEL_INDICES = {
-    fill: [0],
-    fit: [],
-    split: [0, 1],
-    three: [0, 1, 2],
-    four: [0, 1, 2, 3],
-    screenshare: [1], // panel 0 = screen, panel 1 = speaker
-    gameplay: [0], // panel 0 = speaker, panel 1 = gameplay
-};
 
 /**
  * Regenerate fill-layout camera keyframes by following one face track through
@@ -826,24 +813,4 @@ export function loadDefaultCaptionStyle() {
 export function defaultSubtitleConfig(captions) {
     const { position, style } = loadDefaultCaptionStyle();
     return { captions, position, style };
-}
-
-// Caption styles are now defined as templates in
-// remotion/src/lib/captionTemplates.tsx (CAPTION_TEMPLATES) and
-// surfaced by CaptionsPanel — the old CAPTION_PRESETS list lived here.
-
-/** Center crop with a given pixel aspect, in normalized coords. */
-export function centerCropRect(panelAspect, srcW, srcH) {
-    let cropHpx = srcH;
-    let cropWpx = cropHpx * panelAspect;
-    if (cropWpx > srcW) {
-        cropWpx = srcW;
-        cropHpx = cropWpx / panelAspect;
-    }
-    return {
-        x: (srcW - cropWpx) / 2 / srcW,
-        y: (srcH - cropHpx) / 2 / srcH,
-        w: cropWpx / srcW,
-        h: cropHpx / srcH,
-    };
 }

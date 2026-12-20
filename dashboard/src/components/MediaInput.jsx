@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Youtube, Upload, FileVideo, X, Scissors, Captions, ChevronLeft, ChevronRight, Ban } from 'lucide-react';
 import { getApiUrl } from '../config';
 import { CAPTION_TEMPLATES } from '@remotion-src/lib/captionTemplates';

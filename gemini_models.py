@@ -14,10 +14,6 @@ GEMINI_MODELS = (
     "gemini-3.1-flash-lite",
 )
 
-# Image generation is a separate Gemini capability; the text model picker
-# cannot be used for it because the selected Flash models return text only.
-GEMINI_IMAGE_MODEL = "gemini-3.1-flash-image"
-
 # Standard paid-tier USD rates per 1M tokens. Each entry is an effective-date
 # schedule of (input price, output price); Free Tier requests can still cost $0.
 GEMINI_PRICING = {

@@ -1,6 +1,4 @@
 // Which AI answers the text prompts (clip finding, trailer, captions, b-roll).
-// Gemini keeps its own storage ('gemini_key' / 'gemini_model') because
-// thumbnails always use it; other providers live in one encrypted blob.
 import { encrypt, decrypt } from './secretBox';
 import { GEMINI_MODEL_STORAGE_KEY, getStoredGeminiModel } from './geminiModels';
 

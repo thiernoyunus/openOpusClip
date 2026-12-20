@@ -6,14 +6,13 @@
 
 ## Navigation / tools (current left rail → target)
 
-Current tabs: Dashboard (Clip Generator), AI Shorts, AI Agent, UGC Gallery, YouTube Studio, [Gallery—disabled], Settings.
+Current tabs: Dashboard (Clip Generator), AI Shorts, AI Agent, UGC Gallery, [Gallery—disabled], Settings.
 
 | Tool | Decision |
 |------|----------|
 | **Clip Generator** ("Create Viral Shorts", `dashboard`) | KEEP — primary tool |
 | **AI Shorts** (UGC, `saasshorts`) | KEEP |
 | **AI Agent** (`ai-agent`, Bot) | KEEP & restyle |
-| **YouTube Studio** (`thumbnails`) | KEEP |
 | **UGC Gallery** (`ugc-gallery`) | **REMOVE from nav** — hide only (leave component code in place, reversible) |
 | **Gallery** (`gallery`) | already disabled — leave disabled |
 | **Settings** | KEEP — Gemini + all API keys (fal.ai, ElevenLabs, Upload-Post) |
@@ -22,7 +21,7 @@ Current tabs: Dashboard (Clip Generator), AI Shorts, AI Agent, UGC Gallery, YouT
 
 ## Homepage layout (adopt Opus structure)
 - Compact **submit card** (center) → **feature-shortcut row** → **projects grid** below. Removes the current empty giant-hero.
-- Feature-shortcut row = **our 3 tools** (Create Viral Shorts · AI Shorts · YouTube Studio), NOT Opus's 10 shortcuts.
+- Feature-shortcut row = **our 2 tools** (Create Viral Shorts · AI Shorts), NOT Opus's 10 shortcuts.
 
 ## Submit card (keep + adapt, ref #1)
 - KEEP (non-negotiable): **YouTube link drop + Upload**.
@@ -50,4 +49,4 @@ Current tabs: Dashboard (Clip Generator), AI Shorts, AI Agent, UGC Gallery, YouT
 3. **Homepage** (submit card + 3-tool shortcut row + projects grid) — first POC for approval.
 4. Upload-progress + processing modal + card progress overlay (logs UX).
 5. Results/clip view restyle (keep features).
-6. AI Shorts / AI Agent / YouTube Studio / Settings restyle.
+6. AI Shorts / AI Agent / Settings restyle.

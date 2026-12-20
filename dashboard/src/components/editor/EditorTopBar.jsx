@@ -1,4 +1,3 @@
-import React from 'react';
 import { ArrowLeft, Save, Loader2, Undo2, Redo2 } from 'lucide-react';
 
 /**

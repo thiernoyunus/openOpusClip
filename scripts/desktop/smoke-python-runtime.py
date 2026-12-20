@@ -44,7 +44,6 @@ import scenedetect
 import boto3
 import httpx
 import keyring
-import mcp
 from google import genai
 from dotenv import load_dotenv
 from pydantic import BaseModel
@@ -59,7 +58,6 @@ from faster_whisper.vad import get_vad_model
 import app
 import editor
 import main
-import thumbnail
 import transcription_worker
 import transcription
 import ffmpeg_utils

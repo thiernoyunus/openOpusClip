@@ -1,6 +1,6 @@
-import React, { useRef, useState, useCallback, useEffect } from 'react';
+import { useRef, useState, useCallback, useEffect } from 'react';
 import { X } from 'lucide-react';
-import { centerCropRect } from './useEditorState';
+import { centerCrop } from '@remotion-src/lib/reframe';
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
@@ -34,7 +34,7 @@ export default function ManualCropModal({
     const containerRef = useRef(null);
     const dragRef = useRef(null); // {mode: 'move'|'resize', startX, startY, startCrop}
     const [crop, setCrop] = useState(
-        initialCrop || segment.manualCrop || centerCropRect(outputAspect, source.width, source.height)
+        initialCrop || segment.manualCrop || centerCrop(outputAspect, source.width, source.height)
     );
 
     const srcAspect = source.width / source.height;

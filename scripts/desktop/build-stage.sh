@@ -8,7 +8,6 @@
 #
 # Staged layout (all consumed by scripts/desktop/verify-stage.sh):
 #   desktop-stage/
-#     dashboard/                 built Vite dashboard (copy of dashboard/dist)
 #     backend/                   Python runtime source (app.py, main.py, ...)
 #       dashboard/dist/          copy of the built dashboard (app.py mounts this)
 #     render-service/dist/       compiled TS renderer (node dist/server.js)
@@ -185,8 +184,6 @@ cd "${REPO_ROOT}/dashboard"
 # the shell or dashboard/.env can't get baked into the packaged dashboard.
 VITE_API_URL= npm run build
 rm -rf "${STAGE}/dashboard"
-cp -R "${REPO_ROOT}/dashboard/dist" "${STAGE}/dashboard"
-info "dashboard -> ${STAGE}/dashboard"
 
 # --- b. Renderer code + prebuilt Remotion bundle -----------------------------
 log "b. Building renderer (tsc) + prebuilding Remotion bundle"
@@ -257,7 +254,7 @@ if [[ ! -f "${PY_CACHED}" ]]; then
 fi
 verify_sha256 "${PY_CACHED}" "${PY_SHA256}"
 
-if [[ ! -x "${STAGE}/python/bin/python3" ]]; then
+if [[ ! -x "${STAGE}/python/bin/python3" || -d "${STAGE}/python/lib/python3.11/site-packages/mcp" ]]; then
   info "extracting Python ..."
   rm -rf "${STAGE}/python"
   # Tarball extracts to a top-level "python/" dir.
@@ -272,12 +269,12 @@ _py_macho="x86_64"; [[ "${TARGET_ARCH}" == "arm64" ]] && _py_macho="arm64"
 file "${STAGE}/python/bin/python3.11" 2>/dev/null | grep -q "${_py_macho}" \
   || die "staged python is not ${_py_macho}: $(file "${STAGE}/python/bin/python3.11" 2>/dev/null)"
 
-info "pip install -r requirements.txt (all Python runtime dependencies; may be slow) ..."
+info "pip install -r requirements-runtime.txt (all Python runtime dependencies; may be slow) ..."
 "${EMULATE[@]}" "${PYBIN}" -m pip install --upgrade pip >/dev/null
 # --only-binary=:all: is deliberate on the Intel stage: a source build here would
 # silently pull in a native toolchain (Rust + OpenSSL) and could produce an
 # arm64-tainted artifact. Failing loudly on a missing wheel is safer.
-PIP_ARGS=(-r "${REPO_ROOT}/requirements.txt")
+PIP_ARGS=(-r "${REPO_ROOT}/requirements-runtime.txt")
 if [[ "${TARGET_ARCH}" == "x64" ]]; then
   PIP_ARGS+=(--constraint "${SCRIPT_DIR}/constraints-macos-x64.txt" --only-binary=:all:)
   info "using macOS x64 pip constraints (see scripts/desktop/constraints-macos-x64.txt)"
@@ -335,13 +332,13 @@ rm -rf "${BACKEND}"
 mkdir -p "${BACKEND}"
 # Exact set of local modules the app imports (grep-verified in app.py/main.py/etc.).
 for f in app.py main.py editor.py gemini_models.py llm.py chatgpt_auth.py translate.py \
-         transcription.py transcription_worker.py thumbnail.py s3_uploader.py ffmpeg_utils.py requirements.txt; do
+         transcription.py transcription_worker.py s3_uploader.py ffmpeg_utils.py requirements-runtime.txt; do
   cp "${REPO_ROOT}/${f}" "${BACKEND}/${f}"
 done
 # app.py mounts <module dir>/dashboard/dist as the SPA root.
-rm -rf "${BACKEND}/dashboard"
 mkdir -p "${BACKEND}/dashboard"
-cp -R "${STAGE}/dashboard" "${BACKEND}/dashboard/dist"
+cp -R "${REPO_ROOT}/dashboard/dist" "${BACKEND}/dashboard/dist"
+rm -rf "${BACKEND}/dashboard/dist/dev-fixtures"
 info "backend -> ${BACKEND} (modules + dashboard/dist)"
 
 # --- f. Static ffmpeg + ffprobe ----------------------------------------------
@@ -437,7 +434,7 @@ info "chrome-headless-shell -> ${STAGED_SHELL_BIN}"
 
 # --- h. Size report ----------------------------------------------------------
 log "h. Stage size report"
-for d in dashboard backend render-service remotion-bundle python bin chrome-headless-shell; do
+for d in backend render-service remotion-bundle python bin chrome-headless-shell; do
   if [[ -e "${STAGE}/${d}" ]]; then
     printf '    %-22s %s\n' "${d}" "$(du -sh "${STAGE}/${d}" | awk '{print $1}')"
   fi

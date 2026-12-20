@@ -167,7 +167,7 @@ fi
 
 # --- Best-effort real render smoke ------------------------------------------
 log "Render smoke (best-effort)"
-FIXTURE="${STAGE}/dashboard/dev-fixtures/test-source.mp4"
+FIXTURE="${REPO_ROOT}/dashboard/public/dev-fixtures/test-source.mp4"
 if [[ -f "${FIXTURE}" ]] && curl -fsS -o /dev/null "http://127.0.0.1:${RENDER_PORT}/health" 2>/dev/null; then
   SMOKE_JOB="smoke"
   mkdir -p "${OUT_DIR}/${SMOKE_JOB}"

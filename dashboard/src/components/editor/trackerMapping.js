@@ -139,15 +139,6 @@ export function sourceToCanvas(framing, segment, srcFrame, src) {
 }
 
 /**
- * Normalized panel rects (0..1 over the output canvas) for a layout — the exact
- * tile geometry the composition renders. Used by the per-tile crop overlay to
- * hit-test clicks and draw the selection outline.
- */
-export function panelRects(layout, framing) {
-    return panelGeometry(layout, framing);
-}
-
-/**
  * The crop currently filling the whole canvas for a single-tile clip: the
  * manual crop if set, else the tracked camera, else a centered crop. The
  * starting rect for the crop modal on fill/fit clips.

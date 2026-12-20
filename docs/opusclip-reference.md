@@ -15,7 +15,7 @@ Opus is two distinct products under one brand:
 | **OpusClip** | Turns existing **long-form video** into many short, vertical, captioned, social-ready clips. Repurposing/editing engine. | **Clip Generator** |
 | **Agent Opus** | Creates **brand-new video from scratch** (script/audio/article/assets → fully produced video with AI visuals or AI UGC avatars). Generation engine. | **AI Shorts (UGC)** |
 
-They are deliberately separate: OpusClip = *fragment & edit existing footage*; Agent Opus = *generate net-new footage*. OpenShorts already attempts to cover **both** sides plus a YouTube Studio.
+They are deliberately separate: OpusClip = *fragment & edit existing footage*; Agent Opus = *generate net-new footage*. OpenShorts already attempts to cover **both** sides.
 
 The core OpusClip promise: **paste a link → get a stack of ranked, captioned, reframed 9:16 clips → edit → schedule/post → export.**
 
@@ -280,7 +280,7 @@ REST API (Pro Beta / Business). API key from dashboard. **1 credit = 1 minute** 
 
 ## 15. Gap Analysis — OpenShorts today vs OpusClip
 
-**OpenShorts already has** (per CLAUDE.md): YouTube/local ingest, faster-whisper transcription, PySceneDetect, Gemini moment detection, FFmpeg extraction, dual-mode vertical reframing (TRACK MediaPipe+YOLO / GENERAL blurred-bg), subtitles, hook overlay, ElevenLabs dubbing, S3 backup, Upload-Post social posting, AI Shorts (UGC), YouTube Studio.
+**OpenShorts already has** (per CLAUDE.md): YouTube/local ingest, faster-whisper transcription, PySceneDetect, Gemini moment detection, FFmpeg extraction, dual-mode vertical reframing (TRACK MediaPipe+YOLO / GENERAL blurred-bg), subtitles, hook overlay, ElevenLabs dubbing, S3 backup, Upload-Post social posting, AI Shorts (UGC).
 
 ### Biggest missing pieces (ranked by product impact)
 
