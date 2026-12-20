@@ -9,7 +9,7 @@
     "build": "tsc --noEmit"
   },
   "dependencies": {
-    "@remotion/cli": "4.0.518",
+    "@remotion/cli": "4.0.550",
     "@remotion/lottie": "4.0.518",
     "@remotion/media": "4.0.518",
     "react": "^18.2.0",
