@@ -261,8 +261,6 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
     const customPlaced = subs && typeof subs.x === 'number' && typeof subs.y === 'number';
     const [savedDefault, setSavedDefault] = useState(false);
     const [customizing, setCustomizing] = useState(false);
-    // Submagic-style split: Basic = the few things most people change.
-    const [customTab, setCustomTab] = useState('basic');
     const [enhancing, setEnhancing] = useState(false);
     const [enhanceError, setEnhanceError] = useState(null);
 
@@ -494,16 +492,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                     </button>
                     <h3 className="text-[11px] font-semibold text-fg truncate uppercase tracking-wide">Customize {currentTpl.label}</h3>
                 </div>
-                <div className="mb-3">
-                    <Seg
-                        options={[{ value: 'basic', label: 'Basic' }, { value: 'advanced', label: 'Advanced' }]}
-                        value={customTab}
-                        onChange={setCustomTab}
-                    />
-                </div>
-
                 <div className="space-y-3">
-                    {customTab === 'basic' && (<>
                     {/* Font + weight */}
                     <div className="grid grid-cols-2 gap-2">
                         <div>
@@ -567,9 +556,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
 
                     {/* Caption placement (scope + position) */}
                     {placementSection}
-                    </>)}
 
-                    {customTab === 'advanced' && (<>
                     {/* Stroke / outline */}
                     <div>
                         <span className="block text-[11px] text-muted mb-1.5">
@@ -786,8 +773,6 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                             </div>
                         )}
                     </div>
-
-                    </>)}
 
                     {SaveDefaultButton}
                 </div>
