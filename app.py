@@ -1410,6 +1410,10 @@ async def delete_job(job_id: str):
     # Blocking waits (up to ~10s worst case) go to a thread so the event loop
     # keeps serving other requests.
     cancelled = await asyncio.to_thread(kill_job_process, job_id)
+    # `missing`: there was no folder to delete (e.g. it was deleted in Finder /
+    # Explorer). The app then asks before dropping the card, since a missing
+    # folder can also mean the server is looking in the wrong place.
+    missing = not os.path.lexists(job_path)
     removed = os.path.isdir(job_path)
     if removed:
         shutil.rmtree(job_path, ignore_errors=True)
@@ -1419,7 +1423,7 @@ async def delete_job(job_id: str):
         saas_jobs.pop(job_id, None)
     except NameError:
         pass
-    return {"success": True, "removed": removed, "cancelled": cancelled}
+    return {"success": True, "removed": removed, "missing": missing, "cancelled": cancelled}
 
 def _clip_file_names(output_dir: str, base_name: str, clip_number: int, clip: dict) -> list:
     """Every file in a job folder that belongs to one clip: the clip itself, its

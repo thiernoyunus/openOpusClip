@@ -64,3 +64,28 @@ test('a confirmed deletion removes only the requested card and keeps concurrent 
   assert.deepEqual(await deleting, [newProject, projects[1]]);
   assert.deepEqual(getProjects(), [newProject, projects[1]]);
 });
+
+test('a folder already deleted outside the app drops the card only after the person agrees', async () => {
+  globalThis.fetch = async () => Response.json({ success: true, removed: false, missing: true, cancelled: false });
+  const saved = localStorage.getItem(key);
+
+  // No onMissing handler: same as before, the card is kept.
+  await assert.rejects(deleteProject((path) => path, 'trailer-1'));
+  assert.equal(localStorage.getItem(key), saved);
+
+  // The person says no: nothing changes and no error is shown.
+  assert.equal(await deleteProject((path) => path, 'trailer-1', { onMissing: () => false }), null);
+  assert.equal(localStorage.getItem(key), saved);
+
+  // The person says yes: only that card goes.
+  assert.deepEqual(await deleteProject((path) => path, 'trailer-1', { onMissing: () => true }), [projects[0]]);
+  assert.deepEqual(getProjects(), [projects[0]]);
+});
+
+test('a folder that exists but could not be removed is never treated as missing', async () => {
+  globalThis.fetch = async () => Response.json({ success: true, removed: false, missing: false });
+  let asked = false;
+  await assert.rejects(deleteProject((path) => path, 'clip-1', { onMissing: () => { asked = true; return true; } }));
+  assert.equal(asked, false);
+  assert.deepEqual(getProjects(), projects);
+});
