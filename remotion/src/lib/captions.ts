@@ -204,10 +204,14 @@ export function groupCaptionsIntoBlocks(
  * evenly over their subtitle, so pauses between them mean nothing.
  */
 function groupByCue(captions: CaptionWord[], opts: Required<GroupingOptions>): CaptionBlock[] {
+  // A run is one subtitle in one place on the timeline: the same cue in a
+  // duplicated segment (another occurrence) starts a new block.
   const runs: CaptionWord[][] = [];
-  let key: number | undefined;
+  let cue: number | undefined;
+  let key: string | undefined;
   for (const w of captions) {
-    const k = w.cue ?? key;
+    cue = w.cue ?? cue;
+    const k = `${w.occurrence ?? 0}:${cue}`;
     if (!runs.length || k !== key) runs.push([]);
     runs[runs.length - 1].push(w);
     key = k;

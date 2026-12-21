@@ -344,7 +344,7 @@ export const remapCaptions = (
     return { w, startSrc, endSrc, midSrc: (startSrc + endSrc) / 2 };
   });
   const out: CaptionWord[] = [];
-  for (const p of placedClips(framing, fps)) {
+  placedClips(framing, fps).forEach((p, occurrence) => {
     const toOut = (s: number) =>
       p.outStart +
       Math.round(
@@ -364,8 +364,9 @@ export const remapCaptions = (
         // Carry the owning clip's caption placement (transient) so the renderer
         // positions this word's block per-clip; undefined → global position.
         placement: p.clip.captionPlacement,
+        occurrence,
       });
     }
-  }
+  });
   return out;
 };

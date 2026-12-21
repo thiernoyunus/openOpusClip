@@ -50,6 +50,12 @@ export interface CaptionWord {
    */
   cue?: number;
   /**
+   * RENDER-INTERNAL (transient): which placed clip on the output timeline
+   * emitted this word, set by remapCaptions. A duplicated segment repeats its
+   * words with the same `cue`; this keeps each copy its own subtitle.
+   */
+  occurrence?: number;
+  /**
    * RENDER-INTERNAL (transient): the owning clip's caption placement, attached by
    * remapCaptions so the renderer can position this word's block per-clip. NOT
    * persisted and NOT in the zod schema — never set on stored caption data.
