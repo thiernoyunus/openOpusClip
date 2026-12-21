@@ -1078,6 +1078,7 @@ async def process_endpoint(
     source_language: Optional[str] = Form("auto"),
     target_language: Optional[str] = Form("English"),
     translate_notes: Optional[str] = Form(None),
+    translate_clips: Optional[str] = Form(None),
 ):
     """Validate a media job request and enqueue its isolated worker process."""
     ai = _request_ai(request)
@@ -1105,6 +1106,7 @@ async def process_endpoint(
         source_language = body.get("source_language", source_language)
         target_language = body.get("target_language", target_language)
         translate_notes = body.get("translate_notes", translate_notes)
+        translate_clips = body.get("translate_clips", translate_clips)
 
     skip_flag = str(skip_analysis).lower() in ("1", "true", "yes")
     # Keep in sync with main.ASPECT_PRESETS. Intentionally NOT importing main here:
@@ -1124,6 +1126,9 @@ async def process_endpoint(
         trailer_pace = "standard"
 
     smart_placement_flag = str(smart_placement).lower() in ("1", "true", "yes", "on")
+    # Clip generator: translate each clip's captions (moments are still found
+    # on the original speech).
+    translate_clips_flag = mode == "normal" and str(translate_clips).lower() in ("1", "true", "yes", "on")
 
     # Cast first: a JSON body may send a non-string (int/bool) for the engine.
     transcription_engine = str(transcription_engine or "whisper").strip().lower()
@@ -1229,6 +1234,12 @@ async def process_endpoint(
             cmd.extend(["--translate-notes", str(translate_notes).strip()[:2000]])
         # The editor plays and exports from original.mp4, so always keep it.
         env["OPENSHORTS_KEEP_ORIGINAL"] = "1"
+    elif translate_clips_flag:
+        cmd.append("--translate-clips")
+        cmd.extend(["--source-language", _language_arg(source_language, "auto")])
+        cmd.extend(["--target-language", _language_arg(target_language, "English")])
+        if translate_notes and str(translate_notes).strip():
+            cmd.extend(["--translate-notes", str(translate_notes).strip()[:2000]])
     cmd.extend(["-o", job_output_dir])
 
     print(f"[attestation] job={job_id} ip={attestation['ip']} source={attestation['source']} ack=true")
@@ -1693,6 +1704,12 @@ def _more_clips_worker(job_id: str, count, ai: "llm.LLMSettings"):
         ]
         if count:
             cmd += ["--num-clips", str(count)]
+        # A project made with translated captions gets translated new clips too.
+        tr = meta.get("translate_clips") or {}
+        if tr.get("target_language"):
+            cmd += ["--translate-clips",
+                    "--source-language", _language_arg(tr.get("source_language"), "auto"),
+                    "--target-language", _language_arg(tr.get("target_language"), "English")]
         env = os.environ.copy()
         llm.settings_to_env(ai, env)
 

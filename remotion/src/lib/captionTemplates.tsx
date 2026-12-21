@@ -861,6 +861,14 @@ const MinimalWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, wor
   return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: isActive ? 800 : 600, display: "inline-block", transform: `scale(${scale})`, color: isActive ? style.highlightColor : style.fontColor, textShadow: "0 2px 8px rgba(0,0,0,0.45)" }}>{word}</span>;
 };
 
+// subtitle — TV / Netflix-style subtitles: the whole line at once, plain white
+// with a thin black edge, nothing lights up. Made for translated clips, where
+// the words on screen aren't the words being spoken, so there is nothing to
+// time a highlight to. Up to two lines of ~42 characters (translate.py rules).
+const SubtitleWord: React.FC<WordRenderArgs> = ({ word, style, fontStack, uppercase }) => (
+  <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 600, display: "inline-block", color: style.fontColor, textTransform: uppercase ? "uppercase" : "none", textShadow: "0 2px 6px rgba(0,0,0,0.6)" }}>{word}</span>
+);
+
 // podcast — minimal viral podcast edit (SF-Pro-style): the key word is big and
 // bold, the rest small; every word fades + slides up into place as it's spoken,
 // over a duplicated drop shadow. Reverse-engineered from the "minimal text
@@ -1170,6 +1178,18 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     defaultStyle: { template: "dynamic-minimal", animation: "none", captionAnimation: "fade-in", wordAnimation: "none", emojiAnimation: "scale", fontFamily: "Inter", fontSize: 60, fontColor: "#FFFFFF", highlightColor: "#FFFFFF", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0 },
     activeScale: 1.07,
     renderWord: (args) => <MinimalWord {...args} />,
+  },
+  {
+    id: "subtitle",
+    ownWordMotion: true,
+    label: "Subtitle",
+    category: "classic",
+    font: "Inter",
+    // A translated subtitle (2 lines x 42 chars) stays one block.
+    grouping: { maxWords: 24, maxChars: 90, maxDurationMs: 7000 },
+    // main.py SUBTITLE_STYLE must match this.
+    defaultStyle: { template: "subtitle", animation: "none", captionAnimation: "none", wordAnimation: "none", fontFamily: "Inter", fontSize: 46, fontWeight: 600, fontColor: "#FFFFFF", highlightColor: "#FFFFFF", borderColor: "#000000", borderWidth: 2, bgColor: "#000000", bgOpacity: 0, punctuation: true },
+    renderWord: (args) => <SubtitleWord {...args} />,
   },
   {
     id: "podcast",

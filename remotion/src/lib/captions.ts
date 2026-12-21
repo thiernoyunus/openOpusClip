@@ -108,6 +108,8 @@ export function groupCaptionsIntoBlocks(
   if (opts.maxWords <= 0) opts.maxWords = 1;
   if (captions.length === 0) return [];
 
+  if (captions.some((w) => w.cue !== undefined)) return groupByCue(captions, opts);
+
   const base = dominantKey(captions);
   const isForeign = markForeignPhrases(captions, base);
 
@@ -191,6 +193,40 @@ export function groupCaptionsIntoBlocks(
   }
 
   flush();
+  return blocks;
+}
+
+/**
+ * Translated captions: one block per subtitle (cue). A subtitle longer than the
+ * style's word / character ceiling is split into balanced pieces (5 words →
+ * [3][2]), so a big-word style still fits, but a subtitle never shares a block
+ * with the next one. Speech timing isn't used: the words' times are spread
+ * evenly over their subtitle, so pauses between them mean nothing.
+ */
+function groupByCue(captions: CaptionWord[], opts: Required<GroupingOptions>): CaptionBlock[] {
+  const runs: CaptionWord[][] = [];
+  let key: number | undefined;
+  for (const w of captions) {
+    const k = w.cue ?? key;
+    if (!runs.length || k !== key) runs.push([]);
+    runs[runs.length - 1].push(w);
+    key = k;
+  }
+  const blocks: CaptionBlock[] = [];
+  for (const run of runs) {
+    const chars = run.reduce((n, w) => n + w.text.length + 1, 0);
+    const n = Math.max(1, Math.ceil(run.length / opts.maxWords), Math.ceil(chars / opts.maxChars));
+    const size = Math.ceil(run.length / Math.min(n, run.length));
+    for (let s = 0; s < run.length; s += size) {
+      const words = run.slice(s, s + size);
+      blocks.push({
+        words,
+        startMs: words[0].startMs,
+        endMs: words[words.length - 1].endMs,
+        text: words.map((w) => w.text).join(" "),
+      });
+    }
+  }
   return blocks;
 }
 

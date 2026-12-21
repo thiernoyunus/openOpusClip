@@ -533,6 +533,62 @@ def run(transcript, output_dir, video_title, duration, client, model, source_lan
     return data
 
 
+# --- Clip generator (main.py --translate-clips) ---------------------------------
+#
+# The clip generator finds moments on the ORIGINAL transcript, then each clip's
+# speech is translated with the same subtitle rules as the Translate tab. The
+# speaker says foreign words, so there is no moment a translated word is
+# spoken: captions are shown a whole subtitle at a time (one "cue"), and each
+# word gets an even share of its subtitle's time so the editor can still list,
+# edit and style them like normal caption words.
+
+def clip_transcript(transcript, start, end):
+    """The words spoken inside [start, end), as a transcript, times kept absolute."""
+    words = [
+        w for seg in transcript.get("segments", []) or []
+        for w in seg.get("words", []) or []
+        if w.get("start") is not None and w.get("end") is not None
+        and float(w["end"]) > start and float(w["start"]) < end
+    ]
+    return {"language": transcript.get("language"), "segments": [{"words": words}]}
+
+
+def translate_clip(transcript, start, end, client, model, source="auto", target="English",
+                   notes="", log=print):
+    """Translated subtitles for one clip, timed from the clip's start (seconds)."""
+    events = segment_events(clip_transcript(transcript, start, end))
+    if not events:
+        return []
+    detected = transcript.get("language")
+    src = source if source and source != "auto" else (detected or "the spoken language (detect it)")
+    translate_events(events, client, model, source=src, target=target, notes=notes, log=log)
+    for e in events:
+        e["start"] = max(0.0, e["start"] - start)
+        e["end"] = max(e["start"] + 0.2, min(end, e["end"]) - start)
+    return fix_timing(build_cues(events), end - start)
+
+
+def cue_caption_words(cues):
+    """Caption words (startMs/endMs) for the editor, one subtitle per cue.
+
+    Each word of a subtitle gets a share of its time in proportion to its
+    length, and carries the subtitle's number in "cue" so the caption
+    renderer keeps a subtitle together on screen."""
+    out = []
+    for i, c in enumerate(cues):
+        words = _plain(c.get("text", "")).split()
+        if not words:
+            continue
+        s, e = float(c["start"]), float(c["end"])
+        total = sum(len(w) + 1 for w in words)
+        t = s
+        for w in words:
+            d = (e - s) * (len(w) + 1) / total
+            out.append({"text": w, "startMs": int(round(t * 1000)), "endMs": int(round((t + d) * 1000)), "cue": i})
+            t += d
+    return out
+
+
 def save(output_dir, data):
     path = os.path.join(output_dir, SUBTITLES_FILE)
     with open(path + ".tmp", "w", encoding="utf-8") as f:

@@ -825,6 +825,10 @@ function App() {
     if (data.trimStart != null) clip.trim_start = data.trimStart;
     if (data.trimEnd != null) clip.trim_end = data.trimEnd;
     if (data.aspectRatio) clip.aspect_ratio = data.aspectRatio;
+    if (data.translateClips) {
+      clip.translate_clips = true;
+      clip.target_language = data.targetLanguage || 'English';
+    }
 
     if (data.type === 'url') {
       headers['Content-Type'] = 'application/json';

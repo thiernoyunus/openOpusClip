@@ -63,7 +63,7 @@ uvicorn app:app --host 0.0.0.0 --port 8000
 | `editor.py` | Gemini AI integration for caption enhancement and b-roll suggestions |
 | `llm.py` | Picks the AI provider for text prompts (Gemini native; ChatGPT plan via sign-in; OpenRouter, Claude, OpenAI, DeepSeek, xAI, MiMo, custom OpenAI-compatible) and lists each provider's live models |
 | `chatgpt_auth.py` | Sign in with ChatGPT (OpenAI's official flow for local open-source apps): loopback login on 127.0.0.1:1455, tokens in `~/.openopusclip/chatgpt-auth.json` (0600, override with `CHATGPT_AUTH_FILE`), locked refresh |
-| `translate.py` | Translate section: cuts the transcript into TV-style subtitle events (Netflix/BBC rules: 2 lines x 42 chars, 20 cps, 5/6-7 s, 2-frame gaps), translates them with the chosen AI provider, writes `subtitles.json`, exports SRT/VTT and burns subtitles in with ffmpeg |
+| `translate.py` | Translate section: cuts the transcript into TV-style subtitle events (Netflix/BBC rules: 2 lines x 42 chars, 20 cps, 5/6-7 s, 2-frame gaps), translates them with the chosen AI provider, writes `subtitles.json`, exports SRT/VTT and burns subtitles in with ffmpeg. Also used by the clip generator's "Translate captions" option (`main.py --translate-clips`): moments are found on the original speech, then each clip's speech is translated and written into its framing.json as subtitle-style captions (words carry a `cue` number so a subtitle stays together; `subtitle` caption template) |
 | `s3_uploader.py` | AWS S3 upload with caching |
 | `dashboard/src/App.jsx` | Main React component with state management |
 
