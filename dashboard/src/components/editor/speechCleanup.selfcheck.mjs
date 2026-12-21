@@ -3,7 +3,7 @@
  * Run: `npm run test:cleanup` (from dashboard/).
  */
 import assert from 'node:assert';
-import { findFillers, summarizeFillers, detectFillerCuts } from './speechCleanup.js';
+import { findFillers, summarizeFillers, detectFillerCuts, detectPauseCuts } from './speechCleanup.js';
 import { restoreRangeToClips } from './clipRestore.js';
 
 const w = (text, startMs, endMs) => ({ text, startMs, endMs });
@@ -96,6 +96,13 @@ const cut = (clips, a, b) => clips.flatMap((c) => {
 {
     const one = [{ ...base, id: 'a', sourceStart: 0, sourceEnd: 300 }];
     assert.strictEqual(restoreRangeToClips(one, 10, 20, makeId), one);
+}
+
+// Pause cuts leave ~0.1s of air inside a sentence, ~0.15s after a sentence end.
+{
+    const framing = { clipInFrame: 0, source: { fps: 100, durationFrames: 1000 } };
+    const cuts = detectPauseCuts([w('so', 0, 500), w('then', 1500, 1800), w('done.', 1800, 2000), w('Next', 3000, 3300)], framing, 300);
+    assert.deepStrictEqual(cuts, [{ startFrame: 55, endFrame: 145 }, { startFrame: 208, endFrame: 293 }]);
 }
 
 console.log('speechCleanup selfcheck: ok');

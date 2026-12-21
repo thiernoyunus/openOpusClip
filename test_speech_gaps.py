@@ -116,7 +116,58 @@ def test_soft_onset_still_protected_with_sure_silences():
     assert _gap([("okay", 0.0, 0.5), ("so", 1.0, 1.5)], [(0.4, 1.3)], [(0.45, 1.0)]) == (0.45, 1.0)
 
 
+def test_breath_inside_a_pause_counts_as_pause():
+    # Silero hears a breath at 1.0-1.3 as voice, splitting the 0.5-1.6 pause.
+    # The level pass says it's far under the voice, so the pause stays whole.
+    segs = [{"words": [{"word": "a", "start": 0.0, "end": 0.5}, {"word": "b", "start": 1.6, "end": 2.0}]}]
+    transcription._apply_silence_gaps(segs, [(0.5, 1.0), (1.3, 1.6)], (), [(0.5, 1.6)])
+    w = segs[0]["words"]
+    assert (w[0]["end"], w[1]["start"]) == (0.5, 1.6), w
+
+
+def test_soft_quiet_is_not_used_between_touching_words():
+    # Two words said in one breath dip in level between them; that's not a pause.
+    assert _gap([("a", 0.0, 1.3), ("b", 1.3, 2.0)], [], ) == (1.3, 1.3)
+    segs = [{"words": [{"word": "a", "start": 0.0, "end": 1.3}, {"word": "b", "start": 1.3, "end": 2.0}]}]
+    transcription._apply_silence_gaps(segs, [(5.0, 6.0)], (), [(1.0, 1.6)])
+    w = segs[0]["words"]
+    assert w[0]["end"] == w[1]["start"] == 1.3, w
+
+
+def _tone(db, seconds):
+    amp = (10 ** (db / 20)) * np.sqrt(2)
+    t = np.arange(int(seconds * SR)) / SR
+    return (amp * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+
+
+def test_level_pass_finds_breath_and_room_tone():
+    rng = np.random.default_rng(0)
+    room = lambda s: (rng.standard_normal(int(s * SR)) * 10 ** (-65 / 20)).astype(np.float32)
+    audio = np.concatenate([
+        _tone(-20, 2.0), room(0.3), _tone(-48, 0.3), room(0.3),  # pause with a breath
+        _tone(-20, 2.0), room(0.2), _tone(-20, 0.02), room(0.2),  # lip tick inside room tone
+        _tone(-20, 2.0),
+    ])
+    soft, quiet = transcription.detect_quiet_levels(audio, SR)
+    assert any(s <= 2.02 and e >= 2.88 for s, e in soft), soft  # breath bridged into one pause
+    assert not any(s < 2.6 < e for s, e in quiet), quiet  # the breath itself isn't room tone
+    assert any(s <= 4.92 and e >= 5.3 for s, e in soft), soft  # tick bridged
+    # No speech-level audio is ever called quiet.
+    assert not any(s < 1.0 < e or s < 3.5 < e for s, e in soft), soft
+
+
+def test_level_pass_gives_up_on_a_noisy_room():
+    rng = np.random.default_rng(1)
+    noise = (rng.standard_normal(5 * SR) * 10 ** (-28 / 20)).astype(np.float32)
+    audio = noise + np.concatenate([_tone(-20, 2.0), np.zeros(SR, np.float32), _tone(-20, 2.0)])
+    assert transcription.detect_quiet_levels(audio, SR) == ([], [])
+
+
 if __name__ == "__main__":
+    for t in (test_breath_inside_a_pause_counts_as_pause, test_soft_quiet_is_not_used_between_touching_words,
+              test_level_pass_finds_breath_and_room_tone, test_level_pass_gives_up_on_a_noisy_room):
+        t()
+        print(f"✓ {t.__name__}")
     for t in (test_padded_whisper_edges_are_trimmed_where_surely_silent,
               test_soft_onset_still_protected_with_sure_silences, test_filler_is_not_grown_over_speech, test_soft_word_start_is_not_eaten, test_soft_word_end_is_not_eaten,
               test_untranscribed_speech_in_a_gap_is_kept, test_gap_with_no_silence_is_closed,
