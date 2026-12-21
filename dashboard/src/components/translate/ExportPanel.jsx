@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import Tip from './Tip';
 import { X, Download, Film, FileText, Loader2 } from 'lucide-react';
 import { getApiUrl } from '../../config';
 import { fmtTime } from './subtitleRules';
@@ -54,7 +55,7 @@ export default function ExportPanel({ jobId, style, range, targetLanguage, befor
         if (!res.ok) throw new Error(`status ${res.status}`);
         const data = await res.json();
         failures = 0;
-        if (data.status !== 'running') apply(data);
+        apply(data);
       } catch {
         failures += 1;
         if (failures >= 40) fail('Lost contact with the app while exporting. Please export again.');
@@ -112,15 +113,16 @@ export default function ExportPanel({ jobId, style, range, targetLanguage, befor
               <button type="button" disabled={busy} onClick={() => pickPart('all')} className={`px-3 py-2 rounded-lg border text-sm disabled:opacity-40 ${part === 'all' ? 'border-fg text-fg' : 'border-edge text-muted hover:text-fg'}`}>
                 Whole video
               </button>
+              <Tip text={hasRange ? 'Only the part between your start and end marks' : 'To export just a part, use “Set start” and “Set end” under the video first'}>
               <button
                 type="button"
                 disabled={!hasRange || busy}
                 onClick={() => pickPart('range')}
-                title={hasRange ? '' : 'Set In and Out on the timeline first'}
                 className={`px-3 py-2 rounded-lg border text-sm disabled:opacity-40 ${part === 'range' ? 'border-fg text-fg' : 'border-edge text-muted hover:text-fg'}`}
               >
                 {hasRange ? `Marked part ${fmtTime(range.start ?? 0, false)} to ${range.end != null ? fmtTime(range.end, false) : 'end'}` : 'Marked part'}
               </button>
+              </Tip>
             </div>
           </div>
 
@@ -142,14 +144,15 @@ export default function ExportPanel({ jobId, style, range, targetLanguage, befor
                 </a>
               </div>
             ) : (
-              <button
-                type="button"
-                onClick={exportVideo}
-                disabled={task?.status === 'running'}
-                className="w-full mt-3 py-2.5 rounded-lg bg-fg text-[#18181b] font-medium text-sm hover:bg-white disabled:opacity-60 flex items-center justify-center gap-2"
-              >
-                {task?.status === 'running' ? <><Loader2 size={15} className="animate-spin" /> Exporting… this can take a while for long videos</> : <><Film size={15} /> Export video</>}
-              </button>
+              busy ? <ExportProgress task={task} /> : (
+                <button
+                  type="button"
+                  onClick={exportVideo}
+                  className="w-full mt-3 py-2.5 rounded-lg bg-fg text-[#18181b] font-medium text-sm hover:bg-white flex items-center justify-center gap-2"
+                >
+                  <Film size={15} /> Export video
+                </button>
+              )
             )}
             {task?.status === 'error' && <p className="text-xs text-red-400 mt-2 break-words">{task.error}</p>}
           </div>
@@ -165,6 +168,42 @@ export default function ExportPanel({ jobId, style, range, targetLanguage, befor
             <p className="text-[11px] text-muted mt-2">SRT opens in CapCut, Premiere, YouTube and most editors.</p>
           </div>
         </div>
+      </div>
+    </div>
+  );
+}
+
+function fmtLeft(sec) {
+  if (sec < 60) return `about ${Math.max(5, Math.round(sec / 5) * 5)} seconds left`;
+  const m = Math.round(sec / 60);
+  return m < 60 ? `about ${m} minute${m === 1 ? '' : 's'} left` : `about ${Math.floor(m / 60)} h ${m % 60} min left`;
+}
+
+function ExportProgress({ task }) {
+  // Mounted when the export starts, so counting seconds here gives the time spent.
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    const iv = setInterval(() => setElapsed((n) => n + 1), 1000);
+    return () => clearInterval(iv);
+  }, []);
+  const pct = Math.round((task.progress || 0) * 100);
+  const el = elapsed < 60 ? `${elapsed}s` : `${Math.floor(elapsed / 60)}m ${String(elapsed % 60).padStart(2, '0')}s`;
+  const note = !task.id ? 'Saving your changes…'
+    : task.progress == null ? 'Getting the video ready…'
+    : task.progress >= 0.99 ? 'Finishing up…'
+    : task.eta_seconds != null ? fmtLeft(task.eta_seconds) : 'Working out the time left…';
+  return (
+    <div className="mt-3" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}>
+      <div className="flex items-center justify-between text-sm text-fg mb-1.5">
+        <span className="flex items-center gap-2"><Loader2 size={14} className="animate-spin" /> Exporting video</span>
+        <span className="font-mono">{pct}%</span>
+      </div>
+      <div className="h-2 rounded-full bg-white/10 overflow-hidden">
+        <div className="h-full bg-fg rounded-full transition-[width] duration-700 ease-out" style={{ width: `${pct}%` }} />
+      </div>
+      <div className="flex items-center justify-between text-[11px] text-muted mt-1.5">
+        <span>{note}</span>
+        <span>{el} so far</span>
       </div>
     </div>
   );
