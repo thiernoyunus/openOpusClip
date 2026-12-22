@@ -149,9 +149,14 @@ export function detectFillerCuts(captions, framing, chosen, isCut) {
 /**
  * Cuts for silent pauses: for each adjacent word pair, if the gap between them
  * exceeds `thresholdMs`, cut the gap (from the previous word's end to the next
- * word's start) in source frames, leaving a ~80ms breathing margin on each side
- * so speech isn't clipped.
+ * word's start) in source frames, leaving a little room tone on each side so
+ * the word's tail and the next onset aren't clipped. Inside a sentence the two
+ * sides together leave ~0.1s of quiet, between sentences ~0.15s: the pace a
+ * human editor cuts to (borrowed from Scarlet's dialogue-pass rules).
  */
+const PAUSE_MARGIN_MS = 50;
+const SENTENCE_PAUSE_MARGIN_MS = 75;
+const SENTENCE_END = /[.!?…؟۔]["'”’)\]]*$/;
 export function detectPauseCuts(captions, framing, thresholdMs = 300) {
     if (!captions || captions.length < 2) return [];
     const clipIn = framing.clipInFrame ?? 0;
@@ -160,15 +165,15 @@ export function detectPauseCuts(captions, framing, thresholdMs = 300) {
     // to the CURRENT clip bounds [clipIn, clipOut].
     const origin = framing.captionsOriginFrame ?? clipIn;
     const fps = framing.source.fps;
-    const MARGIN_MS = 80;
     const cuts = [];
     for (let i = 0; i < captions.length - 1; i += 1) {
         const word = captions[i];
         const next = captions[i + 1];
         const gap = next.startMs - word.endMs;
         if (gap <= thresholdMs) continue;
-        const gapStartMs = word.endMs + MARGIN_MS;
-        const gapEndMs = next.startMs - MARGIN_MS;
+        const margin = SENTENCE_END.test((word.text || '').trim()) ? SENTENCE_PAUSE_MARGIN_MS : PAUSE_MARGIN_MS;
+        const gapStartMs = word.endMs + margin;
+        const gapEndMs = next.startMs - margin;
         if (gapEndMs <= gapStartMs) continue;
         const startFrame = Math.max(clipIn, origin + Math.round((gapStartMs / 1000) * fps));
         const endFrame = Math.min(clipOut, origin + Math.round((gapEndMs / 1000) * fps));

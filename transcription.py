@@ -1125,14 +1125,97 @@ def detect_speech_gaps(video_path, min_silence=SILENCE_MIN_S, with_sure=False):
         ]
 
     silences = gaps()
-    return (silences, gaps(threshold=SURE_SILENCE_THRESHOLD)) if with_sure else silences
+    if not with_sure:
+        return silences
+    soft, quiet = detect_quiet_levels(audio, sr, min_silence)
+    return silences, _merge_ranges([*gaps(threshold=SURE_SILENCE_THRESHOLD), *quiet]), soft
+
+
+# Level-based quiet, measured against each recording's own background (idea
+# from Scarlet's gap-sound.ts, MIT). Levels are read on 20 ms buckets.
+LEVEL_STEP_S = 0.02
+# A breath, lip smack or soft cough sits about 30 dB under the voice; a real
+# (soft) word ending rarely drops 20 dB under the speaker's usual level.
+SOFT_UNDER_SPEECH_DB = 20
+# Never call anything more than this above the room "quiet".
+SOFT_ABOVE_FLOOR_DB = 25
+# "Room tone": within this of the room floor, nothing is being said.
+QUIET_ABOVE_FLOOR_DB = 6
+# Speech must sit at least this far above the room, or the room is too noisy
+# to tell a breath from a word by level alone (then only Silero decides).
+MIN_ROOM_SNR_DB = 12
+# A blip this short between quiet stretches is a lip tick, not a word.
+TICK_S = 0.04
+
+
+def _merge_ranges(ranges):
+    out = []
+    for s, e in sorted(ranges):
+        if out and s <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], e))
+        else:
+            out.append((s, e))
+    return out
+
+
+def _runs(mask, step, min_len, bridge=0.0):
+    """[(start_s, end_s)] of True runs in mask, joining runs split by a False
+    blip of at most `bridge` seconds, keeping runs of at least min_len."""
+    runs, start = [], None
+    for i, on in enumerate(mask):
+        if on and start is None:
+            start = i
+        elif not on and start is not None:
+            runs.append((start * step, i * step))
+            start = None
+    if start is not None:
+        runs.append((start * step, len(mask) * step))
+    joined = []
+    for s, e in runs:
+        if joined and s - joined[-1][1] <= bridge + 1e-9:
+            joined[-1] = (joined[-1][0], e)
+        else:
+            joined.append((s, e))
+    return [(round(s, 3), round(e, 3)) for s, e in joined if e - s >= min_len - 1e-9]
+
+
+def detect_quiet_levels(audio, sr=16000, min_silence=SILENCE_MIN_S):
+    """Quiet measured by loudness against this recording's own room floor.
+
+    Returns (soft, quiet): `soft` holds stretches well under the speaker's usual
+    level (breaths, lip smacks, room tone, with lip ticks bridged), `quiet` only
+    stretches at room level. A voice detector hears a breath as voice, which
+    split or hid pauses; these let the pause pass see through them. Both are
+    empty when the room is too noisy to judge by level.
+    """
+    import numpy as np
+
+    hop = int(sr * LEVEL_STEP_S)
+    n = len(audio) // hop
+    if n < 10:
+        return [], []
+    frames = np.asarray(audio[: n * hop], dtype=np.float32).reshape(n, hop)
+    db = 20 * np.log10(np.sqrt(np.mean(frames * frames, axis=1)) + 1e-5)
+    floor_db = max(float(np.percentile(db, 2)), -80.0)
+    # The speaker's usual level: the median of buckets clearly above the room.
+    loud = db[db > floor_db + MIN_ROOM_SNR_DB]
+    if len(loud) < n * 0.1:
+        return [], []
+    speech_db = float(np.median(loud))
+    if speech_db - floor_db < MIN_ROOM_SNR_DB + SOFT_UNDER_SPEECH_DB / 2:
+        return [], []
+    soft_ceiling = min(speech_db - SOFT_UNDER_SPEECH_DB, floor_db + SOFT_ABOVE_FLOOR_DB)
+    quiet_ceiling = min(floor_db + QUIET_ABOVE_FLOOR_DB, soft_ceiling)
+    soft = _runs(db <= soft_ceiling, LEVEL_STEP_S, min_silence, bridge=TICK_S)
+    quiet = _runs(db <= quiet_ceiling, LEVEL_STEP_S, min_silence)
+    return soft, quiet
 
 
 # Two words closer than this count as "touching": Whisper's alignment artifact.
 GAPLESS_S = 0.02
 
 
-def _apply_silence_gaps(segments, silences, sure_silences=()):
+def _apply_silence_gaps(segments, silences, sure_silences=(), soft_silences=()):
     """Line the gap between each pair of words up with the silence the audio
     actually has there. Mutates word start/end in place; times in seconds.
 
@@ -1151,6 +1234,10 @@ def _apply_silence_gaps(segments, silences, sure_silences=()):
     - Whisper also pads word edges into pauses. Where even a much more
       sensitive pass (sure_silences) hears nothing, a word edge may be pulled
       back into the pause, again never past the word's midpoint.
+    - Breaths, lip smacks and ticks make the voice detector hear "voice" in
+      the middle of a pause. Inside a real transcript gap, stretches far under
+      the speaker's level (soft_silences) count as pause too. Touching words
+      don't get this: the dip between two words said in one breath is quiet.
 
     ponytail: O(words * silences) scan; switch to a two-pointer merge if it ever
     runs on multi-hour audio.
@@ -1163,13 +1250,19 @@ def _apply_silence_gaps(segments, silences, sure_silences=()):
     ]
     if len(words) < 2:
         return
-    for a, b in zip(words, words[1:]):
+    # Each word's transcribed middle, taken before any pair moves an edge: a
+    # pulled-back edge must never pass it.
+    mids = [(w["start"] + w["end"]) / 2 for w in words]
+    with_soft = _merge_ranges([*silences, *soft_silences]) if soft_silences else silences
+    for i, (a, b) in enumerate(zip(words, words[1:])):
         if b["start"] - a["end"] > GAPLESS_S:
             lo, hi = a["end"], b["start"]
+            pool = with_soft
         else:
             lo, hi = (a["start"] + a["end"]) / 2, (b["start"] + b["end"]) / 2
+            pool = silences
         best = None
-        for s, e in silences:
+        for s, e in pool:
             s, e = max(s, lo), min(e, hi)
             if e > s and (best is None or e - s > best[1] - best[0]):
                 best = (s, e)
@@ -1187,9 +1280,9 @@ def _apply_silence_gaps(segments, silences, sure_silences=()):
         if start - end > GAPLESS_S:
             for s, e in sure_silences:
                 if s < a["end"] <= e + GAPLESS_S:
-                    a["end"] = max(s, (a["start"] + a["end"]) / 2)
+                    a["end"] = max(s, mids[i])
                 if s - GAPLESS_S <= b["start"] < e:
-                    b["start"] = min(e, (b["start"] + b["end"]) / 2)
+                    b["start"] = min(e, mids[i + 1])
 
 
 # Single-word fillers from the editor's FILLER_WORDS (speechCleanup.js).
@@ -1276,12 +1369,12 @@ def _recover_silence_gaps(video_path, result):
         return
     try:
         try:
-            silences, sure = detect_speech_gaps(video_path, with_sure=True)
+            silences, sure, soft = detect_speech_gaps(video_path, with_sure=True)
         except Exception as exc:
             print(f"⚠️  Voice detector unavailable ({exc}); using volume-based silence detection.")
-            silences, sure = detect_silences(video_path), ()
-        if silences:
-            _apply_silence_gaps(result["segments"], silences, sure)
+            silences, sure, soft = detect_silences(video_path), (), ()
+        if silences or soft:
+            _apply_silence_gaps(result["segments"], silences, sure, soft)
             print(f"   \U0001f507 Recovered {len(silences)} silence gap(s) in word timings.")
     except Exception as exc:
         print(f"\u26a0\ufe0f  Silence-gap pass skipped: {exc}")
