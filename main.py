@@ -253,6 +253,26 @@ DOAC_STYLE = {
     'fontWeight': 900,
 }
 
+# Translated clips (--translate-clips): subtitle look written into each clip's
+# framing.subtitles.style. Must match the remotion 'subtitle' template's
+# defaultStyle.
+SUBTITLE_STYLE = {
+    'template': 'subtitle',
+    'animation': 'none',
+    'captionAnimation': 'none',
+    'wordAnimation': 'none',
+    'fontFamily': 'Inter',
+    'fontSize': 46,
+    'fontWeight': 600,
+    'fontColor': '#FFFFFF',
+    'highlightColor': '#FFFFFF',
+    'borderColor': '#000000',
+    'borderWidth': 2,
+    'bgColor': '#000000',
+    'bgOpacity': 0,
+    'punctuation': True,
+}
+
 ENABLE_YOLO_FALLBACK = os.environ.get("ENABLE_YOLO_FALLBACK", "false").lower() in ("1", "true", "yes")
 # Run face detection every Nth frame during the vertical bake. The camera still
 # moves smoothly every frame; it just re-checks where faces are less often.
@@ -3372,6 +3392,63 @@ def clear_resume_checkpoint(output_dir):
             pass
 
 
+def translate_chosen_clips(clips_data, transcript, args):
+    """Translate each chosen clip's speech (--translate-clips) into
+    shorts[i]['translation'] = {target_language, cues}. Exits the job on failure."""
+    import translate as translate_mod
+    report_stage("translate", "start")
+    try:
+        ai = llm.settings_from_env()
+    except ValueError as e:
+        report_failure('translate', 'provider_invalid_response', VIRAL_ANALYSIS_PROVIDER, VIRAL_ANALYSIS_MODEL)
+        print(f"❌ {e}")
+        sys.exit(2)
+    if not llm.has_credentials(ai):
+        report_failure('translate', 'provider_missing_credentials', ai.provider, ai.model)
+        print(f"❌ No API key for {ai.label}. Add it in Settings.")
+        sys.exit(2)
+    client = llm.make_client(ai)
+    shorts = clips_data['shorts']
+    print(f"🌐 Translating {len(shorts)} clip(s) into {args.target_language} with {ai.label} ({ai.model})...")
+    for i, clip in enumerate(shorts):
+        try:
+            cues = translate_mod.translate_clip(
+                transcript, float(clip['start']), float(clip['end']), client, ai.model,
+                source=args.source_language, target=args.target_language,
+                notes=args.translate_notes,
+                log=lambda m: print(f"   {m}"),
+            )
+        except Exception as e:
+            report_failure('translate', classify_provider_error(e), ai.provider, ai.model)
+            print(f"❌ Translating clip {i+1} failed: {e}")
+            sys.exit(2)
+        clip['translation'] = {'target_language': args.target_language, 'cues': cues}
+        print(f"   ✅ Clip {i+1}: {len(cues)} subtitle(s)")
+    clips_data['translate_clips'] = {
+        'target_language': args.target_language,
+        'source_language': args.source_language,
+    }
+    report_stage("translate", "done")
+
+
+def inject_translated_subtitles(framing_path, cues):
+    """Write a translated clip's subtitles into its framing.json, so the card
+    preview, the editor and the export all show the translation."""
+    import translate as translate_mod
+    with open(framing_path) as f:
+        framing_data = json.load(f)
+    framing_data['subtitles'] = {
+        'captions': translate_mod.cue_caption_words(cues),
+        'position': 'bottom',
+        'style': dict(SUBTITLE_STYLE),
+    }
+    framing_data['captionsInitialized'] = True
+    tmp = framing_path + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(framing_data, f)
+    os.replace(tmp, framing_path)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="AutoCrop-Vertical with Viral Clip Detection.")
     
@@ -3393,6 +3470,7 @@ if __name__ == '__main__':
     parser.add_argument('--source-language', type=str, default='auto', help="Translate mode: the spoken language ('auto' to detect).")
     parser.add_argument('--target-language', type=str, default='English', help="Translate mode: the language to translate the subtitles into.")
     parser.add_argument('--translate-notes', type=str, default='', help="Translate mode: extra instructions or a glossary for the translator.")
+    parser.add_argument('--translate-clips', action='store_true', help="Normal mode: find moments on the original speech, then show each clip's captions translated into --target-language as subtitles.")
     parser.add_argument('--trailer-pace', choices=sorted(TRAILER_PACE_PRESETS), default='standard', help="Trailer length/cut-density preset (trailer mode): punchy ~35s, standard ~60s, extended ~90s.")
     parser.add_argument('--smart-placement', action='store_true', help="Trailer mode: auto-position captions to avoid the speaker's face (DOAC smart placement; effective on wide/square output).")
 
@@ -3415,6 +3493,7 @@ if __name__ == '__main__':
         sys.exit(0)
 
     script_start_time = time.time()
+    translate_clips = args.translate_clips and args.mode == 'normal'
     if args.mode == 'translate':
         # Lets the dashboard show the translate checklist (no clip steps).
         print("📍 OPENSHORTS_MODE:translate", flush=True)
@@ -3651,6 +3730,11 @@ if __name__ == '__main__':
         moment_prompt = args.moment_prompt or ""
         if exclude_ranges:
             moment_prompt = build_more_clips_prompt(exclude_ranges, args.num_clips, moment_prompt)
+        if translate_clips:
+            # The clips will be watched in the target language, so their
+            # titles, hooks and descriptions should be too.
+            moment_prompt = (moment_prompt + "\n" if moment_prompt else "") + (
+                f"Write every title, hook text and description in {args.target_language}.")
         try:
             report_stage("analyze", "start")
             clips_data = get_viral_clips(
@@ -3725,6 +3809,11 @@ if __name__ == '__main__':
         print(f"🔥 Found {len(clips_data['shorts'])} viral clips!")
         if not args.skip_analysis:
             report_stage("analyze", "done")
+
+        # Translated clips: translate each chosen moment now, before the slow
+        # cutting and reframing, so a translation problem fails fast.
+        if translate_clips:
+            translate_chosen_clips(clips_data, transcript, args)
 
         # Save metadata
         clips_data['transcript'] = transcript # Save full transcript for subtitles
@@ -3934,6 +4023,13 @@ if __name__ == '__main__':
             # above, so the logs show exactly which clip broke and why.
             print(f"❌ {len(shorts) - ok} clip(s) failed; failing the job so no broken clip links are served.")
             sys.exit(2)
+        if translate_clips:
+            for i, clip in enumerate(shorts):
+                cues = (clip.get('translation') or {}).get('cues')
+                framing_path = os.path.join(output_dir, f"{video_title}_clip_{i+1}.framing.json")
+                if cues and os.path.exists(framing_path):
+                    inject_translated_subtitles(framing_path, cues)
+            print(f"🌐 Translated captions added to {len(shorts)} clip(s).")
 
     report_stage("finalize", "start")
     # Retain the full original (or clean it up) for the editor's Extend feature.

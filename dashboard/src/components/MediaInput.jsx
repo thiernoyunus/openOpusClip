@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { Youtube, Upload, FileVideo, X, Scissors, Captions, ChevronLeft, ChevronRight, Ban } from 'lucide-react';
+import { Youtube, Upload, FileVideo, X, Scissors, Captions, ChevronLeft, ChevronRight, Ban, Languages } from 'lucide-react';
 import { getApiUrl } from '../config';
 import { CAPTION_TEMPLATES } from '@remotion-src/lib/captionTemplates';
 import { useTourActive } from '../lib/useTourActive.js';
@@ -7,6 +7,7 @@ import { saveDefaultCaptionStyle, loadDefaultCaptionStyle } from './editor/useEd
 import CaptionPreview from './editor/CaptionPreview';
 import { DEFAULT_ENGINE, transcriptionValue, parseTranscriptionValue } from '../lib/transcriptionModels';
 import TranscriptionPicker from './TranscriptionPicker';
+import { TARGET_LANGUAGES } from '../lib/translateLanguages';
 
 // Opus-style clip-length buckets. `auto` sends nothing → backend keeps its
 // default 15–60s range and lets Gemini decide.
@@ -111,6 +112,10 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
     const [aspectRatio, setAspectRatio] = useState('9:16');
     const [clipLength, setClipLength] = useState('auto');
     const [momentPrompt, setMomentPrompt] = useState('');
+    // Translate the clips' captions (moments are still picked from the
+    // original speech; only the captions change language).
+    const [translateClips, setTranslateClips] = useState(false);
+    const [targetLanguage, setTargetLanguage] = useState('English');
     const [captionTemplate, setCaptionTemplate] = useState(() => {
         const d = loadDefaultCaptionStyle();
         return d?.enabled === true ? (d.style?.template ?? 'none') : 'none';
@@ -206,6 +211,10 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
             aspectRatio,
             captionTemplate: captionTemplate === 'none' ? null : captionTemplate,
         };
+        if (translateClips) {
+            settings.translateClips = true;
+            settings.targetLanguage = targetLanguage;
+        }
         if (clipMode === 'ai') {
             if (length.min != null) settings.minClipLength = length.min;
             if (length.max != null) settings.maxClipLength = length.max;
@@ -456,6 +465,40 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
                             )}
                         </div>
                     ))}
+
+                    {!inTool && (
+                        <div data-tour="option-translate" className="mt-4 pt-4 border-t border-edge">
+                            <label className="flex items-center gap-2 cursor-pointer w-fit">
+                                <input
+                                    type="checkbox"
+                                    checked={translateClips}
+                                    onChange={(e) => setTranslateClips(e.target.checked)}
+                                    className="accent-primary w-4 h-4 cursor-pointer"
+                                />
+                                <Languages size={14} className="text-zinc-400" />
+                                <span className="text-xs font-medium text-zinc-300">Translate captions</span>
+                            </label>
+                            {translateClips && (
+                                <div className="mt-3 space-y-2">
+                                    <label className="block">
+                                        <span className="block text-xs font-medium text-zinc-400 mb-2">Translate into</span>
+                                        <select
+                                            value={targetLanguage}
+                                            onChange={(e) => setTargetLanguage(e.target.value)}
+                                            className="input-field cursor-pointer"
+                                        >
+                                            {TARGET_LANGUAGES.map((l) => (
+                                                <option key={l} value={l}>{l}</option>
+                                            ))}
+                                        </select>
+                                    </label>
+                                    <p className="text-[11px] text-zinc-500">
+                                        The best moments are picked from the original speech, then each clip gets {targetLanguage} subtitles, one line of the translation at a time. The voice stays in the original language. Uses the AI provider from Settings.
+                                    </p>
+                                </div>
+                            )}
+                        </div>
+                    )}
                 </div>
 
                 {/* Caption preset strip — two-row grid, paged horizontally.

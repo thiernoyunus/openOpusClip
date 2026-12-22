@@ -183,7 +183,8 @@ export function stagesFromLogs(logs, status) {
   const translating = (logs || []).some((l) => String(l || '').includes('OPENSHORTS_MODE:translate'));
   const rows = STAGES
     .filter((s) => !s.optional || started.has(s.key))
-    .filter((s) => (translating ? !s.clipsOnly : !s.translateOnly))
+    // Clip jobs with "Translate captions" on also run the translate step.
+    .filter((s) => (translating ? !s.clipsOnly : !s.translateOnly || started.has(s.key)))
     .map((s) => ({ ...s }));
 
   if (!explicit) {

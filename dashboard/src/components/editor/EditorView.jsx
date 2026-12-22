@@ -17,6 +17,7 @@ import ExtendClipModal from './ExtendClipModal';
 import { getPhase, runTourPhase, stopTour } from '../../lib/platformTour.js';
 import { renderClipOnServer, applyRender } from '../../lib/renderClip';
 import { captureError, track } from '../../analytics';
+import { aiHeaders } from '../../lib/aiSettings';
 
 const LAYOUT_LABEL = {
     fill: 'Fill',
@@ -713,7 +714,8 @@ export default function EditorView({ clip, index, jobId, onClose, onExported }) 
         try {
             const res = await fetch(getApiUrl(`/api/clips/${jobId}/${index}/extend`), {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                // The AI provider translates the added part of a translated clip.
+                headers: { ...aiHeaders(), 'Content-Type': 'application/json' },
                 body: JSON.stringify({ start_sec: startSec, end_sec: endSec }),
             });
             if (!res.ok) {

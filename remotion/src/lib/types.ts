@@ -43,6 +43,24 @@ export interface CaptionWord {
    */
   language?: string;
   /**
+   * Translated clips: the subtitle this word belongs to. The words of a
+   * translation are not spoken one by one (the speaker says the original), so
+   * they are kept together a whole subtitle at a time instead of being grouped
+   * by speech timing. A word without one joins the subtitle before it.
+   */
+  cue?: number;
+  /**
+   * RENDER-INTERNAL (transient): which placed clip on the output timeline
+   * emitted this word, set by remapCaptions. A duplicated segment repeats its
+   * words with the same `cue`; this keeps each copy its own subtitle.
+   */
+  occurrence?: number;
+  /**
+   * Translated subtitles: the line ends after this word (the subtitle's own
+   * line break, placed by the subtitle rules). Used by the Subtitle style.
+   */
+  lineBreak?: boolean;
+  /**
    * RENDER-INTERNAL (transient): the owning clip's caption placement, attached by
    * remapCaptions so the renderer can position this word's block per-clip. NOT
    * persisted and NOT in the zod schema — never set on stored caption data.
