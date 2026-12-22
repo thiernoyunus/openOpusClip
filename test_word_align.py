@@ -17,7 +17,9 @@ def test_spelling():
     assert wa.spell("don’t") == [wa.TOKEN[c] for c in "DON'T"]
     assert wa.spell("42") == [wa.TOKEN[c] for c in "FORTYTWO"]
     assert wa.spell("1999") == [wa.TOKEN[c] for c in "NINETEENNINETYNINE"]
-    assert wa.spell("$1,500") == [wa.TOKEN[c] for c in "ONETHOUSANDFIVEHUNDRED"]
+    assert wa.spell("1,500,") == [wa.TOKEN[c] for c in "ONETHOUSANDFIVEHUNDRED"]
+    for unsure in ("3.14", "0.5", "$1.50", "$5", "20%", "1st"):
+        assert wa.spell(unsure) == [], unsure
     assert wa.spell("مرحبا") == []
 
 
@@ -117,8 +119,11 @@ def test_windows_cut_in_the_longest_pause():
 def test_english_only():
     assert wa.is_english({"language": "en", "segments": []})
     assert not wa.is_english({"language": "ar", "segments": []})
-    assert wa.is_english({"language": None, "segments": [{"words": [{"word": "hello there"}]}]})
     assert not wa.is_english({"language": None, "segments": [{"words": [{"word": "مرحبا بك"}]}]})
+    spanish = [{"word": x} for x in "hola buenos dias como estas amigo".split()]
+    assert not wa.is_english({"language": None, "segments": [{"words": spanish}]})
+    english = [{"word": x} for x in "so I think that was one of the motivating factors".split()]
+    assert wa.is_english({"language": None, "segments": [{"words": english}]})
 
 
 if __name__ == "__main__":

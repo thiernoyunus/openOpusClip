@@ -63,9 +63,19 @@ def is_english(result):
     lang = (result.get("language") or "").lower()
     if lang:
         return lang.startswith("en")
-    text = " ".join(w.get("word", "") for s in result.get("segments", []) for w in s.get("words", []))
-    letters = [c for c in text if c.isalpha()]
-    return bool(letters) and sum(c.isascii() for c in letters) / len(letters) > 0.98
+    words = [re.sub(r"[^a-z']", "", w.get("word", "").lower().replace("’", "'"))
+             for s in result.get("segments", []) for w in s.get("words", [])]
+    words = [w for w in words if w]
+    # Plain-ASCII Spanish or French passes a letters check, so look for the
+    # little words English can't do without: they're ~40% of English speech.
+    return len(words) >= 5 and sum(w in _COMMON_ENGLISH for w in words) / len(words) >= 0.2
+
+
+_COMMON_ENGLISH = set("""the a an and or but of to in on at for with from by about as is are was were
+be been being have has had do does did i you he she it we they me him her us them my your his its our
+their this that these those what which who how why when where not no so if then than there here just
+can could will would should all some any very really like know think going get got go one yeah okay
+it's i'm don't that's you're we're they're can't""".split())
 
 
 # --- Spelling ---------------------------------------------------------------
@@ -90,14 +100,18 @@ def _cardinal(n):
 
 def spell(word):
     """The model's letters for a transcript word, or [] when it can't be spelled
-    (other scripts, symbols). Numbers are read as words: 1999 as "nineteen
-    ninety nine", 42 as "forty two"."""
+    (other scripts, symbols, decimals). Whole numbers are read as words: 1999
+    as "nineteen ninety nine", 42 as "forty two"."""
     text = word.upper().replace("’", "'")
-    digits = re.sub(r"[^\d]", "", text)
-    if digits and re.fullmatch(r"[$€£]?[\d,]+(\.\d+)?%?[A-Z]{0,2}", re.sub(r"^[^\w$€£]+|[^\w%]+$", "", text)):
-        whole = int(digits[:12]) if len(digits) <= 12 else None
-        if whole is None:
+    if any(c.isdigit() for c in text):
+        # Only whole numbers are read out. Decimals, money, percentages and
+        # ordinals ("3.14", "$5", "20%", "1st") are said in ways we can't be
+        # sure of, so those words keep their transcriber times.
+        core = re.sub(r"^[^\w]+|[^\w]+$", "", text)
+        if not re.fullmatch(r"\d{1,3}(,\d{3})+|\d{1,12}", core):
             return []
+        digits = core.replace(",", "")
+        whole = int(digits)
         if 1100 <= whole <= 2099 and len(digits) == 4 and whole % 100:
             said = _cardinal(whole // 100) + " " + (_cardinal(whole % 100) if whole % 100 >= 10 else "oh " + _ONES[whole % 100])
         else:
