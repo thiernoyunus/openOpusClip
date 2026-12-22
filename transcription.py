@@ -1335,6 +1335,7 @@ def transcribe(video_path, model_size="base", backend=None, strip_words=False,
             # probes and the inline fallback can take over cleanly.
             reset_worker_client()
         else:
+            _align_word_times(video_path, result)
             _recover_silence_gaps(video_path, result)
             return result
 
@@ -1356,8 +1357,28 @@ def transcribe(video_path, model_size="base", backend=None, strip_words=False,
         result = _transcribe_faster_whisper(video_path, model, strip_words=strip_words,
                                             on_segment=on_segment)
 
+    _align_word_times(video_path, result)
     _recover_silence_gaps(video_path, result)
     return result
+
+
+def _align_word_times(video_path, result):
+    """Line each word up with the audio (word_align.py) so its start and end
+    are exact, before the silence pass reads the gaps between words. English
+    only; best-effort: never fail transcription over this."""
+    try:
+        import word_align
+
+        if not word_align.enabled() or not word_align.is_english(result):
+            return
+        from faster_whisper.audio import decode_audio
+
+        audio = decode_audio(video_path, sampling_rate=word_align.SAMPLE_RATE)
+        print("   🎯 Lining words up with the audio for exact timing...", flush=True)
+        moved = word_align.align_segments(result["segments"], audio)
+        print(f"   🎯 Exact word timing: {moved} word(s) lined up with the audio.")
+    except Exception as exc:
+        print(f"⚠️  Exact word timing skipped: {exc}")
 
 
 def _recover_silence_gaps(video_path, result):

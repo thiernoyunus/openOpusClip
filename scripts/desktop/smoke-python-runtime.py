@@ -60,6 +60,7 @@ import editor
 import main
 import transcription_worker
 import transcription
+import word_align
 import ffmpeg_utils
 import s3_uploader
 
