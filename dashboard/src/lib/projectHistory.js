@@ -91,8 +91,14 @@ export function removeProject(id) {
   return save(getProjects().filter((p) => p.id !== id));
 }
 
+// Asked when the project folder was already gone, e.g. deleted in Finder.
+export const MISSING_FOLDER_PROMPT = 'This project\'s folder is already gone (it may have been deleted outside the app, for example in Finder). Remove its card from the list?';
+
 // Keep the card unless the server confirms it removed the project folder.
-export async function deleteProject(apiUrl, id) {
+// When the server finds no folder at all, `onMissing` decides whether to drop
+// the card anyway (a missing folder can also mean the server is looking in
+// the wrong place, so the person confirms). Returns null when they say no.
+export async function deleteProject(apiUrl, id, { onMissing } = {}) {
   const res = await fetch(apiUrl(`/api/jobs/${encodeURIComponent(id)}`), { method: 'DELETE' });
   if (!res.ok) {
     const error = new Error(`Project deletion failed (${res.status})`);
@@ -100,6 +106,9 @@ export async function deleteProject(apiUrl, id) {
     throw error;
   }
   const result = await res.json();
+  if (result?.success === true && result?.removed !== true && result?.missing === true && onMissing) {
+    return (await onMissing()) ? removeProject(id) : null;
+  }
   if (result?.success !== true || result?.removed !== true) {
     throw new Error('Could not confirm that the project folder was deleted');
   }

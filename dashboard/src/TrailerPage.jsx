@@ -13,6 +13,7 @@ import {
   captureVideoFrame,
   progressFromLogs,
   repairDarkThumbnails,
+  MISSING_FOLDER_PROMPT,
 } from './lib/projectHistory';
 import ProjectThumb from './components/ProjectThumb';
 import { getApiUrl } from './config';
@@ -646,7 +647,8 @@ export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGem
                       e.stopPropagation();
                       if (!window.confirm('Delete this trailer? This permanently deletes the project and its files.')) return;
                       try {
-                        const remaining = await deleteProject(getApiUrl, p.id);
+                        const remaining = await deleteProject(getApiUrl, p.id, { onMissing: () => window.confirm(MISSING_FOLDER_PROMPT) });
+                        if (!remaining) return;
                         setProjects(remaining.filter(isTrailerProject));
                         if (p.id === jobId) {
                           setJobId(null);

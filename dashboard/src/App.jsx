@@ -11,7 +11,7 @@ import TranslatePage from './TranslatePage';
 import ProcessingModal from './components/ProcessingModal';
 import YouTubeAccess from './components/YouTubeAccess';
 import EditorView from './components/editor/EditorView';
-import { getProjects, addProject, updateProject, deleteProject, phaseFromLogs, titleFromPayload, thumbFromPayload, coverFromString, fetchVideoTitle, captureVideoFrame, isToolProject, progressFromLogs, repairDarkThumbnails } from './lib/projectHistory';
+import { getProjects, addProject, updateProject, deleteProject, MISSING_FOLDER_PROMPT, phaseFromLogs, titleFromPayload, thumbFromPayload, coverFromString, fetchVideoTitle, captureVideoFrame, isToolProject, progressFromLogs, repairDarkThumbnails } from './lib/projectHistory';
 import ProjectThumb from './components/ProjectThumb';
 import { getClipList, setClipList, addToClipList } from './lib/clipState';
 import { GEMINI_MODEL_STORAGE_KEY, getStoredGeminiModel } from './lib/geminiModels';
@@ -1234,7 +1234,8 @@ function App() {
         : `Delete "${p.title}"? This permanently deletes the project and its files.`;
       if (!window.confirm(confirmMessage)) return;
       try {
-        const remaining = await deleteProject(getApiUrl, p.id);
+        const remaining = await deleteProject(getApiUrl, p.id, { onMissing: () => window.confirm(MISSING_FOLDER_PROMPT) });
+        if (!remaining) return;
         setProjects(remaining);
         setProcessingJobIds((ids) => ids.filter((id) => id !== p.id));
         delete pollFailureCounts.current[p.id];

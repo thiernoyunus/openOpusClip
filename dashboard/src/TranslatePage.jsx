@@ -15,6 +15,7 @@ import {
   captureVideoFrame,
   progressFromLogs,
   fetchVideoTitle,
+  MISSING_FOLDER_PROMPT,
 } from './lib/projectHistory';
 import { getApiUrl } from './config';
 import { aiHeaders, hasAiKey } from './lib/aiSettings';
@@ -490,7 +491,8 @@ export default function TranslatePage({ onGoToSettings }) {
                       e.stopPropagation();
                       if (!window.confirm('Delete this translation? This permanently deletes the project and its files.')) return;
                       try {
-                        const remaining = await deleteProject(getApiUrl, p.id);
+                        const remaining = await deleteProject(getApiUrl, p.id, { onMissing: () => window.confirm(MISSING_FOLDER_PROMPT) });
+                        if (!remaining) return;
                         setProjects(remaining.filter(isTranslateProject));
                         if (p.id === jobId) { setJobId(null); setStatus('idle'); setShowModal(false); }
                       } catch (error) {
