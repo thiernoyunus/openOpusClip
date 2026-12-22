@@ -108,7 +108,7 @@ def spell(word):
         # ordinals ("3.14", "$5", "20%", "1st") are said in ways we can't be
         # sure of, so those words keep their transcriber times.
         core = re.sub(r"^[^\w]+|[^\w]+$", "", text)
-        if not re.fullmatch(r"\d{1,3}(,\d{3})+|\d{1,12}", core):
+        if re.search(r"[$€£¥%]", text) or not re.fullmatch(r"\d{1,3}(,\d{3})+|\d{1,12}", core):
             return []
         digits = core.replace(",", "")
         whole = int(digits)
