@@ -866,7 +866,8 @@ const MinimalWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, wor
 // the words on screen aren't the words being spoken, so there is nothing to
 // time a highlight to. Up to two lines of ~42 characters (translate.py rules).
 const SubtitleWord: React.FC<WordRenderArgs> = ({ word, style, fontStack, uppercase }) => (
-  <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 600, display: "inline-block", color: style.fontColor, textTransform: uppercase ? "uppercase" : "none", textShadow: "0 2px 6px rgba(0,0,0,0.6)" }}>{word}</span>
+  <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 600, display: "inline-block", color: style.fontColor, textTransform: uppercase ? "uppercase" : "none", // Soft shadow only on bare text; on a background box it just muddies the letters.
+textShadow: style.bgOpacity > 0 ? "none" : "0 2px 6px rgba(0,0,0,0.6)" }}>{word}</span>
 );
 
 // podcast — minimal viral podcast edit (SF-Pro-style): the key word is big and
@@ -1187,6 +1188,8 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     font: "Inter",
     // A translated subtitle (2 lines x 42 chars) stays one block.
     grouping: { maxWords: 24, maxChars: 90, maxDurationMs: 7000 },
+    // "Background box" in Customize puts a box behind the subtitle.
+    containerStyle: boxStyle,
     // main.py SUBTITLE_STYLE must match this.
     defaultStyle: { template: "subtitle", animation: "none", captionAnimation: "none", wordAnimation: "none", fontFamily: "Inter", fontSize: 46, fontWeight: 600, fontColor: "#FFFFFF", highlightColor: "#FFFFFF", borderColor: "#000000", borderWidth: 2, bgColor: "#000000", bgOpacity: 0, punctuation: true },
     renderWord: (args) => <SubtitleWord {...args} />,
