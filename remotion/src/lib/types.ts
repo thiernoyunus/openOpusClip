@@ -56,6 +56,11 @@ export interface CaptionWord {
    */
   occurrence?: number;
   /**
+   * Translated subtitles: the line ends after this word (the subtitle's own
+   * line break, placed by the subtitle rules). Used by the Subtitle style.
+   */
+  lineBreak?: boolean;
+  /**
    * RENDER-INTERNAL (transient): the owning clip's caption placement, attached by
    * remapCaptions so the renderer can position this word's block per-clip. NOT
    * persisted and NOT in the zod schema — never set on stored caption data.

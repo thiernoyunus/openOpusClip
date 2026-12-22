@@ -902,7 +902,7 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
             i === emphasisIndex &&
             style.verticalStack !== false;
 
-          return applyWordMotion(
+          const word_ = applyWordMotion(
             renderedWord,
             motion,
             gate,
@@ -912,6 +912,19 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
             { after: columnStack ? 0 : spacing.after[i], y: spacing.y },
             blockDir === "rtl",
             pushing ? { shift: wordPush.shifts[i], ref: wordPush.ref(i) } : null
+          );
+          // Subtitle style: keep the subtitle's own line break (a full-width,
+          // zero-height flex item starts the next line; the negative margin
+          // cancels the extra row gap it would add).
+          const lineBreak =
+            template.id === "subtitle" && word.lineBreak === true && !columnStack && i < block.words.length - 1;
+          return lineBreak ? (
+            <React.Fragment key={i}>
+              {word_}
+              <div style={{ flexBasis: "100%", height: 0, marginBottom: -Math.round(style.fontSize * 0.12) }} />
+            </React.Fragment>
+          ) : (
+            word_
           );
         })}
         {lineEmojis.length > 0 && (

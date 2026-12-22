@@ -576,15 +576,26 @@ def cue_caption_words(cues):
     renderer keeps a subtitle together on screen."""
     out = []
     for i, c in enumerate(cues):
-        words = _plain(c.get("text", "")).split()
+        lines = [ln.split() for ln in str(c.get("text", "")).split("\n")]
+        words = [w for ln in lines for w in ln]
         if not words:
             continue
+        # The last word of each line but the last: where translate.wrap broke
+        # the subtitle (Netflix line-break rules), so the renderer keeps it.
+        breaks, n = set(), 0
+        for ln in lines[:-1]:
+            n += len(ln)
+            if ln:
+                breaks.add(n - 1)
         s, e = float(c["start"]), float(c["end"])
         total = sum(len(w) + 1 for w in words)
         t = s
-        for w in words:
+        for k, w in enumerate(words):
             d = (e - s) * (len(w) + 1) / total
-            out.append({"text": w, "startMs": int(round(t * 1000)), "endMs": int(round((t + d) * 1000)), "cue": i})
+            word = {"text": w, "startMs": int(round(t * 1000)), "endMs": int(round((t + d) * 1000)), "cue": i}
+            if k in breaks:
+                word["lineBreak"] = True
+            out.append(word)
             t += d
     return out
 
