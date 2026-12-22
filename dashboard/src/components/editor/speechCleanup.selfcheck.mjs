@@ -105,4 +105,10 @@ const cut = (clips, a, b) => clips.flatMap((c) => {
     assert.deepStrictEqual(cuts, [{ startFrame: 55, endFrame: 145 }, { startFrame: 208, endFrame: 293 }]);
 }
 
+// Arabic/Urdu sentence ends get the sentence margin too.
+{
+    const framing = { clipInFrame: 0, source: { fps: 100, durationFrames: 1000 } };
+    assert.deepStrictEqual(detectPauseCuts([w('لماذا؟', 0, 500), w('لأن', 1500, 1800)], framing, 300), [{ startFrame: 57, endFrame: 143 }]);
+}
+
 console.log('speechCleanup selfcheck: ok');

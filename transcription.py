@@ -1250,8 +1250,11 @@ def _apply_silence_gaps(segments, silences, sure_silences=(), soft_silences=()):
     ]
     if len(words) < 2:
         return
+    # Each word's transcribed middle, taken before any pair moves an edge: a
+    # pulled-back edge must never pass it.
+    mids = [(w["start"] + w["end"]) / 2 for w in words]
     with_soft = _merge_ranges([*silences, *soft_silences]) if soft_silences else silences
-    for a, b in zip(words, words[1:]):
+    for i, (a, b) in enumerate(zip(words, words[1:])):
         if b["start"] - a["end"] > GAPLESS_S:
             lo, hi = a["end"], b["start"]
             pool = with_soft
@@ -1277,9 +1280,9 @@ def _apply_silence_gaps(segments, silences, sure_silences=(), soft_silences=()):
         if start - end > GAPLESS_S:
             for s, e in sure_silences:
                 if s < a["end"] <= e + GAPLESS_S:
-                    a["end"] = max(s, (a["start"] + a["end"]) / 2)
+                    a["end"] = max(s, mids[i])
                 if s - GAPLESS_S <= b["start"] < e:
-                    b["start"] = min(e, (b["start"] + b["end"]) / 2)
+                    b["start"] = min(e, mids[i + 1])
 
 
 # Single-word fillers from the editor's FILLER_WORDS (speechCleanup.js).
@@ -1370,7 +1373,7 @@ def _recover_silence_gaps(video_path, result):
         except Exception as exc:
             print(f"⚠️  Voice detector unavailable ({exc}); using volume-based silence detection.")
             silences, sure, soft = detect_silences(video_path), (), ()
-        if silences:
+        if silences or soft:
             _apply_silence_gaps(result["segments"], silences, sure, soft)
             print(f"   \U0001f507 Recovered {len(silences)} silence gap(s) in word timings.")
     except Exception as exc:

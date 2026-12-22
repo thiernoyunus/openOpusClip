@@ -163,8 +163,28 @@ def test_level_pass_gives_up_on_a_noisy_room():
     assert transcription.detect_quiet_levels(audio, SR) == ([], [])
 
 
+def test_pull_back_never_passes_the_transcribed_middle():
+    # "a" 0-2 touches "b"; the pause recovered is 1.6-1.9 and it's surely
+    # silent from 0.2. The edge may come back only to a's real middle (1.0).
+    assert _gap([("a", 0.0, 2.0), ("b", 2.0, 3.0)], [(1.6, 1.9)], [(0.2, 1.8)]) == (1.0, 1.9)
+
+
+def test_level_pauses_apply_when_silero_finds_none():
+    orig = transcription.detect_speech_gaps
+    transcription.detect_speech_gaps = lambda path, with_sure=False: ([], [], [(1.2, 1.6)])
+    try:
+        result = {"segments": [{"words": [
+            {"word": "a", "start": 0.0, "end": 1.0}, {"word": "b", "start": 1.5, "end": 2.5}]}]}
+        transcription._recover_silence_gaps("clip.mp4", result)
+    finally:
+        transcription.detect_speech_gaps = orig
+    w = result["segments"][0]["words"]
+    assert (w[0]["end"], w[1]["start"]) == (1.2, 1.5), w
+
+
 if __name__ == "__main__":
-    for t in (test_breath_inside_a_pause_counts_as_pause, test_soft_quiet_is_not_used_between_touching_words,
+    for t in (test_pull_back_never_passes_the_transcribed_middle, test_level_pauses_apply_when_silero_finds_none,
+              test_breath_inside_a_pause_counts_as_pause, test_soft_quiet_is_not_used_between_touching_words,
               test_level_pass_finds_breath_and_room_tone, test_level_pass_gives_up_on_a_noisy_room):
         t()
         print(f"✓ {t.__name__}")

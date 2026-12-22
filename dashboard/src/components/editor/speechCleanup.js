@@ -156,7 +156,7 @@ export function detectFillerCuts(captions, framing, chosen, isCut) {
  */
 const PAUSE_MARGIN_MS = 50;
 const SENTENCE_PAUSE_MARGIN_MS = 75;
-const SENTENCE_END = /[.!?…]["'”’)\]]*$/;
+const SENTENCE_END = /[.!?…؟۔]["'”’)\]]*$/;
 export function detectPauseCuts(captions, framing, thresholdMs = 300) {
     if (!captions || captions.length < 2) return [];
     const clipIn = framing.clipInFrame ?? 0;
