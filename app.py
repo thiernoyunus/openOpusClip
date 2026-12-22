@@ -2630,12 +2630,22 @@ def _translate_export_worker(task_id: str, job_id: str, out: str, params: dict):
         # The task id keeps two exports running at once from sharing a file.
         name = f"translated_{task_id[:12]}.mp4"
         style = params["style"]
+        began = time.time()
+
+        def progress(frac):
+            # Time left from the pace so far; skip the first few seconds, when
+            # the pace is still mostly start-up.
+            spent = time.time() - began
+            left = spent * (1 - frac) / frac if frac > 0.02 and spent > 3 else None
+            update(progress=round(frac, 3), eta_seconds=None if left is None else round(left))
+
         translate_mod.burn(
             os.path.join(out, data.get("video") or "original.mp4"), data["cues"],
             os.path.join(out, name), style=style["preset"], size=style["size"],
             position=style["position"], show_source=style["show_source"],
             aspect=params["aspect"], start=params["start"], end=params["end"],
             fonts_dir=os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts"),
+            on_progress=progress,
         )
         srt_name = name.replace(".mp4", ".srt")
         with open(os.path.join(out, srt_name), "w", encoding="utf-8") as f:

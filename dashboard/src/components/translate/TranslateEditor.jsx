@@ -3,6 +3,7 @@ import {
   ArrowLeft, Play, Pause, Download, Scissors, Merge, Trash2, Plus, Sparkles, Minimize2,
   Undo2, Redo2, Search, ZoomIn, ZoomOut, Flag, AlertTriangle, Check, Loader2,
 } from 'lucide-react';
+import Tip from './Tip';
 import { getApiUrl } from '../../config';
 import { aiHeaders } from '../../lib/aiSettings';
 import { isRtl } from '../../lib/translateLanguages';
@@ -365,8 +366,8 @@ export default function TranslateEditor({ jobId, onClose }) {
           <div className="text-[11px] text-muted">{data.source_language && data.source_language !== 'auto' ? `${data.source_language} → ` : ''}{data.target_language} · {cues.length} subtitles</div>
         </div>
         <div className="flex-1" />
-        <button onClick={undo} disabled={!hist.past} className="p-1.5 rounded-lg hover:bg-white/5 text-muted hover:text-fg disabled:opacity-30" title="Undo (Ctrl/Cmd+Z)"><Undo2 size={16} /></button>
-        <button onClick={redo} disabled={!hist.future} className="p-1.5 rounded-lg hover:bg-white/5 text-muted hover:text-fg disabled:opacity-30" title="Redo (Shift+Ctrl/Cmd+Z)"><Redo2 size={16} /></button>
+        <Tip text="Undo (Ctrl/Cmd+Z)" side="bottom"><button onClick={undo} disabled={!hist.past} aria-label="Undo" className="p-1.5 rounded-lg hover:bg-white/5 text-muted hover:text-fg disabled:opacity-30"><Undo2 size={16} /></button></Tip>
+        <Tip text="Redo (Shift+Ctrl/Cmd+Z)" side="bottom"><button onClick={redo} disabled={!hist.future} aria-label="Redo" className="p-1.5 rounded-lg hover:bg-white/5 text-muted hover:text-fg disabled:opacity-30"><Redo2 size={16} /></button></Tip>
         <span className="text-[11px] text-muted w-16 text-right">
           {saveState === 'saved' ? <span className="inline-flex items-center gap-1"><Check size={12} /> Saved</span> : saveState === 'error' ? <span className="text-red-400">Not saved</span> : 'Saving…'}
         </span>
@@ -418,14 +419,23 @@ export default function TranslateEditor({ jobId, onClose }) {
             <button onClick={togglePlay} className="p-1.5 rounded-lg hover:bg-white/5" aria-label={playing ? 'Pause' : 'Play'}>{playing ? <Pause size={16} /> : <Play size={16} />}</button>
             <span className="font-mono text-muted">{fmtTime(currentTime)} / {fmtTime(duration, false)}</span>
             <div className="flex-1" />
-            <button onClick={() => changeRange({ start: +currentTime.toFixed(3) })} className="flex items-center gap-1 px-2 py-1 rounded border border-edge hover:bg-white/5" title="Mark where the exported part starts"><Flag size={12} /> In {range.start != null ? fmtTime(range.start, false) : ''}</button>
-            <button onClick={() => changeRange({ end: +currentTime.toFixed(3) })} className="flex items-center gap-1 px-2 py-1 rounded border border-edge hover:bg-white/5" title="Mark where the exported part ends"><Flag size={12} /> Out {range.end != null ? fmtTime(range.end, false) : ''}</button>
+            <Tip text="Export just a part of the video: move the playhead and set where the part starts and ends. It shows as a band on the timeline, and Export offers it as “Marked part”.">
+              <span className="text-muted cursor-help">Export a part:</span>
+            </Tip>
+            <Tip text="The marked part starts at the playhead">
+              <button onClick={() => changeRange({ start: +currentTime.toFixed(3) })} className="flex items-center gap-1 px-2 py-1 rounded border border-edge hover:bg-white/5"><Flag size={12} /> {range.start != null ? `Start ${fmtTime(range.start, false)}` : 'Set start'}</button>
+            </Tip>
+            <Tip text="The marked part ends at the playhead">
+              <button onClick={() => changeRange({ end: +currentTime.toFixed(3) })} className="flex items-center gap-1 px-2 py-1 rounded border border-edge hover:bg-white/5"><Flag size={12} /> {range.end != null ? `End ${fmtTime(range.end, false)}` : 'Set end'}</button>
+            </Tip>
             {(range.start != null || range.end != null) && (
-              <button onClick={() => changeRange({ start: null, end: null })} className="text-muted hover:text-fg">Clear</button>
+              <Tip text="Remove the marks and go back to exporting the whole video">
+                <button onClick={() => changeRange({ start: null, end: null })} className="text-muted hover:text-fg">Clear</button>
+              </Tip>
             )}
             <div className="w-px h-5 bg-edge mx-1" />
-            <button onClick={() => setZoom((z) => Math.max(8, z / 1.5))} className="p-1 rounded hover:bg-white/5 text-muted" aria-label="Zoom out"><ZoomOut size={15} /></button>
-            <button onClick={() => setZoom((z) => Math.min(400, z * 1.5))} className="p-1 rounded hover:bg-white/5 text-muted" aria-label="Zoom in"><ZoomIn size={15} /></button>
+            <Tip text="Zoom out on the timeline"><button onClick={() => setZoom((z) => Math.max(8, z / 1.5))} className="p-1 rounded hover:bg-white/5 text-muted" aria-label="Zoom out"><ZoomOut size={15} /></button></Tip>
+            <Tip text="Zoom in on the timeline"><button onClick={() => setZoom((z) => Math.min(400, z * 1.5))} className="p-1 rounded hover:bg-white/5 text-muted" aria-label="Zoom in"><ZoomIn size={15} /></button></Tip>
           </div>
 
           <SubtitleTimeline
@@ -487,8 +497,8 @@ export default function TranslateEditor({ jobId, onClose }) {
                         <span>→</span>
                         <TimeBox value={c.end} onCommit={(t) => setTime(i, 'end', t)} />
                         <div className="flex-1" />
-                        <span className={speed > RULES.maxCps ? 'text-amber-400' : ''} title="Reading speed, characters per second (20 or less is comfortable)">{Math.round(speed)} cps</span>
-                        {probs.length > 0 && <AlertTriangle size={12} className="text-amber-400 ml-1" title={probs.map((p) => p.label).join(', ')} />}
+                        <Tip text="Reading speed, characters per second (20 or less is comfortable)"><span className={`cursor-help ${speed > RULES.maxCps ? 'text-amber-400' : ''}`}>{Math.round(speed)} cps</span></Tip>
+                        {probs.length > 0 && <Tip text={probs.map((p) => p.label).join(', ')}><span className="ml-1 inline-flex cursor-help"><AlertTriangle size={12} className="text-amber-400" /></span></Tip>}
                       </div>
                       {c.source && <div dir={srcRtl ? 'rtl' : 'auto'} className="mt-1 text-xs text-zinc-500 leading-relaxed">{c.source}</div>}
                       {editing === i ? (
@@ -525,13 +535,13 @@ export default function TranslateEditor({ jobId, onClose }) {
                       {active && (
                         <div className="mt-1.5 flex items-center gap-0.5 text-muted">
                           <span className="text-[10px] mr-auto">{lines.map((l) => l.length).join(' · ')} chars{probs.length ? ` · ${probs.map((p) => p.label).join(', ')}` : ''}</span>
-                          <IconBtn title="Translate again" busy={aiBusy === i} onClick={() => askAi(i, '')}><Sparkles size={14} /></IconBtn>
-                          <IconBtn title="Make it shorter" busy={aiBusy === i} onClick={() => askAi(i, 'Make it noticeably shorter so it is easy to read, keep the meaning.')}><Minimize2 size={14} /></IconBtn>
-                          <IconBtn title="Re-break the lines" onClick={() => updateCue(i, { text: wrap(c.text) })}><span className="text-[10px] font-semibold">¶</span></IconBtn>
-                          <IconBtn title="Split at the playhead" onClick={() => split(i)}><Scissors size={14} /></IconBtn>
-                          <IconBtn title="Merge with the next one" onClick={() => merge(i)}><Merge size={14} /></IconBtn>
-                          <IconBtn title="Add a subtitle after this one" onClick={() => addAfter(i)}><Plus size={14} /></IconBtn>
-                          <IconBtn title="Delete" onClick={() => remove(i)}><Trash2 size={14} /></IconBtn>
+                          <IconBtn title="Translate again" tip="Translate again: ask the AI for a fresh translation of this line" busy={aiBusy === i} onClick={() => askAi(i, '')}><Sparkles size={14} /></IconBtn>
+                          <IconBtn title="Make it shorter" tip="Make it shorter: the AI rewrites it with fewer words, same meaning" busy={aiBusy === i} onClick={() => askAi(i, 'Make it noticeably shorter so it is easy to read, keep the meaning.')}><Minimize2 size={14} /></IconBtn>
+                          <IconBtn title="Re-break the lines" tip="Re-break the lines: split the text into two even lines" onClick={() => updateCue(i, { text: wrap(c.text) })}><span className="text-[10px] font-semibold">¶</span></IconBtn>
+                          <IconBtn title="Split at the playhead" tip="Split in two where the playhead is" onClick={() => split(i)}><Scissors size={14} /></IconBtn>
+                          <IconBtn title="Merge with the next one" tip="Join with the next subtitle" onClick={() => merge(i)}><Merge size={14} /></IconBtn>
+                          <IconBtn title="Add a subtitle after this one" tip="Add a new empty subtitle after this one" onClick={() => addAfter(i)}><Plus size={14} /></IconBtn>
+                          <IconBtn title="Delete" tip="Delete this subtitle" onClick={() => remove(i)}><Trash2 size={14} /></IconBtn>
                         </div>
                       )}
                     </div>
@@ -606,17 +616,18 @@ export default function TranslateEditor({ jobId, onClose }) {
   );
 }
 
-function IconBtn({ title, onClick, busy, children }) {
+function IconBtn({ title, tip, onClick, busy, children }) {
   return (
-    <button
-      type="button"
-      title={title}
-      aria-label={title}
-      disabled={busy}
-      onClick={(e) => { e.stopPropagation(); onClick(); }}
-      className="p-1.5 rounded hover:bg-white/10 hover:text-fg disabled:opacity-50"
-    >
-      {busy ? <Loader2 size={14} className="animate-spin" /> : children}
-    </button>
+    <Tip text={tip || title}>
+      <button
+        type="button"
+        aria-label={title}
+        disabled={busy}
+        onClick={(e) => { e.stopPropagation(); onClick(); }}
+        className="p-1.5 rounded hover:bg-white/10 hover:text-fg disabled:opacity-50"
+      >
+        {busy ? <Loader2 size={14} className="animate-spin" /> : children}
+      </button>
+    </Tip>
   );
 }

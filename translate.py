@@ -21,6 +21,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 
 MAX_LINE = 42
 MAX_LINES = 2
@@ -465,9 +466,10 @@ ASPECTS = {"original": None, "9:16": (1080, 1920), "1:1": (1080, 1080), "16:9": 
 
 
 def burn(video, cues, out_path, style="netflix", size=1.0, position="bottom", show_source=False,
-         aspect="original", start=None, end=None, fonts_dir=None):
+         aspect="original", start=None, end=None, fonts_dir=None, on_progress=None):
     """Write an MP4 with the subtitles burned in. Other aspects fit the whole
-    picture on a blurred fill of itself (nothing is cropped off a lecture)."""
+    picture on a blurred fill of itself (nothing is cropped off a lecture).
+    on_progress(fraction) is called as ffmpeg works through the video."""
     src_w, src_h = probe_size(video)
     target = ASPECTS.get(aspect)
     w, h = target if target else (src_w - src_w % 2, src_h - src_h % 2)
@@ -495,10 +497,39 @@ def burn(video, cues, out_path, style="netflix", size=1.0, position="bottom", sh
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out_path]
     # With -ss before -i the timestamps restart at 0, matching the shifted cues.
-    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
-    if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or "ffmpeg failed").strip()[-600:])
+    total = _span_seconds(video, start, end)
+    cmd[3:3] = ["-progress", "pipe:1", "-nostats"]
+    # stderr goes to a file so a chatty ffmpeg can't fill the pipe and stall.
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as err:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, text=True, errors="replace")
+        for line in proc.stdout:
+            key, _, val = line.strip().partition("=")
+            if key == "out_time_us" and on_progress and total:
+                try:
+                    on_progress(min(0.99, max(0.0, int(val) / 1e6 / total)))
+                except ValueError:
+                    pass
+        proc.wait()
+        if proc.returncode != 0:
+            err.seek(0)
+            raise RuntimeError((err.read() or "ffmpeg failed").strip()[-600:])
+    if on_progress:
+        on_progress(1.0)
     return out_path
+
+
+def _span_seconds(video, start, end):
+    """Length of the part being exported, or None when it can't be read."""
+    try:
+        dur = float(subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", video],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip())
+    except (subprocess.CalledProcessError, ValueError, OSError):
+        return None
+    s = float(start) if start is not None else 0.0
+    e = min(float(end), dur) if end is not None else dur
+    return e - s if e > s else None
 
 
 # --- Pipeline entry (main.py --mode translate) ---------------------------------
