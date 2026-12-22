@@ -2140,7 +2140,43 @@ async def get_source_transcript(job_id: str):
     }
 
 
-def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: float, end_sec: float):
+def _clip_translation(output_dir: str, clip_index: int):
+    """The clip's translation settings ({target_language, ...}) when it was made
+    with "Translate captions", else None."""
+    json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
+    if not json_files:
+        return None
+    try:
+        with open(json_files[0]) as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+    shorts = data.get("shorts") or []
+    if not (0 <= clip_index < len(shorts)) or not shorts[clip_index].get("translation"):
+        return None
+    return {**(data.get("translate_clips") or {}), **shorts[clip_index]["translation"]}
+
+
+def _translated_extension_words(ext: dict, cues: list, captions_origin: int, src_fps: float):
+    """Translated subtitle words for an appended section, on the editor's ms
+    axis (see _extension_caption_words). Cue numbers are offset by the section's
+    frame position so they never join a subtitle already in the clip."""
+    frame_offset = int(ext.get("frameOffset", 0))
+    words = []
+    for w in translate_mod.cue_caption_words(cues):
+        fs = frame_offset + round(w["startMs"] / 1000 * src_fps)
+        fe = frame_offset + round(w["endMs"] / 1000 * src_fps)
+        words.append({
+            "text": w["text"],
+            "startMs": int((fs - captions_origin) / src_fps * 1000),
+            "endMs": int((fe - captions_origin) / src_fps * 1000),
+            "cue": frame_offset * 1000 + w["cue"],
+        })
+    return words
+
+
+def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: float, end_sec: float,
+                     ai: Optional["llm.LLMSettings"] = None):
     """Cut [start_sec, end_sec) from original.mp4, re-encode it to match the
     clip's editor source exactly, append it to the end of that _source.mp4, and
     record the extension so captions/framing can reference the appended frames.
@@ -2167,6 +2203,23 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
             return _fail("Could not read the clip source video parameters.")
 
         old_frames = _probe_frame_count(source_path, fps)
+
+        # 0. A translated clip gets the added part translated too. Done first,
+        # so a translation problem fails before the clip's source is changed.
+        cues = None
+        translation = _clip_translation(output_dir, clip_index)
+        if translation and ai is not None:
+            json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
+            with open(json_files[0]) as f:
+                transcript = json.load(f).get("transcript") or {}
+            try:
+                cues = translate_mod.translate_clip(
+                    transcript, start_sec, end_sec, llm.make_client(ai), ai.model,
+                    source=translation.get("source_language") or "auto",
+                    target=translation.get("target_language") or "English",
+                )
+            except Exception as e:  # noqa: BLE001 — surface it; nothing changed yet
+                return _fail(f"Could not translate the added part: {str(e)[:200]}")
 
         # 1. Cut + re-encode the requested section to match the editor source.
         seg_path = os.path.join(output_dir, f".extend_{task_id}_seg.mp4")
@@ -2244,7 +2297,10 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
                 with open(tmp_meta, "w") as f:
                     json.dump(data, f, indent=2)
                 os.replace(tmp_meta, json_files[0])
-            words = _extension_caption_words(ext_record, transcript, origin, src_fps)
+            if cues is not None:
+                words = _translated_extension_words(ext_record, cues, origin, src_fps)
+            else:
+                words = _extension_caption_words(ext_record, transcript, origin, src_fps)
 
         # 5. Reframe the appended frames the same way the pipeline framed the
         # original clip (scene detection + face tracking + smoothed camera),
@@ -2324,7 +2380,8 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
 
 
 @app.post("/api/clips/{job_id}/{clip_index}/extend")
-async def extend_clip(job_id: str, clip_index: int, req: ExtendClipRequest, background_tasks: BackgroundTasks):
+async def extend_clip(job_id: str, clip_index: int, req: ExtendClipRequest, background_tasks: BackgroundTasks,
+                      request: Request):
     """Kick off appending a section [start_sec, end_sec) of the full original
     video onto the end of this clip's editor source. Returns a task_id to poll."""
     if not _safe_job_id(job_id):
@@ -2348,6 +2405,10 @@ async def extend_clip(job_id: str, clip_index: int, req: ExtendClipRequest, back
     if not glob.glob(os.path.join(output_dir, f"*_clip_{clip_index + 1}_source.mp4")):
         raise HTTPException(status_code=404, detail="Editor source for this clip was not found")
 
+    # A clip made with "Translate captions" needs the AI provider to translate
+    # the added part; ask for the key now rather than after the cut.
+    ai = _request_ai(request) if _clip_translation(output_dir, clip_index) else None
+
     task_id = str(uuid.uuid4())
     with extend_tasks_lock:
         # Prune finished tasks older than an hour so this dict can't grow forever.
@@ -2356,7 +2417,7 @@ async def extend_clip(job_id: str, clip_index: int, req: ExtendClipRequest, back
             if now - t.get("created_at", 0) > 3600:
                 extend_tasks.pop(tid, None)
         extend_tasks[task_id] = {"status": "pending", "created_at": now}
-    background_tasks.add_task(_run_extend_task, task_id, job_id, clip_index, start_sec, end_sec)
+    background_tasks.add_task(_run_extend_task, task_id, job_id, clip_index, start_sec, end_sec, ai)
     return {"task_id": task_id}
 
 
