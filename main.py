@@ -308,8 +308,14 @@ def run_logged_command(command, label, output_path=None, check=False, interval=1
     # A temp file has no such limit and avoids spinning up a reader thread.
     with tempfile.TemporaryFile() as stderr_file:
         process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=stderr_file)
-        while process.poll() is None:
-            time.sleep(interval)
+        # wait() returns the moment ffmpeg exits; `interval` only paces the log
+        # line (sleeping it out held every short step for a full 10s).
+        while True:
+            try:
+                process.wait(timeout=interval)
+                break
+            except subprocess.TimeoutExpired:
+                pass
             message = f"   ⏳ {label} still running ({time.time() - start:.0f}s)"
             if output_path and os.path.exists(output_path):
                 message += f", output {os.path.getsize(output_path) / (1024 * 1024):.1f} MB"
