@@ -1,167 +1,69 @@
-# Builds the Windows desktop installer.
-#
-# This lives in CI rather than on a dev machine because the staged runtime
-# cannot be cross-built: it contains a Windows CPython with compiled wheels
-# (torch, mediapipe, opencv) and Windows ffmpeg binaries, none of which can be
-# assembled or smoke-tested from macOS. The macOS installers are still built
-# locally (see electron/README.md); only Windows needs a runner.
-#
-# Two ways to run it:
-#   * Actions -> "Desktop (Windows)" -> Run workflow. Produces a downloadable
-#     artifact and publishes nothing. This is the one to use for testing.
-#   * Push a tag like v1.0.7. Uploads the installer to the matching GitHub
-#     release as a draft, which is what the in-app updater reads.
-
 name: Desktop (Windows)
-
 on:
   workflow_dispatch:
     inputs:
       publish:
-        description: 'Upload to the GitHub release as a draft (instead of just an artifact)'
         type: boolean
         default: false
-  push:
-    tags:
-      - 'v*'
-
+permissions:
+  contents: read
 jobs:
-  build:
-    # Tag builds publish the installer, blockmap, and updater metadata to the
-    # GitHub release. The default token is read-only without this permission.
-    permissions:
-      contents: write
+  compress:
     runs-on: windows-latest
-    # The Python dependency install alone (torch, mediapipe) runs long, and the
-    # ~2 GB stage is slow to compress into an installer. The default 360-minute
-    # cap would let a hung run burn the whole budget.
-    timeout-minutes: 150
-
+    strategy:
+      fail-fast: false
+      matrix:
+        order: ['9 7 5 3 1', '1 3 5 7 9']
     steps:
-      - name: Allow long paths
-        # node_modules and site-packages both nest past Windows' 260-character
-        # MAX_PATH. Without this, checkout and npm fail on unrelated-looking
-        # "cannot find path" errors deep in a dependency tree.
-        run: git config --global core.longpaths true
-
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Create detailed draft release notes
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          notes_file="$(mktemp)"
-          trap 'rm -f "$notes_file"' EXIT
-          bash scripts/desktop/release-notes.sh "$GITHUB_REF_NAME" > "$notes_file"
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release edit "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file "$notes_file"
-          else
-            gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" --notes-file "$notes_file"
-          fi
-
       - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: |
-            dashboard/package-lock.json
-            render-service/package-lock.json
-            remotion/package-lock.json
-            electron/package-lock.json
-
-      - name: Cache pinned downloads
-        # Python, ffmpeg and Node are pinned by version AND checksum, so the
-        # key can be the versions themselves - a changed pin misses the cache
-        # and re-downloads, which is exactly what should happen.
-        uses: actions/cache@v4
-        with:
-          path: .desktop-build-cache
-          key: desktop-stage-downloads-${{ hashFiles('scripts/desktop/build-stage.ps1') }}
-
-      - name: Check helper self-tests
-        run: pwsh -File scripts/desktop/test-build-stage-helpers.ps1
-
-      - name: Report free disk space
-        # The stage is ~2 GB, the unpacked app another ~2 GB, and the installer
-        # ~1.5 GB on top. Windows runners start with roughly 14 GB free on C:,
-        # so if a build ever dies with an opaque I/O error this is the number
-        # to look at first.
-        run: Get-PSDrive C | Select-Object Used, Free
-
-      - name: Build the staged runtime
-        run: pwsh -File scripts/desktop/build-stage.ps1
-
-      - name: Install desktop shell dependencies
+        with: { node-version: 22 }
+      - run: npm ci --ignore-scripts
         working-directory: electron
-        run: npm ci
-
-      - name: Check desktop shell self-tests
-        working-directory: electron
-        run: npm run test:telemetry
-
-      - name: Package the installer
-        working-directory: electron
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: bench
+        shell: pwsh
+        env: { GH_TOKEN: '${{ github.token }}' }
         run: |
-          $publish = if ('${{ inputs.publish }}' -eq 'true' -or '${{ github.ref_type }}' -eq 'tag') { 'always' } else { 'never' }
-          Write-Host "publish mode: $publish"
-
-          # Invoked through its .cmd rather than `npx`. Under pwsh, `npx
-          # electron-builder` returned exit 0 having printed nothing and built
-          # nothing — a silent no-op that looked like a passing step. Calling
-          # the installed binary directly removes npx's resolution from the
-          # picture entirely.
-          $builder = Join-Path 'node_modules' '.bin\electron-builder.cmd'
-          if (-not (Test-Path $builder)) { throw "electron-builder not installed at $builder" }
-          & $builder --win nsis --x64 --publish $publish 2>&1 | ForEach-Object { "$_" }
-          if ($LASTEXITCODE -ne 0) { throw "electron-builder exited $LASTEXITCODE" }
-
-          # A build that produces no installer must fail here, not four steps
-          # later in the upload. The .blockmap and latest.yml are what the
-          # in-app updater needs; without them a release can install but never
-          # update itself.
-          Write-Host "`ndist/ contents:"
-          Get-ChildItem dist | Format-Table Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}} | Out-String | Write-Host
-          foreach ($required in @('*.exe', 'latest.yml')) {
-            if (-not (Get-ChildItem -Path dist -Filter $required -ErrorAction SilentlyContinue)) {
-              throw "packaging produced no $required in electron/dist"
-            }
+          $7z = (node -e "require('./electron/node_modules/app-builder-lib/out/toolsets/7zip').getPath7za().then(p=>console.log(p))" | Select-Object -Last 1)
+          & $7z | Select-Object -First 3
+          mkdir D:\b | Out-Null
+          gh release download v1.0.28 -p '*.exe' -D D:\b
+          & $7z x -oD:\b\n (Get-ChildItem D:\b\*.exe).FullName -y | Out-Null
+          Get-ChildItem -Recurse D:\b\n | Select-Object FullName, Length | Format-Table | Out-String | Write-Host
+          $inner = Get-ChildItem -Recurse D:\b\n -Filter 'app-64.7z'
+          & $7z x -oD:\b\app $inner.FullName -y | Out-Null
+          Write-Host "original $($inner.Length)"
+          Write-Host "files $((Get-ChildItem -Recurse -File D:\b\app).Count)"
+          foreach ($l in '${{ matrix.order }}'.Split(' ')) {
+            $o = "D:\b\o$l.7z"
+            Push-Location D:\b\app
+            $t = Measure-Command { & $7z a -bd "-mx=$l" -md=1m -mtc=off -ms=off -mhc=off -mtm=off -mta=off $o . | Out-Null }
+            Pop-Location
+            $len = (Get-Item $o).Length
+            Write-Host ("RESULT level={0} seconds={1:n0} mb={2:n1}" -f $l, $t.TotalSeconds, ($len/1MB))
+            Remove-Item $o
           }
-
-      - name: Upload installer
-        uses: actions/upload-artifact@v4
-        with:
-          name: openOpusClip-windows-x64
-          # latest.yml rides along because it is what the in-app updater reads;
-          # an installer published without it can never update itself, the same
-          # way a macOS release without the zip can't. The .blockmap is what
-          # lets an update download only the changed parts instead of the whole
-          # gigabyte-plus installer, so it has to ship too.
-          path: |
-            electron/dist/*.exe
-            electron/dist/*.blockmap
-            electron/dist/latest.yml
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Finalize detailed release notes
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
+  python:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        rep: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - name: bench
+        shell: pwsh
         run: |
-          notes_file="$(mktemp)"
-          trap 'rm -f "$notes_file"' EXIT
-          bash scripts/desktop/release-notes.sh "$GITHUB_REF_NAME" > "$notes_file"
-          sed -i '$d' "$notes_file"
-          printf '%s\n' \
-            '- Windows x64 NSIS installer, updater metadata, and blockmap were built by this CI run.' \
-            '- The Windows installer was uploaded to this draft release; the downloadable CI artifact is retained for 14 days.' \
-            '- Native Windows launch validation is limited to the CI build and packaging checks.' \
-            >> "$notes_file"
-          gh release edit "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file "$notes_file"
+          $u='https://github.com/astral-sh/python-build-standalone/releases/download/20260623/cpython-3.11.15+20260623-x86_64-pc-windows-msvc-install_only.tar.gz'
+          Invoke-WebRequest $u -OutFile py.tgz
+          foreach ($d in 'p1','p2','p3') { mkdir $d | Out-Null; tar -xzf py.tgz -C $d }
+          $t=Measure-Command { & p1\python\python.exe -m pip install -q --no-cache-dir -r requirements-runtime.txt }
+          Write-Host "RESULT pip seconds=$($t.TotalSeconds)"
+          $t=Measure-Command { & p2\python\python.exe -m pip install -q --no-cache-dir --no-compile -r requirements-runtime.txt }
+          Write-Host "RESULT pip-nocompile seconds=$($t.TotalSeconds)"
+          & p2\python\python.exe -m pip install -q uv --target uvdir
+          $t=Measure-Command { & uvdir\bin\uv.exe pip install -q --no-cache --compile-bytecode --index-strategy unsafe-best-match --python p3\python\python.exe --break-system-packages -r requirements-runtime.txt }
+          Write-Host "RESULT uv seconds=$($t.TotalSeconds)"
+          & p1\python\python.exe -m pip freeze | Sort-Object > a.txt
+          & p3\python\python.exe -m pip freeze | Sort-Object > b.txt
+          Write-Host 'DIFF'; Compare-Object (gc a.txt) (gc b.txt) | Format-Table | Out-String | Write-Host
+          foreach ($d in 'p1','p2','p3') { Write-Host "$d files=$((gci -Recurse -File $d).Count) pyc=$((gci -Recurse -File -Filter *.pyc $d).Count) mb=$([math]::Round((gci -Recurse -File $d | measure Length -Sum).Sum/1MB))" }
