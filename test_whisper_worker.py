@@ -291,6 +291,44 @@ def test_start_whisper_worker_bounds_ready_wait():
         app._stop_whisper_worker()
 
 
+def test_models_are_freed_after_use():
+    """release_models() must drop every cached model (they are 1-4 GB each),
+    including MLX's, whose module is shadowed by a function of the same name."""
+    import types
+    from unittest.mock import patch
+    import transcription
+    import word_align
+
+    transcription._MODEL_CACHE[("base", "cpu", "int8")] = object()
+    word_align._session = object()
+    holder = types.SimpleNamespace(model=object(), model_path="x")
+    mlx = types.SimpleNamespace(ModelHolder=holder)
+    with patch.dict(sys.modules, {"mlx_whisper.transcribe": mlx}):
+        transcription.release_models()
+    assert not transcription._MODEL_CACHE
+    assert word_align._session is None
+    assert holder.model is None and holder.model_path is None
+
+
+def test_worker_unloads_only_when_idle():
+    from unittest.mock import patch
+    import transcription_worker as w
+
+    calls = []
+    with patch.object(w, "release_models", lambda: calls.append(1)), \
+            patch.object(w, "IDLE_UNLOAD_S", 300.0), \
+            patch.object(w, "_last_job_done", None):
+        w._unload_if_idle(1000.0)      # nothing ever loaded
+        w._last_job_done = 1000.0
+        w._unload_if_idle(1299.0)      # still warm for the next video
+        with w._MODEL_LOCK:
+            w._unload_if_idle(2000.0)  # a job is running
+        assert calls == []
+        w._unload_if_idle(2000.0)
+        w._unload_if_idle(3000.0)      # already unloaded: not again
+        assert calls == [1]
+
+
 if __name__ == "__main__":
     test_protocol_round_trip_missing_file_surfaces_as_error()
     print("✓ protocol round-trip (missing-file error path)")
@@ -306,4 +344,8 @@ if __name__ == "__main__":
     print("✓ worker self-exits on a stuck job past its timeout ceiling")
     test_start_whisper_worker_bounds_ready_wait()
     print("✓ worker startup gives up (doesn't hang) when READY never arrives")
+    test_models_are_freed_after_use()
+    print("✓ speech models are freed after use")
+    test_worker_unloads_only_when_idle()
+    print("✓ worker unloads its model only when idle")
     print("\nAll Whisper worker self-checks passed.")

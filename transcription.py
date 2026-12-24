@@ -7,6 +7,7 @@ import os
 import platform
 import socket as _socket
 import subprocess
+import sys
 import uuid
 from functools import lru_cache
 
@@ -232,6 +233,42 @@ def _load_faster_whisper(model_size, device, compute_type):
         model = WhisperModel(model_size, device=device, compute_type=compute_type)
         _MODEL_CACHE[key] = model
         return model
+
+
+def release_models():
+    """Drop every loaded speech model and give the memory back to the system.
+    A model is 1-4 GB and useless once the words are known, but it used to sit
+    in memory through the whole reframing/encoding stage. The next transcribe()
+    simply loads it again (seconds)."""
+    import ctypes
+    import gc
+
+    _load_cohere_mlx.cache_clear()
+    _load_cohere_torch.cache_clear()
+    with _MODEL_BUILD_LOCK:
+        _MODEL_CACHE.clear()
+    word_align = sys.modules.get("word_align")
+    if word_align is not None:
+        word_align.unload()
+    # Not the `mlx_whisper.transcribe` attribute: the package shadows that
+    # module with its function of the same name.
+    mlx_module = sys.modules.get("mlx_whisper.transcribe")
+    if mlx_module is not None:
+        mlx_module.ModelHolder.model = None
+        mlx_module.ModelHolder.model_path = None
+    gc.collect()
+    mlx_core = sys.modules.get("mlx.core")
+    if mlx_core is not None and hasattr(mlx_core, "clear_cache"):
+        mlx_core.clear_cache()
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    if sys.platform.startswith("linux"):
+        try:
+            # glibc keeps freed blocks for itself unless asked.
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except (OSError, AttributeError):
+            pass  # musl
 
 
 def _word_dict(word, strip=False):
