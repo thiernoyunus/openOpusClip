@@ -12,9 +12,9 @@
     "package": "electron-builder --mac dir --arm64",
     "package:arm64": "electron-builder --mac dmg zip --arm64",
     "package:x64": "electron-builder --mac dmg zip --x64",
-    "package:both": "electron-builder --mac dmg zip --arm64 --x64",
+    "package:both": "node scripts/package-both.js",
     "package:win": "electron-builder --win nsis --x64",
-    "test:mac-update": "node --test prune-python-bytecode.test.js check-mac-update-zip.test.js"
+    "test:mac-update": "node --test prune-python-bytecode.test.js check-mac-update-zip.test.js package-both.test.js"
   },
   "devDependencies": {
     "electron": "^44.12.1",
