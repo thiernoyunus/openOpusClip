@@ -43,6 +43,12 @@ pip install -r requirements.txt
 uvicorn app:app --host 0.0.0.0 --port 8000
 ```
 
+### Check everything before pushing
+```bash
+scripts/check.sh               # all lint, type checks, builds and tests, at the same time
+scripts/check.sh python lint   # only the checks whose name contains one of these words
+```
+
 ## Architecture
 
 ### Core Processing Pipeline
