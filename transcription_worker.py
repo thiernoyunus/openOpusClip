@@ -129,18 +129,25 @@ def _send_message(conn, payload):
         conn.sendall(data)
 
 
+class _ClientGone(BaseException):
+    """The client hung up (job cancelled), so nobody wants this transcript.
+    Not an Exception on purpose: _do_transcribe treats those as an MLX
+    failure and would redo the whole job with Faster-Whisper."""
+
+
 def _make_progress_sender(conn, req_id):
-    """Return a progress callback that silently swallows transport errors.
-    Prevents BrokenPipeError from being misclassified as an MLX/faster-whisper
-    failure, which would trigger an unnecessary full re-transcription."""
+    """Return a progress callback that stops the transcription once the
+    client has disconnected, so the next job does not wait behind it."""
     def _send(seg):
         try:
             _send_message(conn, {
                 "id": req_id,
                 "progress": f"   [{seg.get('start', 0):.2f}s -> {seg.get('end', 0):.2f}s] {seg.get('text', '')}",
             })
+        except ConnectionError:
+            raise _ClientGone() from None
         except Exception:
-            pass  # client gone; best-effort progress
+            pass  # best-effort progress
     return _send
 
 
@@ -185,6 +192,7 @@ def _handle(conn, addr):
         # times out and falls back to inline, defeating the serialization.
         result_holder = [None]
         error_holder = [None]
+        cancelled = threading.Event()
 
         def _run():
             try:
@@ -192,6 +200,8 @@ def _handle(conn, addr):
                     video_path, model_size, backend, strip_words,
                     on_segment=_make_progress_sender(conn, req_id),
                 )
+            except _ClientGone:
+                cancelled.set()
             except Exception as e:
                 error_holder[0] = e
 
@@ -232,9 +242,18 @@ def _handle(conn, addr):
                         _send_message(conn, {"id": req_id, "heartbeat": True})
                     except Exception:
                         # Client disconnected — stop sending but keep waiting
-                        # for the transcription thread so the lock is released
-                        # only after inference finishes.
+                        # for the transcription thread (it stops at its next
+                        # progress line) so the lock is released only after
+                        # inference finishes.
                         heartbeat_ok = False
+
+            if cancelled.is_set():
+                print(
+                    f"\U0001f6d1 [worker] job {req_id[:8]} stopped: client disconnected",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return
 
             if error_holder[0] is not None:
                 exc = error_holder[0]

@@ -19,6 +19,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -235,6 +236,108 @@ def test_worker_exits_when_job_exceeds_timeout():
         hang_script.unlink(missing_ok=True)
 
 
+# The real worker and the real transcription code, with stand-in models: each
+# speech segment takes 0.2 s, "long*" files have 60 of them, others have 2.
+# Every segment, generator close and model load is logged to a file.
+_STUB_WORKER = """
+import os, sys, time, types
+sys.path.insert(0, %r)
+def log(s):
+    with open(os.environ["STUB_LOG"], "a") as f: f.write(s + "\\n")
+class Model:
+    def __init__(self, *a, **k): log("load")
+    def transcribe(self, path, **k):
+        name = os.path.basename(path)
+        def segments():
+            try:
+                for i in range(60 if name.startswith("long") else 2):
+                    time.sleep(0.2)
+                    log("segment " + name)
+                    yield types.SimpleNamespace(start=i, end=i + 1, text="hi", words=[])
+            finally:
+                log("closed " + name)
+        return segments(), types.SimpleNamespace(language="en", language_probability=1.0)
+def mlx(path, **k):
+    log("mlx " + os.path.basename(path))
+    time.sleep(1)
+    return {"text": "hi", "language": "en",
+            "segments": [{"start": i, "end": i + 1, "text": "hi", "words": []} for i in range(200)]}
+sys.modules["faster_whisper"] = types.SimpleNamespace(WhisperModel=Model)
+sys.modules["mlx_whisper"] = types.SimpleNamespace(transcribe=mlx)
+import transcription_worker as w
+w.main()
+""" % str(ROOT)
+
+
+def _run_cancel_scenario(backend, cancel_after):
+    """Start a long job, hang up after `cancel_after` seconds, then send a
+    short job. Returns (short job's result, seconds it took, stub log)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        for name in ("stub.py", "long.mp4", "next.mp4", "log"):
+            Path(tmp, name).write_text(_STUB_WORKER if name == "stub.py" else "")
+        env = dict(os.environ, OPENSHORTS_WHISPER_WORKER_PORT="0",
+                   STUB_LOG=str(Path(tmp, "log")), WHISPER_DEVICE="cpu")
+        proc = subprocess.Popen([sys.executable, "-u", str(Path(tmp, "stub.py"))],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                env=env, cwd=str(ROOT))
+        try:
+            port = int(proc.stdout.readline().split()[1])
+            # The worker's print()s share this pipe; keep it drained.
+            threading.Thread(target=proc.stdout.read, daemon=True).start()
+            sock = socket.create_connection(("127.0.0.1", port))
+            sock.sendall((json.dumps({"id": "long", "backend": backend,
+                                      "video_path": str(Path(tmp, "long.mp4"))}) + "\n").encode())
+            time.sleep(cancel_after)
+            sock.close()
+            start = time.monotonic()
+            result = _WorkerClient("127.0.0.1", port).request(
+                str(Path(tmp, "next.mp4")), "base", backend, False)
+            return result, time.monotonic() - start, Path(tmp, "log").read_text().splitlines()
+        finally:
+            _stop_worker(proc)
+
+
+def test_cancelled_job_stops_and_next_job_runs():
+    """A cancelled job used to transcribe to the end while the next video
+    waited. It must stop, and leave the loaded model fit for the next job."""
+    result, _, log = _run_cancel_scenario("faster-whisper", 1)
+    assert log.count("segment long.mp4") < 30, log.count("segment long.mp4")
+    assert log.count("closed long.mp4") == 1
+    assert log.count("load") == 1, "model must stay loaded, not be rebuilt"
+    assert len(result["segments"]) == 2
+
+
+def test_cancelled_mlx_job_does_not_restart_on_faster_whisper():
+    """MLX reports progress only once it is done, so a hang-up is noticed
+    then. It must not look like an MLX failure and redo the job."""
+    result, _, log = _run_cancel_scenario("mlx-whisper", 0.3)
+    assert log == ["mlx long.mp4", "mlx next.mp4"], log
+    assert result["backend"] == "mlx-whisper"
+
+
+def test_only_a_disconnect_stops_the_transcription():
+    """Any other trouble sending a progress line is ignored: the client is
+    still there and wants its transcript."""
+    import transcription_worker as w
+
+    class Conn:
+        def __init__(self, exc):
+            self.exc = exc
+
+        def sendall(self, data):
+            raise self.exc
+
+    w._make_progress_sender(Conn(OSError("no buffer space")), "x")({})
+    w._make_progress_sender(Conn(None), "x")({"start": None})
+    for exc in (BrokenPipeError(), ConnectionResetError(), ConnectionAbortedError()):
+        try:
+            w._make_progress_sender(Conn(exc), "x")({})
+        except w._ClientGone:
+            pass
+        else:
+            raise AssertionError(f"{exc!r} should stop the transcription")
+
+
 def test_start_whisper_worker_bounds_ready_wait():
     """Regression guard for a real review finding: _start_whisper_worker()
     used to block on a plain readline() with no timeout, so a worker that
@@ -304,6 +407,10 @@ if __name__ == "__main__":
     print("✓ app._start_whisper_worker() boots & stops a worker")
     test_worker_exits_when_job_exceeds_timeout()
     print("✓ worker self-exits on a stuck job past its timeout ceiling")
+    test_cancelled_job_stops_and_next_job_runs()
+    test_cancelled_mlx_job_does_not_restart_on_faster_whisper()
+    test_only_a_disconnect_stops_the_transcription()
+    print("✓ a cancelled job stops and the next one runs")
     test_start_whisper_worker_bounds_ready_wait()
     print("✓ worker startup gives up (doesn't hang) when READY never arrives")
     print("\nAll Whisper worker self-checks passed.")

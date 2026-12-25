@@ -114,6 +114,25 @@ def test_burn_writes_video():
             assert (w, h) == ((640, 360) if aspect == "original" else (1080, 1920))
 
 
+def test_burn_reshapes_an_odd_sized_video():
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "in.mp4")
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=426x240:r=10:d=0.5",
+                        "-vf", "format=yuv444p,crop=425:239:exact=1", src], check=True)
+        assert tr.probe_size(src) == (425, 239)
+        for aspect, size in tr.ASPECTS.items():
+            if not size:
+                continue
+            out = os.path.join(d, f"out_{aspect.replace(':', 'x')}.mp4")
+            tr.burn(src, [], out, aspect=aspect)
+            assert tr.probe_size(out) == size
+            sar = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                  "stream=sample_aspect_ratio", "-of", "csv=p=0", out],
+                                 capture_output=True, text=True, check=True).stdout.strip()
+            num, den = map(int, sar.split(":"))
+            assert abs(num / den - 1) < 0.001, aspect  # square pixels (bar rounding)
+
+
 def test_missing_translations_are_asked_again():
     t = _transcript([("قال", 0, 0.5), ("النبي.", 0.5, 1.2), ("صلى", 2.5, 3.0), ("الله", 3.0, 3.4)])
     ev = tr.segment_events(t)

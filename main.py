@@ -1020,6 +1020,39 @@ Technical Details: {str(error)}
 """
 
 
+def _download_reusing_lookup(ydl, url, info):
+    """Download with the lookup we already have instead of asking YouTube again.
+
+    Same steps as yt-dlp's own --load-info-json. Falls back to one full lookup if
+    the reused details fail (e.g. an expired or refused link).
+    """
+    formats = info.get("formats") or []
+    if (
+        info.get("_type", "video") != "video"
+        or "entries" in info
+        # Just-ended livestreams list their pieces on demand, for the chosen format
+        # only. Copying would fetch that list for every format, or fail outright.
+        or info.get("live_status") == "post_live"
+        or any(callable(f.get("fragments")) for f in formats)
+    ):
+        return ydl.extract_info(url, download=True)
+
+    reused = ydl.sanitize_info(info, True)
+    # sanitize_info drops this private mark. yt-dlp needs it to test the HLS
+    # formats of newly uploaded videos before picking one.
+    for copy, original in zip(reused.get("formats") or [], formats):
+        if original.get("__needs_testing"):
+            copy["__needs_testing"] = True
+    try:
+        return ydl.process_ie_result(reused, download=True)
+    except (yt_dlp.utils.DownloadError, yt_dlp.utils.ExtractorError) as e:
+        cause = (getattr(e, "exc_info", None) or (None, None))[1]
+        if isinstance(cause, yt_dlp.utils.PostProcessingError):
+            raise  # Local ffmpeg problem: a new lookup can't fix it.
+        print(f"⚠️ Download with the first lookup failed ({e}); looking the video up again.")
+        return ydl.extract_info(url, download=True)
+
+
 def download_youtube_video(url, output_dir="."):
     """
     Downloads a YouTube video using yt-dlp.
@@ -1125,6 +1158,9 @@ def download_youtube_video(url, output_dir="."):
     _COMMON_YDL_OPTS = {
         'quiet': False,
         'verbose': True,
+        # The bar redraws one line without line breaks, so the job log would get all
+        # of it as a single line of up to several hundred KB.
+        'noprogress': True,
         'no_warnings': False,
         'cookiefile': cookies_path if cookies_path else None,
         'cookiesfrombrowser': (cookies_from_browser,) if cookies_from_browser and not cookies_path else None,
@@ -1134,6 +1170,8 @@ def download_youtube_video(url, output_dir="."):
         'concurrent_fragment_downloads': concurrent_fragments,
         'nocheckcertificate': True,
         'cachedir': ytdlp_cache_dir,
+        # A link to one video opened from a playlist (watch?v=...&list=...) means that video.
+        'noplaylist': True,
         'js_runtimes': js_runtimes,
         'remote_components': remote_components,
         'extractor_args': extractor_args,
@@ -1153,7 +1191,6 @@ def download_youtube_video(url, output_dir="."):
             sanitized_title = sanitize_filename(video_title)
         except Exception as e:
             # Force print to stderr/stdout immediately so it's captured before crash
-            import sys
             import traceback
             
             # Print minimal error first to ensure something gets out
@@ -1199,7 +1236,7 @@ def download_youtube_video(url, output_dir="."):
     
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+            info = _download_reusing_lookup(ydl, url, info)
             requested = info.get("requested_downloads") or info.get("requested_formats") or []
             if requested:
                 selected = ", ".join(
@@ -1306,7 +1343,9 @@ def plan_static_reframe(input_video, scene_boundaries, scene_strategies,
     # keeping each face one connected track. Still ~3x fewer detections than
     # the tracking loop's every-5-frames, with zero encode cost.
     step = max(1, min(span // 40, 15))
+    sample_frames = range(win_start, win_end, step)
     centers = []
+    lowest, highest = float('inf'), float('-inf')
     sampled = 0
     segment_votes = {}  # scene index -> {recorder_track_id: votes}
 
@@ -1318,7 +1357,7 @@ def plan_static_reframe(input_video, scene_boundaries, scene_strategies,
         # grab() decodes but skips read()'s retrieve/convert cost for the
         # frames we don't sample.
         current_f = 0
-        for f in range(win_start, win_end, step):
+        for f in sample_frames:
             while current_f < f:
                 if not cap.grab():
                     break
@@ -1339,12 +1378,20 @@ def plan_static_reframe(input_video, scene_boundaries, scene_strategies,
                     break
             target_box = tracker.get_target(candidates, f, original_width)
             if target_box:
-                centers.append(target_box[0] + target_box[2] / 2.0)
+                center = target_box[0] + target_box[2] / 2.0
+                centers.append(center)
+                lowest, highest = min(lowest, center), max(highest, center)
                 for ci, cand in enumerate(candidates):
                     if cand['box'] == target_box:
                         votes = segment_votes.setdefault(scene_idx, {})
                         votes[rec_ids[ci]] = votes.get(rec_ids[ci], 0) + 1
                         break
+            # Stop reading once the checks below can only say no: the spread
+            # never shrinks, and with over a third of all planned samples
+            # missed, faces can't reach two thirds even if the rest all hit.
+            if (highest - lowest > safe_zone_radius
+                    or (sampled - len(centers)) * 3 > len(sample_frames)):
+                break
     finally:
         cap.release()
 

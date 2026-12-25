@@ -334,6 +334,8 @@ def _transcribe_mlx_whisper(video_path, model_size, strip_words=False, on_segmen
 SONIOX_SENTENCE_END = ".?!…؟۔؛"
 SONIOX_MODEL = "stt-async-v5"
 SONIOX_API_BASE = "https://api.soniox.com/v1"
+SONIOX_GET_RETRY_WAIT_S = 5.0
+SONIOX_GET_GIVE_UP_S = 300.0
 
 
 
@@ -486,6 +488,34 @@ def _soniox_tokens_to_transcript(tokens):
     }
 
 
+def _soniox_get(client, path, deadline):
+    """GET that rides out dropped connections, 429s and 5xx. The transcription
+    is already paid for, and failing here makes a Retry upload and pay again.
+    Gives up with the original error after SONIOX_GET_GIVE_UP_S of nothing but
+    failures, or at `deadline`. Any other 4xx fails at once."""
+    import time as _time
+
+    import httpx
+
+    failing_since = _time.time()
+    while True:
+        try:
+            # Shorter than the upload's timeout, so one hung read can't use up
+            # the whole retry window.
+            resp = client.get(path, timeout=60.0)
+            resp.raise_for_status()
+            return resp
+        except (httpx.TransportError, httpx.HTTPStatusError) as e:
+            status = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None
+            if status is not None and status != 429 and status < 500:
+                raise
+            retry_at = _time.time() + SONIOX_GET_RETRY_WAIT_S
+            if retry_at > min(failing_since + SONIOX_GET_GIVE_UP_S, deadline):
+                raise
+            print(f"   Soniox check failed ({status or type(e).__name__}); trying again...")
+            _time.sleep(SONIOX_GET_RETRY_WAIT_S)
+
+
 def _transcribe_soniox(video_path, strip_words=False):
     """Transcribe via Soniox async API (bring-your-own key). Extracts audio,
     uploads it, polls to completion, then maps tokens to the canonical shape.
@@ -536,9 +566,7 @@ def _transcribe_soniox(video_path, strip_words=False):
             while True:
                 if _time.time() > deadline:
                     raise RuntimeError("Soniox transcription timed out.")
-                status_resp = client.get(f"/transcriptions/{transcription_id}")
-                status_resp.raise_for_status()
-                data = status_resp.json()
+                data = _soniox_get(client, f"/transcriptions/{transcription_id}", deadline).json()
                 state = data.get("status")
                 if state == "completed":
                     break
@@ -546,8 +574,7 @@ def _transcribe_soniox(video_path, strip_words=False):
                     raise RuntimeError(f"Soniox transcription failed: {data.get('error_message')}")
                 _time.sleep(1.0)
 
-            tr = client.get(f"/transcriptions/{transcription_id}/transcript")
-            tr.raise_for_status()
+            tr = _soniox_get(client, f"/transcriptions/{transcription_id}/transcript", deadline)
             tokens = tr.json().get("tokens", [])
 
         # Show the raw token shape (spacing is the word-boundary signal we merge on).
