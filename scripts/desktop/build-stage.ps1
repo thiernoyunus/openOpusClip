@@ -302,7 +302,7 @@ Write-Info 'smoke-testing backend imports and native runtime paths ...'
 $SmokeFile = Join-Path $env:TEMP 'openopusclip-smoke.py'
 Copy-Item -Force (Join-Path $ScriptDir 'smoke-python-runtime.py') $SmokeFile
 $env:PYTHONPATH = "$RepoRoot" + $(if ($env:PYTHONPATH) { ";$($env:PYTHONPATH)" } else { '' })
-Invoke-Native { & $PyExe $SmokeFile } 'python runtime smoke test'
+Invoke-Native { & $PyExe -B $SmokeFile } 'python runtime smoke test'  # -B: write no bytecode
 Remove-Item -Force $SmokeFile -ErrorAction SilentlyContinue
 
 # --- e. Backend source -------------------------------------------------------
