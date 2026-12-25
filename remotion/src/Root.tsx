@@ -1,6 +1,6 @@
 import React from "react";
 import { Composition } from "remotion";
-import { ShortVideo } from "./compositions/ShortVideo";
+import { ShortVideo, OverlaySheet } from "./compositions/ShortVideo";
 import type { ShortVideoProps } from "./lib/types";
 import { shortVideoPropsSchema } from "./lib/types";
 import { outputDurationFrames } from "./lib/edl";
@@ -105,6 +105,15 @@ export const RemotionRoot: React.FC = () => {
           const height = props.height || DEFAULT_PROPS.height;
           return { durationInFrames, fps, width, height };
         }}
+      />
+      <Composition
+        id="OverlaySheet"
+        component={OverlaySheet}
+        durationInFrames={1}
+        fps={30}
+        width={1080}
+        height={1920}
+        defaultProps={{} as Record<string, unknown>}
       />
     </>
   );

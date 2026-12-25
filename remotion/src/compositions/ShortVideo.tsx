@@ -1,5 +1,5 @@
 import React from "react";
-import { AbsoluteFill, useVideoConfig } from "remotion";
+import { AbsoluteFill, Freeze, useCurrentFrame, useVideoConfig } from "remotion";
 import { Video, Audio } from "@remotion/media";
 import type { ShortVideoProps } from "../lib/types";
 import { Subtitles } from "./Subtitles";
@@ -26,6 +26,9 @@ export const ShortVideo: React.FC<Record<string, unknown>> = (rawProps) => {
   const { videoUrl, sourceVideoUrl, framing, subtitles, hook, effects } =
     rawProps as unknown as ShortVideoProps;
   const { fps } = useVideoConfig();
+  // Fast export (render-service/src/fast-export.ts): draw only what sits on top
+  // of the footage, on a transparent background; ffmpeg draws the footage.
+  const overlayOnly = rawProps.overlayOnly === true;
 
   // Caption words are stored in ms relative to captionsOriginFrame. Remap them
   // onto the output timeline (handles trims/cuts/reorder/duplication), dropping
@@ -39,11 +42,11 @@ export const ShortVideo: React.FC<Record<string, unknown>> = (rawProps) => {
     subtitles && remapped ? { ...subtitles, captions: remapped } : subtitles;
 
   return (
-    <AbsoluteFill style={{ backgroundColor: "#000" }}>
+    <AbsoluteFill style={overlayOnly ? undefined : { backgroundColor: "#000" }}>
       {/* Layers 1+2: footage (base video + b-roll). When framing exists they
           are wrapped in TransitionZoom so the zoom cut-style scales the
           FOOTAGE only — captions/text/overlays (layers 3+) are not scaled. */}
-      {framing ? (
+      {overlayOnly ? null : framing ? (
         <TransitionZoom framing={framing}>
           {/* Layer 1: Base video with optional zoom/color effects */}
           <VideoEffects config={effects}>
@@ -91,12 +94,38 @@ export const ShortVideo: React.FC<Record<string, unknown>> = (rawProps) => {
       {/* Layer 7: Background music (legacy single-track field). normalizeFraming
           migrates this into `audio[]` on load, so in practice this is null
           once a framing has passed through the editor. */}
-      {framing?.music && (
+      {!overlayOnly && framing?.music && (
         <Audio src={framing.music.url} volume={framing.music.volume} loop />
       )}
 
       {/* Layer 7b: generic audio track (SFX + music), supersedes `music` */}
-      {framing && <AudioLayer framing={framing} />}
+      {!overlayOnly && framing && <AudioLayer framing={framing} />}
+    </AbsoluteFill>
+  );
+};
+
+/**
+ * Contact sheet of overlay pictures for the fast export: each tile is the strip
+ * of the canvas (band) at one output frame, so one screenshot captures many
+ * frames. The footage itself is drawn by ffmpeg.
+ */
+export const OverlaySheet: React.FC<Record<string, unknown>> = (p) => {
+  const sheet = p.sheet as { frames: number[]; perSheet: number; y: number; h: number; canvasH: number } | undefined;
+  const at = useCurrentFrame();
+  const { width } = useVideoConfig();
+  if (!sheet) return null;
+  const mine = sheet.frames.slice(at * sheet.perSheet, (at + 1) * sheet.perSheet);
+  return (
+    <AbsoluteFill>
+      {mine.map((frame, i) => (
+        <div key={i} style={{ position: "absolute", left: 0, top: i * sheet.h, width, height: sheet.h, overflow: "hidden" }}>
+          <div style={{ position: "absolute", left: 0, top: -sheet.y, width, height: sheet.canvasH }}>
+            <Freeze frame={frame}>
+              <ShortVideo {...p} overlayOnly />
+            </Freeze>
+          </div>
+        </div>
+      ))}
     </AbsoluteFill>
   );
 };
