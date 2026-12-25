@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { Car, Clock, Flag, Heart, Lightbulb, PawPrint, Pizza, Smile, Trash2, Trophy, X } from 'lucide-react';
 import { animatedSlug, stillUrl, webpUrl } from '@remotion-src/lib/animatedEmoji';
 import { EMOJI_CATALOG, EMOJI_TABS, searchEmoji } from './emojiCatalog';
+import useEscape from './useEscape';
 
 const TAB_ICONS = {
     recent: Clock,
@@ -68,8 +69,6 @@ const EmojiCell = memo(function EmojiCell({ char, name, animated, onPick }) {
     return (
         <button
             type="button"
-            data-emoji-choice={char}
-            data-emoji-animated={animated ? '' : undefined}
             title={animated ? `${name} (animated)` : name}
             aria-label={name}
             onMouseDown={(e) => e.preventDefault()}
@@ -121,7 +120,6 @@ function Section({ id, label, items, animated, onPick }) {
     const rows = Math.ceil(items.length / COLS);
     return (
         <section
-            data-emoji-category={label}
             data-section={id}
             // Off-screen sections skip layout and paint entirely; the size hint
             // keeps the scrollbar and tab jumps accurate before they render.
@@ -158,6 +156,7 @@ function EmojiPicker({ current, onPick, onRemove, onClose, onInteract }) {
     const [toneOpen, setToneOpen] = useState(false);
     const [activeTab, setActiveTab] = useState(null);
     const scrollRef = useRef(null);
+    useEscape(onClose);
 
     const animated = mode === 'animated';
     const include = animated ? hasArt : isPlain;
@@ -247,9 +246,9 @@ function EmojiPicker({ current, onPick, onRemove, onClose, onInteract }) {
     // part of the screen and the dialog sat off-center.
     return createPortal(
         <div
-            data-emoji-picker=""
             className="fixed inset-0 z-[200] bg-black/60 flex items-center justify-center px-4"
             onMouseDown={onClose}
+            onKeyDown={(e) => e.stopPropagation()}
         >
             <div
                 className="w-[440px] max-w-[calc(100vw-32px)] flex flex-col rounded-lg border border-[#2b2d33] bg-[#0b0b0d] shadow-2xl p-3"
@@ -260,12 +259,10 @@ function EmojiPicker({ current, onPick, onRemove, onClose, onInteract }) {
             >
                 <div className="flex items-center gap-2">
                     <input
-                        data-emoji-search=""
                         autoFocus
                         value={query}
                         onChange={(e) => setQuery(e.target.value)}
                         onKeyDown={(e) => {
-                            if (e.key === 'Escape') onClose();
                             if (e.key === 'Enter' && results[0]) pick(results[0].char, animated);
                         }}
                         placeholder={animated ? 'Search animated emoji' : 'Search emoji'}
@@ -276,7 +273,6 @@ function EmojiPicker({ current, onPick, onRemove, onClose, onInteract }) {
                             <button
                                 key={m}
                                 type="button"
-                                data-emoji-mode={m}
                                 onClick={() => pickMode(m)}
                                 className={`px-2 py-1 rounded ${mode === m ? 'bg-white text-zinc-950' : 'text-zinc-400 hover:text-white'}`}
                             >
@@ -304,7 +300,6 @@ function EmojiPicker({ current, onPick, onRemove, onClose, onInteract }) {
                         )}
                         <button
                             type="button"
-                            data-emoji-remove=""
                             onClick={onRemove}
                             className="ml-auto flex items-center gap-1.5 px-2 py-1 rounded text-[11px] text-red-300 hover:bg-red-500/20"
                         >
@@ -321,7 +316,6 @@ function EmojiPicker({ current, onPick, onRemove, onClose, onInteract }) {
                             <button
                                 key={s.id}
                                 type="button"
-                                data-emoji-tab={s.id}
                                 title={s.label}
                                 onClick={() => jumpTo(s.id)}
                                 className={`size-8 rounded-md flex items-center justify-center ${on ? 'bg-white/15 text-white' : 'text-zinc-500 hover:text-white hover:bg-white/10'}`}

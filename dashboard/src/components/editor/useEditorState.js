@@ -4,6 +4,7 @@ import { framingToClips, outputDurationFrames } from '@remotion-src/lib/edl';
 import { restoreRangeToClips } from './clipRestore';
 
 const HISTORY_LIMIT = 50;
+const COALESCE_MS = 500;
 const MIN_CLIP_LEN = 2; // frames — keeps every clip seekable / non-degenerate
 // Mirrors EditorCanvas.EDITOR_FPS (not imported here to avoid a circular
 // import: EditorCanvas -> TrackerOverlay -> useEditorState). Only used for the
@@ -27,14 +28,25 @@ const panelCount = (layout) => panelsForLayout(layout, 1, 1).length;
  * are cheap references).
  */
 export const editorReducer = (state, action) => {
-    // Mutating actions snapshot the current framing for undo
-    const withHistory = (framing) => ({
-        ...state,
-        framing,
-        dirty: true,
-        past: [...state.past.slice(-HISTORY_LIMIT + 1), state.framing],
-        future: [],
-    });
+    // Mutating actions snapshot the current framing for undo. A run of actions
+    // with the same `coalesce` key (a slider drag, typing) shares the snapshot
+    // taken before the first one, so it undoes in one step. Comparing `past`
+    // ends the run as soon as anything else touches the history.
+    const withHistory = (framing) => {
+        const now = Date.now();
+        const last = state.lastCoalesced;
+        const joins = !!action.coalesce && last?.key === action.coalesce &&
+            last.past === state.past && now - last.at < COALESCE_MS;
+        const past = joins ? state.past : [...state.past.slice(-HISTORY_LIMIT + 1), state.framing];
+        return {
+            ...state,
+            framing,
+            dirty: true,
+            past,
+            future: [],
+            lastCoalesced: { key: action.coalesce, at: now, past },
+        };
+    };
 
     switch (action.type) {
         case 'LOAD':

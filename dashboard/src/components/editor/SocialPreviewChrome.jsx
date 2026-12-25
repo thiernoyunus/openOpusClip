@@ -249,15 +249,9 @@ function TikTokChrome() {
             <div style={{ position: 'absolute', left: 0, top: 766, width: PHONE.width, height: 2, background: 'rgba(255,255,255,0.22)' }} />
 
             <TabBarBase>
-                {[
-                    ['Home', true],
-                    ['Friends', false],
-                    [null, false],
-                    ['Inbox', false],
-                    ['Profile', false],
-                ].map(([label, active], i) =>
+                {['Home', 'Friends', null, 'Inbox', 'Profile'].map((label, i) =>
                     label ? (
-                        <Text key={i} x={slot(i)} cy={806} size={10} weight={600} width={70} align="center" color={active ? '#fff' : 'rgba(255,255,255,0.72)'} style={{ textShadow: 'none', letterSpacing: 0 }}>
+                        <Text key={i} x={slot(i)} cy={806} size={10} weight={600} width={70} align="center" color={label === 'Home' ? '#fff' : 'rgba(255,255,255,0.72)'} style={{ textShadow: 'none', letterSpacing: 0 }}>
                             {label}
                         </Text>
                     ) : null

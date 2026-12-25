@@ -277,10 +277,12 @@ def social_post(
     caption: str,
     schedule: str = "",
     zernio_key: str = "",
+    account_id: str = "",
 ) -> str:
-    """Publish or schedule a clip to every connected account of a platform.
+    """Publish or schedule a clip to one connected account.
 
     platform: tiktok, instagram, youtube. schedule: ISO-8601 time in UTC, empty to publish now.
+    account_id: an id from social_accounts, needed only when the platform has several accounts.
     """
     if not zernio_key:
         return "Error: zernio_key is required"
@@ -289,9 +291,12 @@ def social_post(
         if r.status_code != 200:
             return _json(r)
         accounts = [{"accountId": a["id"], "platform": platform} for a in r.json()["accounts"]
-                    if a["platform"] == platform and a["isActive"]]
+                    if a["platform"] == platform and a["isActive"] and account_id in ("", a["id"])]
         if not accounts:
             return f"Error: no connected {platform} account"
+        if len(accounts) > 1:
+            ids = ", ".join(a["accountId"] for a in accounts)
+            return f"Error: several {platform} accounts are connected, pass account_id (one of: {ids})"
         r = c.post(_url("/api/social/post"), json={
             "job_id": job_id,
             "clip_index": clip_index,

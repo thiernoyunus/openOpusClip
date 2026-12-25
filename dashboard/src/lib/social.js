@@ -1,5 +1,6 @@
 import { getApiUrl } from '../config';
 import { captureError, track } from '../analytics';
+import { readErrorMessage } from './readErrorMessage';
 import { parseZernioError } from './zernioError';
 
 /**
@@ -40,10 +41,7 @@ export async function postClip({
             }),
         });
         if (!res.ok) {
-            const text = await res.text();
-            let detail = text;
-            try { detail = JSON.parse(text).detail || text; } catch { /* plain text */ }
-            if (typeof detail !== 'string') detail = JSON.stringify(detail);
+            const detail = await readErrorMessage(res, `Server error ${res.status}`);
             throw new Error(parseZernioError(detail)?.error || detail);
         }
         track('social_post_completed', info);

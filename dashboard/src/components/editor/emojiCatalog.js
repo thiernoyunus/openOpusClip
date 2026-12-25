@@ -35,7 +35,6 @@ export const EMOJI_CATALOG = rows.map(([char, name, keywords, tab, plain, rank, 
     // Emoji Google hasn't animated have no rank; they get a middling 10.
     popular: rank < 0 ? 10 : 40 * (1 - rank / 900),
     nameWords: words(name),
-    nameText: words(name).join(' '),
     keywords: keywords ? keywords.split(' ') : [],
 }));
 
@@ -71,12 +70,15 @@ function tokenScore(e, t) {
         if (k.startsWith(t)) best = Math.max(best, 30);
     }
     // Plurals: "cats" finds 🐈 as well as "cat" does.
-    const stem = singular(t);
-    if (stem !== t && (e.nameWords.includes(stem) || e.keywords.includes(stem))) best = Math.max(best, 85);
+    if (singulars(t).some((s) => e.nameWords.includes(s) || e.keywords.includes(s))) best = Math.max(best, 85);
     return best;
 }
 
-const singular = (t) => (t.length > 3 && t.endsWith('s') ? t.slice(0, t.endsWith('es') && !t.endsWith('ses') ? -2 : -1) : t);
+/** Possible singulars of a plural: "cakes" -> cake, cak; "buses" -> buse, bus. */
+const singulars = (t) => {
+    if (t.length <= 3 || !t.endsWith('s')) return [];
+    return t.endsWith('es') ? [t.slice(0, -1), t.slice(0, -2)] : [t.slice(0, -1)];
+};
 
 /**
  * Emoji matching a search, best first -- the way a phone keyboard does it:
@@ -92,8 +94,7 @@ export function searchEmoji(query, include = () => true) {
     if (direct) return include(direct) ? [direct] : [];
     const tokens = words(q);
     if (tokens.length === 0) return [];
-    const phrase = tokens.join(' ');
-    const singularPhrase = tokens.map(singular).join(' ');
+    const isWord = (w, t) => w === t || singulars(t).includes(w);
 
     const hits = [];
     for (const e of EMOJI_CATALOG) {
@@ -105,7 +106,7 @@ export function searchEmoji(query, include = () => true) {
             score += s;
         }
         if (score === 0) continue;
-        if (e.nameText === phrase || e.nameText === singularPhrase) score += 200;
+        if (e.nameWords.length === tokens.length && tokens.every((t, i) => isWord(e.nameWords[i], t))) score += 200;
         // Shorter names are the more direct answer ("cat" over "cat with wry smile").
         score -= e.nameWords.length * 2;
         score += e.popular;

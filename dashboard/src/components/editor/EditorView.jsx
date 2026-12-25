@@ -19,6 +19,7 @@ import { renderClipOnServer, applyRender, editedClipProps } from '../../lib/rend
 import { pollTask } from '../../lib/pollTask';
 import { captureError, track } from '../../analytics';
 import { aiHeaders } from '../../lib/aiSettings';
+import { readErrorMessage } from '../../lib/readErrorMessage';
 
 const LAYOUT_LABEL = {
     fill: 'Fill',
@@ -529,6 +530,8 @@ export default function EditorView({ clip, index, jobId, onClose, onExported }) 
         } else {
             setActiveTab(id);
             setPanelOpen(true);
+            // Opened from the rail, Media shows its library, not the last block clicked.
+            setMediaFocus(null);
         }
     }, [panelOpen, activeTab]);
 
@@ -555,12 +558,7 @@ export default function EditorView({ clip, index, jobId, onClose, onExported }) 
             body: JSON.stringify({ ...state.framing, editedAt: new Date().toISOString() }),
         });
         if (!res.ok) {
-            const text = await res.text();
-            let detail = text;
-            try {
-                detail = JSON.parse(text).detail || text;
-            } catch { /* plain text */ }
-            throw new Error(`Save failed: ${detail}`);
+            throw new Error(`Save failed: ${await readErrorMessage(res, `server error ${res.status}`)}`);
         }
         dispatch({ type: 'MARK_SAVED' });
     }, [jobId, index, state.framing, dispatch]);
@@ -856,7 +854,7 @@ export default function EditorView({ clip, index, jobId, onClose, onExported }) 
                                     </div>
                                     <div className="flex-1 overflow-y-auto custom-scrollbar">
                                         {activeTab === 'captions' && (
-                                            <CaptionsPanel framing={framing} captions={captions} dispatch={dispatch} captionScope={captionScope} setCaptionScope={setCaptionScope} getCurrentClipId={getCurrentClipId} />
+                                            <CaptionsPanel framing={framing} captions={captions} dispatch={dispatch} captionScope={captionScope} setCaptionScope={setCaptionScope} getCurrentClipId={getCurrentClipId} playerRef={playerRef} />
                                         )}
                                         {activeTab === 'text' && (
                                             <TextPanel framing={framing} dispatch={dispatch} getCurrentSourceFrame={getCurrentSourceFrame} />
