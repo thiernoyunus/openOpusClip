@@ -2219,7 +2219,7 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
             with open(json_files[0]) as f:
                 refined = json.load(f).get("transcript") or {}
             # Only the clips' own words have exact times so far.
-            transcription.refine_word_times(original_path, refined, [(start_sec, end_sec)])
+            [(start_sec, end_sec)] = transcription.refine_ranges(original_path, refined, [(start_sec, end_sec)])
         translation = _clip_translation(output_dir, clip_index)
         if translation and ai is not None:
             try:

@@ -17,7 +17,7 @@ import yt_dlp
 from google.genai import types
 from dotenv import load_dotenv
 import json
-from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, refine_word_times, resolve_backend, transcribe
+from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, refine_ranges, resolve_backend, transcribe
 from ffmpeg_utils import video_codec_args
 from gemini_models import DEFAULT_GEMINI_MODEL
 import llm
@@ -1994,34 +1994,18 @@ def transcribe_video(video_path, whisper_model="base", exact_times=True):
     return transcribe(video_path, whisper_model, exact_times=exact_times)
 
 
-def refine_chosen_clips(video_path, transcript, clips, duration):
+def refine_chosen_clips(video_path, transcript, clips):
     """Line up the words of the chosen clips with the audio, and move each
-    clip's start and end along: a time on a word's edge stays on that edge, a
-    time in a pause stays in that pause."""
-    if not transcript.get('rough_times'):
-        return
+    clip's start and end along."""
     timed = []
     for clip in clips:
         try:
-            timed.append((clip, float(clip['start']), float(clip['end'])))
+            timed.append((clip, (float(clip['start']), float(clip['end']))))
         except (KeyError, TypeError, ValueError):
             pass
-    words = [w for seg in transcript['segments'] for w in seg.get('words') or []
-             if w.get('start') is not None and w.get('end') is not None]
-
-    def edges():
-        flat = [x for w in words for x in (w['start'], w['end'])]
-        return np.maximum.accumulate([0.0, *flat, max(duration, *flat)]) if flat else np.zeros(1)
-
-    before = np.round(edges(), 2)  # as the AI saw them
-    refine_word_times(video_path, transcript, [(s, e) for _, s, e in timed])
-    after = edges()
-    for clip, start, end in timed:
-        # Where two words touched, a start follows the later word and (read
-        # backwards) an end the earlier one.
-        start = round(float(np.interp(start, before, after)), 3)
-        end = round(-float(np.interp(-end, -before[::-1], -after[::-1])), 3)
-        if end > start:
+    if transcript.get('rough_times'):
+        moved = refine_ranges(video_path, transcript, [r for _, r in timed])
+        for (clip, _), (start, end) in zip(timed, moved):
             clip['start'], clip['end'] = start, end
 
 
@@ -3852,7 +3836,7 @@ if __name__ == '__main__':
         if not args.skip_analysis:
             report_stage("analyze", "done")
 
-        refine_chosen_clips(input_video, transcript, clips_data['shorts'], duration)
+        refine_chosen_clips(input_video, transcript, clips_data['shorts'])
 
         # Translated clips: translate each chosen moment now, before the slow
         # cutting and reframing, so a translation problem fails fast.

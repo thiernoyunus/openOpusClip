@@ -96,16 +96,16 @@ def test_unreadable_audio_keeps_the_transcribers_times(video, tmp_path):
 def test_clip_edges_stay_on_their_words_and_in_their_pauses(video, monkeypatch):
     words = [{"word": "a", "start": 1.0, "end": 2.0}, {"word": "b", "start": 2.0, "end": 3.0},
              {"word": "c", "start": 4.0, "end": 5.0}]
-    t = {"segments": [{"words": words}], "rough_times": {"times": []}}
+    t = {"segments": [{"words": words}], "rough_times": True}
 
     def refine(_video, transcript, _ranges):
         for w, (s, e) in zip(transcript["segments"][0]["words"], [(1.1, 1.8), (2.2, 2.9), (4.3, 5.0)]):
             w["start"], w["end"] = s, e
-    monkeypatch.setattr(main, "refine_word_times", refine)
+    monkeypatch.setattr(tr, "refine_word_times", refine)
     clips = [{"start": 2.0, "end": 5.0}, {"start": 1.0, "end": 2.0},
-             {"start": 3.5, "end": 9.0}, {"start": None, "end": 5}]
-    main.refine_chosen_clips(video, t, clips, 10.0)
-    assert [(c["start"], c["end"]) for c in clips] == [(2.2, 5.0), (1.1, 1.8), (3.6, 9.0), (None, 5)]
+             {"start": 3.504, "end": 9.0}, {"start": None, "end": 5}]
+    main.refine_chosen_clips(video, t, clips)
+    assert [(c["start"], c["end"]) for c in clips] == [(2.2, 5.0), (1.1, 1.8), (3.606, 9.0), (None, 5)]
 
 
 def test_copy_carries_only_the_new_ranges(video):

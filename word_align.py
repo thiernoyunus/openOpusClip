@@ -138,13 +138,14 @@ def _model_path():
 
 def _load():
     global _session
-    if _session is None:
+    session = _session  # another thread may let go of it meanwhile
+    if session is None:
         import onnxruntime as ort
 
         opts = ort.SessionOptions()
         opts.log_severity_level = 3
-        _session = ort.InferenceSession(_model_path(), opts, providers=["CPUExecutionProvider"])
-    return _session
+        session = _session = ort.InferenceSession(_model_path(), opts, providers=["CPUExecutionProvider"])
+    return session
 
 
 def emissions(audio):

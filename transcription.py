@@ -1488,6 +1488,39 @@ def refine_word_times(video_path, transcript, ranges):
         word_align._session = None  # 380 MB: what follows is video work
 
 
+def refine_ranges(video_path, transcript, ranges):
+    """refine_word_times(), then the ranges moved along with their words: a
+    time on a word's edge stays on that edge, a time in a pause stays in that
+    pause. Ranges come back unchanged when the transcript was already exact."""
+    if not transcript.get("rough_times"):
+        return ranges
+    import numpy as np
+
+    def edges():
+        flat = [x for w in _timed_words(transcript) for x in (w["start"], w["end"])]
+        return np.maximum.accumulate([0.0, *flat])
+
+    before = edges()
+    refine_word_times(video_path, transcript, ranges)
+    after = edges()
+
+    def follow(t, before, after):
+        near = before[np.argmin(np.abs(before - t))]
+        if abs(near - t) < 0.006:  # the AI is shown times rounded to 0.01 s
+            t = near
+        return float(np.interp(t, before, after))
+
+    moved = []
+    for start, end in ranges:
+        # Where two words touch, a start follows the later word and (read
+        # backwards) an end the earlier one.
+        # Past the last word nothing moves.
+        s = round(start if start > before[-1] else follow(start, before, after), 3)
+        e = round(end if end > before[-1] else -follow(-end, -before[::-1], -after[::-1]), 3)
+        moved.append((s, e) if e > s else (start, end))
+    return moved
+
+
 def _read_audio(video_path, start, end):
     import numpy as np
 
