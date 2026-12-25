@@ -14,7 +14,7 @@ await fs.promises.cp(NEW, OLD, { recursive: true });
 for (const f of fs.readdirSync(OLD).filter((f) => f.endsWith('.py')))
   fs.writeFileSync(path.join(OLD, f), execFileSync('git', ['show', `origin/main:${f}`], { maxBuffer: 1e8 }));
 
-const base = { ...process.env, OPENSHORTS_WHISPER_WORKER: '0', OPENSHORTS_OUTPUT_DIR: path.join(WORK, 'o'), OPENSHORTS_UPLOAD_DIR: path.join(WORK, 'u') };
+const base = { ...process.env, PYTHONUTF8: '1', OPENSHORTS_WHISPER_WORKER: '0', OPENSHORTS_OUTPUT_DIR: path.join(WORK, 'o'), OPENSHORTS_UPLOAD_DIR: path.join(WORK, 'u') };
 const before = { ...base, PYTHONDONTWRITEBYTECODE: '1' };
 const after = { ...base, ...pythonCacheEnv({ userData, version: '9.9.9', resources: RES }) };
 const backend = async (cwd, env, port) => {

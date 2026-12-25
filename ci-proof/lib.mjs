@@ -57,7 +57,7 @@ const stop = async (p) => {
   await gone;
 };
 /** One of the installed app's two services, started with the command and settings electron/main.js uses. */
-export async function service(kind, data, env = {}) {
+export async function service(kind, data, env = {}, cwd) {
   for (const d of ['output', 'uploads', 'hf-cache', 'bin']) fs.mkdirSync(path.join(data, d), { recursive: true });
   const chrome = path.join(RES, 'chrome-headless-shell');
   const shell = path.join(chrome, fs.readdirSync(chrome).find((n) => n.startsWith('chrome-headless-shell-')), 'chrome-headless-shell' + (WIN ? '.exe' : ''));
@@ -66,11 +66,11 @@ export async function service(kind, data, env = {}) {
         PATH: [path.join(RES, 'bin'), path.join(data, 'bin'), process.env.PATH].join(path.delimiter),
         ...pythonCacheEnv({ userData: data, version: '9.9.9', resources: RES }),
         OPENSHORTS_OUTPUT_DIR: path.join(data, 'output'), OPENSHORTS_UPLOAD_DIR: path.join(data, 'uploads'), HF_HOME: path.join(data, 'hf-cache'),
-        RENDER_SERVICE_URL: 'http://127.0.0.1:3100', OPENSHORTS_WHISPER_WORKER: '0' } }
+        RENDER_SERVICE_URL: 'http://127.0.0.1:3100', OPENSHORTS_WHISPER_WORKER: '0', PYTHONUTF8: '1' } }
     : { url: 'http://127.0.0.1:3100/health', cmd: EXE, args: [path.join(RES, 'render-service', 'dist', 'server.js')], cwd: path.join(RES, 'render-service'), env: {
         ELECTRON_RUN_AS_NODE: '1', PORT: '3100', OUTPUT_DIR: path.join(data, 'output'),
         REMOTION_PREBUILT_BUNDLE: path.join(RES, 'remotion-bundle'), REMOTION_BROWSER_EXECUTABLE: shell } };
-  const p = spawn(s.cmd, s.args, { cwd: s.cwd, env: { ...process.env, ...s.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, detached: !WIN });
+  const p = spawn(s.cmd, s.args, { cwd: cwd || s.cwd, env: { ...process.env, ...s.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, detached: !WIN });
   let log = '';
   p.stdout.on('data', (d) => (log += d));
   p.stderr.on('data', (d) => (log += d));

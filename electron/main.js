@@ -432,6 +432,9 @@ function buildPackagedPlan() {
         // The app bundle is signed and must stay byte-for-byte unchanged after
         // installation, so Python saves its compiled files in DATA instead.
         ...pythonCacheEnv({ userData: DATA, version: app.getVersion(), resources: RES }),
+        // Windows would otherwise write log lines in an old alphabet without
+        // emoji, and the first one ends the backend's job queue.
+        PYTHONUTF8: '1',
         OPENSHORTS_OUTPUT_DIR: outputDir,
         OPENSHORTS_UPLOAD_DIR: uploadsDir,
         YOUTUBE_COOKIES_FILE: youtubeAuth.cookieFilePath(DATA),

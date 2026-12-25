@@ -10,7 +10,7 @@ for (let i = 0; i < 3; i++) {
   p.stdout.on('data', (d) => (log += d));
   p.stderr.on('data', (d) => (log += d));
   while (!page && Date.now() - t < 100000 && p.exitCode === null) {
-    page = await fetch('http://127.0.0.1:9333/json').then((r) => r.json()).then((l) => l.find((x) => x.url.startsWith('http://127.0.0.1:8000')), () => null);
+    page = await fetch('http://127.0.0.1:9333/json', { signal: AbortSignal.timeout(3000) }).then((r) => r.json()).then((l) => l.find((x) => x.url.startsWith('http://127.0.0.1:8000')), () => null);
     await wait(100);
   }
   times.push((Date.now() - t) / 1000);
