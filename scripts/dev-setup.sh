@@ -22,7 +22,7 @@ stamp() { cat "$@" | cksum; }
 setup_python() {
   cd "$ROOT" || return 1
   local want
-  want="$(stamp requirements.txt scripts/dev-setup.sh)"
+  want="$(stamp requirements.txt requirements-runtime.txt scripts/dev-setup.sh)"
   if [ "$(cat .venv/.setup-stamp 2>/dev/null)" = "$want" ]; then
     echo "already installed"
     return 0
