@@ -8,63 +8,45 @@ on:
 permissions:
   contents: read
 jobs:
-  compress:
+  installed:
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        order: ['9 7 5 3 1', '1 3 5 7 9']
-        pyc: [keep, drop]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
-      - run: npm ci --ignore-scripts
-        working-directory: electron
-      - name: bench
-        shell: pwsh
-        env: { GH_TOKEN: '${{ github.token }}' }
-        run: |
-          $7z = (node -e "require('./electron/node_modules/app-builder-lib/out/toolsets/7zip').getPath7za().then(p=>console.log(p))" | Select-Object -Last 1)
-          & $7z | Select-Object -First 3
-          mkdir D:\b | Out-Null
-          gh release download v1.0.28 -p '*.exe' -D D:\b
-          & $7z x -oD:\b\n (Get-ChildItem D:\b\*.exe).FullName -y | Out-Null
-          ren D:\b\n app
-          if ('${{ matrix.pyc }}' -eq 'drop') { Get-ChildItem -Recurse -File -Filter *.pyc D:\b\app\resources\stage\python | Remove-Item -Force }
-          Write-Host "files $((Get-ChildItem -Recurse -File D:\b\app).Count)"
-          foreach ($l in '${{ matrix.order }}'.Split(' ')) {
-            $o = "D:\b\o$l.7z"
-            Push-Location D:\b\app
-            $t = Measure-Command { & $7z a -bd "-mx=$l" -md=1m -mtc=off -ms=off -mhc=off -mtm=off -mta=off $o . | Out-Null }
-            Pop-Location
-            $len = (Get-Item $o).Length
-            Write-Host ('RESULT pyc=${{ matrix.pyc }} level={0} seconds={1:n0} mb={2:n1}' -f $l, $t.TotalSeconds, ($len/1MB))
-            Remove-Item $o
-          }
-  python:
-    runs-on: windows-latest
+    timeout-minutes: 20
     strategy:
       matrix:
         rep: [1, 2]
     steps:
-      - uses: actions/checkout@v4
-      - name: bench
+      - name: Install the released app and time its backend import
         shell: pwsh
+        env: { GH_TOKEN: '${{ github.token }}' }
         run: |
-          $u='https://github.com/astral-sh/python-build-standalone/releases/download/20260623/cpython-3.11.15+20260623-x86_64-pc-windows-msvc-install_only.tar.gz'
-          Invoke-WebRequest $u -OutFile py.tgz
-          foreach ($d in 'p1','p2') { mkdir $d | Out-Null; tar -xzf py.tgz -C $d }
-          $t=Measure-Command { & p1\python\python.exe -m pip install -q --no-cache-dir -r requirements-runtime.txt }
-          Write-Host "RESULT pip seconds=$($t.TotalSeconds)"
-          $t=Measure-Command { & p2\python\python.exe -m pip install -q --no-cache-dir --no-compile -r requirements-runtime.txt }
-          Write-Host "RESULT pip-nocompile seconds=$($t.TotalSeconds)"
-          $env:OPENSHORTS_UPLOAD_DIR="$pwd\u"; $env:OPENSHORTS_OUTPUT_DIR="$pwd\o"
-          foreach ($i in 1..3) {
-            $env:PYTHONDONTWRITEBYTECODE='1'
-            $a=Measure-Command { & p1\python\python.exe -c "import app" 2>&1 | Out-Host }
-            $b=Measure-Command { & p2\python\python.exe -c "import app" 2>&1 | Out-Host }
-            Write-Host "RESULT startup compiled=$($a.TotalSeconds) nocompile=$($b.TotalSeconds)"
-          }
-          $t=Measure-Command { & p2\python\python.exe -m compileall -q -j 0 p2\python\Lib\site-packages | Out-Null }
-          Write-Host "RESULT compileall-j0 seconds=$($t.TotalSeconds)"
+          gh release download v1.0.28 -R $env:GITHUB_REPOSITORY -p '*.exe' -D D:\b
+          Start-Process -Wait (Get-ChildItem D:\b\*.exe).FullName -ArgumentList '/S','/D=D:\inst'
+          $st='D:\inst\resources\stage'; $py="$st\python\python.exe"
+          @'
+          import sys,glob,os,struct
+          ok=bad=0
+          for p in glob.glob(sys.argv[1]+'/**/*.cpython-311.pyc',recursive=True):
+              src=os.path.join(os.path.dirname(os.path.dirname(p)),os.path.basename(p).split('.')[0]+'.py')
+              if not os.path.exists(src): continue
+              h=open(p,'rb').read(16); fl,mt,sz=struct.unpack('<III',h[4:]); s=os.stat(src)
+              if fl==0 and mt==int(s.st_mtime)&0xffffffff: ok+=1
+              else: bad+=1
+          print('RESULT pyc usable',ok,'stale',bad)
+          '@ | Set-Content D:\chk.py
+          & $py D:\chk.py "$st\python\Lib"
+          $env:PYTHONDONTWRITEBYTECODE='1'; $env:PYTHONUTF8='1'
+          $env:OPENSHORTS_UPLOAD_DIR='D:\u'; $env:OPENSHORTS_OUTPUT_DIR='D:\o'
+          Set-Location "$st\backend"
+          function T($n) { foreach ($i in 1..4) {
+            $a=Measure-Command { & $py -c "import app" *> D:\out.txt }; $x=$LASTEXITCODE
+            $b=Measure-Command { & $py -c "import faster_whisper, ultralytics, mediapipe, transformers" *> D:\out2.txt }
+            Write-Host "RESULT $n app=$($a.TotalSeconds) exit=$x heavy=$($b.TotalSeconds) exit=$LASTEXITCODE" } }
+          T 'as-installed'
+          Get-ChildItem -Recurse -File -Filter *.pyc "$st\python" | Remove-Item -Force
+          T 'no-pyc'
+          Remove-Item Env:PYTHONDONTWRITEBYTECODE
+          $t=Measure-Command { & $py -m compileall -q -j 0 --invalidation-mode unchecked-hash "$st\python\Lib" | Out-Null }
+          Write-Host "RESULT compile seconds=$($t.TotalSeconds)"
+          $env:PYTHONDONTWRITEBYTECODE='1'
+          T 'valid-pyc'
+          Get-Content D:\out.txt -Tail 5
