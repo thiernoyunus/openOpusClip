@@ -2307,7 +2307,7 @@ def get_viral_clips(transcript_result, video_duration, max_retries=3,
                 usage = response.usage_metadata
                 if usage:
                     prompt_tokens = usage.prompt_token_count
-                    output_tokens = usage.candidates_token_count
+                    output_tokens = llm.output_tokens(usage)
                     input_cost, output_cost, total_cost, basis = llm.estimate_cost(model_name, usage)
 
                     cost_analysis = {
@@ -2676,7 +2676,7 @@ def _trailer_cost(response, model_name):
         if not usage:
             return None
         pt = usage.prompt_token_count
-        ot = usage.candidates_token_count
+        ot = llm.output_tokens(usage)
         input_cost, output_cost, total, basis = llm.estimate_cost(model_name, usage)
         cost_note = f" (${total:.6f})" if total is not None else ""
         print(f"💰 {model_name}: in={pt} out={ot}{cost_note}")
