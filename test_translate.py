@@ -5,6 +5,8 @@ import os
 import subprocess
 import tempfile
 
+import pytest
+
 import translate as tr
 
 
@@ -101,12 +103,12 @@ def test_srt_vtt_and_range():
 def test_burn_writes_video():
     with tempfile.TemporaryDirectory() as d:
         src = os.path.join(d, "in.mp4")
-        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=640x360:d=3",
-                        "-f", "lavfi", "-i", "sine=d=3", "-shortest", "-pix_fmt", "yuv420p", src], check=True)
-        cues = [{"start": 0.2, "end": 2.5, "source": "بسم الله", "text": "In the name of Allah"}]
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=640x360:d=1",
+                        "-f", "lavfi", "-i", "sine=d=1", "-shortest", "-pix_fmt", "yuv420p", src], check=True)
+        cues = [{"start": 0.2, "end": 0.8, "source": "بسم الله", "text": "In the name of Allah"}]
         for aspect, show in (("original", False), ("9:16", True)):
             out = os.path.join(d, f"out_{aspect.replace(':', 'x')}.mp4")
-            tr.burn(src, cues, out, style="bbc", aspect=aspect, show_source=show, start=0.5, end=2.5)
+            tr.burn(src, cues, out, style="bbc", aspect=aspect, show_source=show, start=0.3, end=0.7)
             w, h = tr.probe_size(out)
             assert (w, h) == ((640, 360) if aspect == "original" else (1080, 1920))
 
@@ -150,3 +152,7 @@ def test_translation_fails_when_lines_stay_missing():
     except RuntimeError:
         return
     raise AssertionError("an empty reply must not pass as a translation")
+
+
+if __name__ == "__main__":  # without this, `python test_translate.py` "passes" having run nothing
+    raise SystemExit(pytest.main([__file__]))

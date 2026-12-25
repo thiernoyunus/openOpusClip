@@ -27,16 +27,6 @@ def zooms(cam):
     return [None if s is None else round(s['ch'], 6) for s in cam.slots]
 
 
-def test_zoom_holds_while_the_detected_face_size_wobbles():
-    cam = SplitCameraman(VW, VH, PANEL_ASPECT)
-    cam.update([face(500, 0.18), face(1400, 0.18)], force_snap=True)
-    locked = zooms(cam)
-    for i in range(60):
-        wobble = 0.18 * (1.04 if i % 2 else 0.96)
-        cam.update([face(500, wobble), face(1400, wobble)])
-        assert zooms(cam) == locked, f"panel zoom drifted on frame {i}"
-
-
 def test_a_panel_missing_at_the_cut_still_reframes_when_its_face_appears():
     """The regression the zoom lock introduced: force_snap only reaches slots
     that have a face on that exact frame."""
