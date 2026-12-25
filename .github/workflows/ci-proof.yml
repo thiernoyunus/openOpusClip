@@ -1,0 +1,106 @@
+# Temporary: tries PRs #243, #252 and #261 in the real packaged app. Never merge.
+name: CI proof
+on:
+  push:
+    branches: [claude/project-thread-ev3w7q-ci-proof]
+permissions:
+  contents: read
+concurrency:
+  group: ci-proof
+  cancel-in-progress: true
+jobs:
+  proof:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      OPENSHORTS_SKIP_NOTARIZE: '1'
+    steps:
+      - run: git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Keep test runs out of the app's analytics
+        run: |
+          line='127.0.0.1 us.i.posthog.com us-assets.i.posthog.com us.posthog.com'
+          if [ "$RUNNER_OS" = Windows ]; then echo "$line" >> /c/Windows/System32/drivers/etc/hosts; else echo "$line" | sudo tee -a /etc/hosts; fi
+      - name: Dependencies
+        run: for d in remotion dashboard render-service electron; do (cd $d && npm ci --no-audit --no-fund) || exit 1; done
+      - name: Build the runtime (Windows)
+        if: runner.os == 'Windows'
+        run: pwsh -File scripts/desktop/build-stage.ps1
+      - name: Build the runtime (macOS)
+        if: runner.os == 'macOS'
+        run: scripts/desktop/build-stage.sh
+      - name: Package and install (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cd electron
+          & node_modules\.bin\electron-builder.cmd --win nsis --x64 --publish never 2>&1 | ForEach-Object { "$_" }
+          if ($LASTEXITCODE) { throw "electron-builder $LASTEXITCODE" }
+          $dir = Join-Path $env:USERPROFILE 'Mes apps Zoë 日本\openOpusClip'
+          $setup = (Get-ChildItem dist\*.exe | Select-Object -First 1).FullName
+          Start-Process -Wait -FilePath $setup -ArgumentList "/S /D=$dir"
+          if (-not (Test-Path "$dir\openOpusClip.exe")) {
+            Get-ChildItem "$env:LOCALAPPDATA\Programs" -ErrorAction SilentlyContinue
+            throw 'not installed where asked'
+          }
+          "PROOF_APP=$dir" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "PROOF_WORK=$(Join-Path $env:USERPROFILE 'Vidéos de Zoë 日本')" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - name: Package and install (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          (cd electron && npx electron-builder --mac dir --arm64 --publish never)
+          dir="$HOME/Mes apps Zoë 日本"; mkdir -p "$dir"
+          ditto electron/dist/mac-arm64/openOpusClip.app "$dir/openOpusClip.app"
+          codesign --force --deep --sign - "$dir/openOpusClip.app"
+          codesign --verify --deep --strict "$dir/openOpusClip.app"
+          echo "PROOF_APP=$dir/openOpusClip.app" >> "$GITHUB_ENV"
+          echo "PROOF_WORK=$HOME/Vidéos de Zoë 日本" >> "$GITHUB_ENV"
+      - name: Tools for the checks
+        run: |
+          (cd ci-proof && npm init -y >/dev/null && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm i --no-audit --no-fund playwright)
+          mkdir -p "$PROOF_WORK"
+      - name: "#243 start times"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: node ci-proof/startup.mjs
+      - name: "#252 local file"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: node ci-proof/upload.mjs
+      - name: "#261 export"
+        if: ${{ !cancelled() }}
+        timeout-minutes: 45
+        run: node ci-proof/export.mjs
+      - name: Tests of the three PRs
+        if: ${{ !cancelled() }}
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then PY="$PWD/desktop-stage-win-x64/python/python.exe"; else PY="$PWD/desktop-stage/python/bin/python3"; fi
+          rc=0
+          "$PY" -m pip install -q pytest
+          "$PY" -m pytest -q test_local_file.py test_llm.py test_pipeline_diagnostics.py test_resume_and_reply_shapes.py || rc=1
+          (cd electron && PYTHON="$PY" npm run test:python-cache && npm run test:updater && npm run test:telemetry) || rc=1
+          (cd render-service && npm test) || rc=1
+          node --experimental-strip-types remotion/src/lib/footagePlan.selfcheck.ts || rc=1
+          node --test dashboard/src/lib/postVideoJob.test.mjs || rc=1
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: exports-${{ runner.os }}
+          path: ci-proof/out
+          retention-days: 7
+          if-no-files-found: ignore
