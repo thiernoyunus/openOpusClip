@@ -7,19 +7,20 @@ on:
         default: false
 permissions:
   contents: read
+  actions: read
 jobs:
   installed:
     runs-on: windows-latest
     timeout-minutes: 20
     strategy:
       matrix:
-        rep: [1, 2]
+        rep: [1]
     steps:
       - name: Install the released app and time its backend import
         shell: pwsh
         env: { GH_TOKEN: '${{ github.token }}' }
         run: |
-          gh release download v1.0.28 -R $env:GITHUB_REPOSITORY -p '*.exe' -D D:\b
+          gh run download 51757287091 -R $env:GITHUB_REPOSITORY -n openOpusClip-windows-x64 -D D:\b
           Start-Process -Wait (Get-ChildItem D:\b\*.exe).FullName -ArgumentList '/S','/D=D:\inst'
           $st='D:\inst\resources\stage'; $py="$st\python\python.exe"
           @'
@@ -42,11 +43,8 @@ jobs:
             $b=Measure-Command { & $py -c "import faster_whisper, ultralytics, mediapipe, transformers" *> D:\out2.txt }
             Write-Host "RESULT $n app=$($a.TotalSeconds) exit=$x heavy=$($b.TotalSeconds) exit=$LASTEXITCODE" } }
           T 'as-installed'
-          Get-ChildItem -Recurse -File -Filter *.pyc "$st\python" | Remove-Item -Force
-          T 'no-pyc'
-          Remove-Item Env:PYTHONDONTWRITEBYTECODE
-          $t=Measure-Command { & $py -m compileall -q -j 0 --invalidation-mode unchecked-hash "$st\python\Lib" | Out-Null }
-          Write-Host "RESULT compile seconds=$($t.TotalSeconds)"
-          $env:PYTHONDONTWRITEBYTECODE='1'
-          T 'valid-pyc'
-          Get-Content D:\out.txt -Tail 5
+          foreach ($f in 'bin\ffmpeg.exe','bin\ffprobe.exe') { & "$st\$f" -version | Select-Object -First 1; if ($LASTEXITCODE) { exit 1 } }
+          Write-Host "RESULT smoke"; & $py -c "import app,torch,cv2; print('RESULT import ok', torch.__version__, cv2.__version__)"; if ($LASTEXITCODE) { exit 1 }
+          $env:RUNNER_TEMP; $p=Start-Process 'D:\inst\openOpusClip.exe' -PassThru; Start-Sleep 40
+          try { $r=Invoke-WebRequest http://127.0.0.1:8000/ -UseBasicParsing; Write-Host "RESULT app served page status=$($r.StatusCode)" } catch { Write-Host "RESULT app page failed $_" }
+          Write-Host "RESULT app exited=$($p.HasExited)"
