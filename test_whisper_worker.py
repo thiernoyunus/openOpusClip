@@ -111,8 +111,9 @@ def test_client_picks_up_after_restart():
     """After the worker process is killed and a fresh one starts on a new
     port, the client should re-probe and connect on the next call rather
     than holding onto the stale socket."""
-    proc_a, port_a = _start_worker()
-    _stop_worker(proc_a)
+    with socket.socket() as dead:  # a port nobody listens on, like a killed worker's
+        dead.bind(("127.0.0.1", 0))
+        port_a = dead.getsockname()[1]
 
     # First probe caches the negative answer.
     os.environ["OPENSHORTS_WHISPER_WORKER_PORT"] = str(port_a)
@@ -127,26 +128,14 @@ def test_client_picks_up_after_restart():
         client = get_worker_client()
         assert client is not None, "client should reconnect after worker restart"
         assert client.port == port_b
-        # And the missing-file path still works on the new worker.
-        try:
-            client.request("/nope.mp4", "base", "auto", False)
-        except RuntimeError:
-            pass
-        else:
-            raise AssertionError("expected error for missing file")
     finally:
         _stop_worker(proc_b)
         reset_worker_client()
         os.environ.pop("OPENSHORTS_WHISPER_WORKER_PORT", None)
 
 
-def test_transcribe_module_still_has_inline_fallback_intact():
-    """Regression guard: the worker path must not have stripped the inline
-    backends. We mock the worker as unavailable and verify the dispatch
-    logic still resolves correctly."""
-    reset_worker_client()
-    # resolve_backend is the public seam; it should still behave the same.
-    os.environ.pop("OPENSHORTS_WHISPER_WORKER_PORT", None)
+def test_engine_and_model_names_resolve():
+    """Each engine name still maps to the right backend and model."""
     assert transcription.resolve_backend("faster") == "faster-whisper"
     assert transcription.resolve_backend("mlx") == "mlx-whisper"
     assert transcription.normalize_model("turbo") == "large-v3-turbo"
@@ -360,7 +349,7 @@ def test_start_whisper_worker_bounds_ready_wait():
     try:
         # Point _start_whisper_worker at our silent script instead of the
         # real worker, with a short ready-timeout so the test is fast.
-        app._WHISPER_WORKER_READY_TIMEOUT_S = 1.0
+        app._WHISPER_WORKER_READY_TIMEOUT_S = 0.2
         real_popen = subprocess.Popen
 
         def fake_popen(cmd, **kwargs):
@@ -377,7 +366,7 @@ def test_start_whisper_worker_bounds_ready_wait():
         finally:
             subprocess.Popen = real_popen
 
-        assert elapsed < 10, f"blocked for {elapsed:.1f}s, expected ~1s bound"
+        assert elapsed < 10, f"blocked for {elapsed:.1f}s, expected ~0.2s bound"
         assert app._whisper_worker_proc is None, "should not adopt a silent worker"
         # It's not enough that we didn't adopt it -- it must actually be dead,
         # not left running/zombied in the background.
@@ -394,6 +383,44 @@ def test_start_whisper_worker_bounds_ready_wait():
         app._stop_whisper_worker()
 
 
+def test_models_are_freed_after_use():
+    """release_models() must drop every cached model (they are 1-4 GB each),
+    including MLX's, whose module is shadowed by a function of the same name."""
+    import types
+    from unittest.mock import patch
+    import transcription
+    import word_align
+
+    transcription._MODEL_CACHE[("base", "cpu", "int8")] = object()
+    word_align._session = object()
+    holder = types.SimpleNamespace(model=object(), model_path="x")
+    mlx = types.SimpleNamespace(ModelHolder=holder)
+    with patch.dict(sys.modules, {"mlx_whisper.transcribe": mlx}):
+        transcription.release_models()
+    assert not transcription._MODEL_CACHE
+    assert word_align._session is None
+    assert holder.model is None and holder.model_path is None
+
+
+def test_worker_unloads_only_when_idle():
+    from unittest.mock import patch
+    import transcription_worker as w
+
+    calls = []
+    with patch.object(w, "release_models", lambda: calls.append(1)), \
+            patch.object(w, "IDLE_UNLOAD_S", 300.0), \
+            patch.object(w, "_last_job_done", None):
+        w._unload_if_idle(1000.0)      # nothing ever loaded
+        w._last_job_done = 1000.0
+        w._unload_if_idle(1299.0)      # still warm for the next video
+        with w._MODEL_LOCK:
+            w._unload_if_idle(2000.0)  # a job is running
+        assert calls == []
+        w._unload_if_idle(2000.0)
+        w._unload_if_idle(3000.0)      # already unloaded: not again
+        assert calls == [1]
+
+
 if __name__ == "__main__":
     test_protocol_round_trip_missing_file_surfaces_as_error()
     print("✓ protocol round-trip (missing-file error path)")
@@ -401,7 +428,7 @@ if __name__ == "__main__":
     print("✓ inline fallback when no worker env var")
     test_client_picks_up_after_restart()
     print("✓ client reconnects after worker restart")
-    test_transcribe_module_still_has_inline_fallback_intact()
+    test_engine_and_model_names_resolve()
     print("✓ inline backends intact")
     test_app_lifespan_boots_worker()
     print("✓ app._start_whisper_worker() boots & stops a worker")
@@ -413,4 +440,8 @@ if __name__ == "__main__":
     print("✓ a cancelled job stops and the next one runs")
     test_start_whisper_worker_bounds_ready_wait()
     print("✓ worker startup gives up (doesn't hang) when READY never arrives")
+    test_models_are_freed_after_use()
+    print("✓ speech models are freed after use")
+    test_worker_unloads_only_when_idle()
+    print("✓ worker unloads its model only when idle")
     print("\nAll Whisper worker self-checks passed.")

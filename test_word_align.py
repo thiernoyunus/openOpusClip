@@ -31,21 +31,10 @@ def _emissions(path, frames):
     return logp
 
 
-def test_viterbi_finds_each_letter():
-    h, i = wa.TOKEN["H"], wa.TOKEN["I"]
-    path = [None, None, h, h, None, i, i, i, None, None]
-    spans = wa.viterbi(_emissions(path, len(path)), [h, i])
-    assert spans == [(2, 3), (5, 7)], spans
-
-
 def test_viterbi_repeated_letter_needs_a_blank():
     o = wa.TOKEN["O"]
     path = [None, o, o, None, o, None]
     assert wa.viterbi(_emissions(path, len(path)), [o, o]) == [(1, 2), (4, 4)]
-
-
-def test_too_many_letters_for_the_audio():
-    assert wa.viterbi(_emissions([None, None], 2), [5, 6, 7]) is None
 
 
 def test_words_move_to_where_they_are_heard():

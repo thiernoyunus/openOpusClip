@@ -131,19 +131,19 @@ export default function ProcessingModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-sm p-4" onClick={onClose}>
       <div
-        className="bg-surface border border-edge rounded-xl w-full max-w-xl shadow-2xl animate-[fadeIn_0.2s_ease-out]"
+        className="bg-surface border border-edge rounded-xl w-full max-w-xl max-h-[90vh] overflow-y-auto shadow-2xl animate-[fadeIn_0.2s_ease-out]"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between p-5 pb-3">
           <div className="min-w-0">
             <h2 className="text-base font-medium text-fg">
-              {done ? doneTitle : failed ? 'Processing failed' : 'Your video is processing'}
+              {done ? doneTitle : failed ? (friendlyFailure ? 'Not enough disk space' : 'Processing failed') : 'Your video is processing'}
             </h2>
             <p className="text-xs text-muted mt-1 truncate">
               {done
                 ? `${doneText}${duration ? ` — finished in ${duration}` : ''}.`
                 : failed
-                  ? 'Something went wrong — the technical details are below.'
+                  ? (friendlyFailure ? 'The video could not be saved.' : 'See technical details below for the error.')
                   : `You'll get a notification once it's done${duration ? ` — running ${duration}` : ''}.`}
             </p>
           </div>
@@ -153,6 +153,12 @@ export default function ProcessingModal({
         </div>
 
         <div className="px-5">
+          {friendlyFailure && (
+            <div className="mb-4 p-4 rounded-lg border border-amber-500/30 bg-amber-500/10" role="alert">
+              <p className="text-sm text-fg leading-relaxed">{friendlyFailure}</p>
+            </div>
+          )}
+
           {/* Friendly stage checklist — the primary, plain-language view. */}
           <ul className="bg-canvas border border-edge rounded-lg p-4 space-y-0.5">
             {stages.map(({ key, label, state }) => {
@@ -192,13 +198,6 @@ export default function ProcessingModal({
             })}
           </ul>
 
-          {friendlyFailure && (
-            <div className="mt-4 p-4 rounded-lg border border-amber-500/30 bg-amber-500/10" role="alert">
-              <p className="text-sm text-fg font-medium">Not enough disk space</p>
-              <p className="text-xs text-muted mt-1 leading-relaxed">{friendlyFailure}</p>
-            </div>
-          )}
-
           {failed && youtubeAuthRequired && (
             <div className="mt-4 p-4 rounded-lg border border-amber-500/30 bg-amber-500/10" role="alert">
               <div className="flex items-start gap-3">
@@ -231,7 +230,7 @@ export default function ProcessingModal({
                   <p className="text-sm text-fg font-medium">{RETRY_COPY[retryFrom]?.title || 'Try again'}</p>
                   <p className="text-xs text-muted mt-1 leading-relaxed">
                     {RETRY_COPY[retryFrom]?.body}{' '}
-                    If the AI step failed, you can change your API key or model in Settings first.
+                    {friendlyFailure ? 'Free up space before retrying.' : 'If the AI step failed, you can change your API key or model in Settings first.'}
                   </p>
                 </div>
               </div>
