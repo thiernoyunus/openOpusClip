@@ -21,7 +21,7 @@ const newClipId = () => `clip-${Date.now().toString(36)}-${(_clipSeq++).toString
 const panelCount = (layout) => panelsForLayout(layout, 1, 1).length;
 
 /**
- * Editor state: the framing config being edited (docs/video-editor-plan.md §2),
+ * Editor state: the framing config being edited (schema: remotion/src/lib/types.ts),
  * the selected segment ids, a dirty flag for unsaved changes, and an
  * undo/redo history of framing snapshots (framing is immutable, so snapshots
  * are cheap references).

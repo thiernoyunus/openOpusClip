@@ -2991,7 +2991,7 @@ async def suggest_broll(
         print(f"❌ B-roll Suggestion Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
-# --- Clip framing (non-destructive editor, docs/video-editor-plan.md §2) ---
+# --- Clip framing (non-destructive editor, schema: remotion/src/lib/types.ts) ---
 
 FRAMING_LAYOUTS = {"fill", "fit", "split", "three", "four", "screenshare", "gameplay"}
 

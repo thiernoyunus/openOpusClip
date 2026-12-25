@@ -282,7 +282,7 @@ export interface EffectsConfig {
   segments: EffectSegment[];
 }
 
-// --- Framing config (non-destructive reframing, schema: docs/video-editor-plan.md §2) ---
+// --- Framing config (non-destructive reframing) ---
 // All coordinates are normalized 0-1 relative to the SOURCE video frame.
 // All frame numbers are in SOURCE fps (framing.source.fps), not composition fps.
 export type FramingLayout =

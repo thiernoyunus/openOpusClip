@@ -15,7 +15,7 @@ import { placedRanges, type PlacedRange } from "../lib/edl";
  * edited by the web editor — preview (Player) and export (render-service) run
  * this exact component, so what you see is what you get.
  *
- * Coordinate conventions (see docs/video-editor-plan.md §2):
+ * Coordinate conventions (schema: lib/types.ts):
  * - crops/face boxes are normalized 0-1 relative to the source frame
  * - frame numbers inside FramingConfig are in SOURCE fps; the composition may
  *   run at a different fps, so we convert via sourceFrame()

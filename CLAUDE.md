@@ -2,8 +2,6 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-(The "explain things in plain language, no jargon" rule now lives in the global `~/.claude/CLAUDE.md` so it applies to every project, not just this one.)
-
 ## Git Workflow (follow every session)
 
 Keep branches short-lived and merge fast — long-lived branches drift from `main` and cause painful divergence later.
@@ -28,7 +26,7 @@ Half of all command time in this repo's past sessions was spent in `sleep` loops
 
 ## Project Overview
 
-OpenShorts is an AI-powered vertical video generator that transforms long YouTube videos or local uploads into viral-ready short clips (9:16 format) for TikTok, Instagram Reels, and YouTube Shorts. Uses Google Gemini 2.0 Flash for viral moment detection and title generation.
+OpenShorts is an AI-powered vertical video generator that transforms long YouTube videos or local uploads into viral-ready short clips (9:16 format) for TikTok, Instagram Reels, and YouTube Shorts. Uses an AI model (default `gemini-3.6-flash`, set in `gemini_models.py`) for viral moment detection and title generation. Past decisions and dropped approaches: `docs/decisions.md`.
 
 ## Development Commands
 
@@ -50,7 +48,7 @@ cd dashboard
 npm install
 npm run dev       # Dev server with HMR (port 5173)
 npm run build     # Production build
-npm run lint      # ESLint (strict, --max-warnings 0)
+npm run lint      # ESLint
 ```
 
 ### Backend Only
@@ -114,13 +112,13 @@ scripts/check.sh python lint   # only the checks whose name contains one of thes
 | GET | `/api/social/analytics` | Per-post/per-account stats (Zernio) |
 
 ### Concurrency Model
-Async job queue with semaphore-based concurrency control. Configure via `MAX_CONCURRENT_JOBS` env var (default: 5). Jobs auto-cleanup after 1 hour.
+Async job queue with semaphore-based concurrency control. Configure via `MAX_CONCURRENT_JOBS` env var (default: 1). Finished projects are kept until deleted, unless `JOB_RETENTION_SECONDS` is set.
 
 ## Environment Variables
 
 **Server-side (.env):**
 - `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_S3_BUCKET` - For S3 backup
-- `MAX_CONCURRENT_JOBS` - Concurrent processing limit (default: 5)
+- `MAX_CONCURRENT_JOBS` - Concurrent processing limit (default: 1)
 - `VITE_API_URL` - Production API URL override
 
 **Client-side (localStorage, encrypted):**
@@ -132,6 +130,6 @@ Async job queue with semaphore-based concurrency control. Configure via `MAX_CON
 
 ## Tech Stack
 - **Backend:** Python 3.11, FastAPI, google-genai, faster-whisper, ultralytics (YOLOv8), mediapipe, opencv-python, yt-dlp, FFmpeg, httpx
-- **Frontend:** React 18, Vite 4, Tailwind CSS 3.4
+- **Frontend:** React 18, Vite 8, Tailwind CSS 3.4
 - **External APIs:** Google Gemini, Zernio
 - **Infrastructure:** Docker + Docker Compose, AWS S3

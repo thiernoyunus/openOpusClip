@@ -1,0 +1,99 @@
+# Decisions
+
+What was decided, what was tried and dropped, and specs for work that is not built yet.
+How things work today is in the code.
+
+## Editor
+
+- **Framing is data, not pixels.** Each clip keeps its 16:9 source and a `framing.json`
+  (schema: `remotion/src/lib/types.ts`). Preview and export run the same Remotion
+  composition, so what you see is what you get. That is why Remotion stays.
+- **Remotion, not react-video-editor.** That project needs Next.js, WebCodecs and a paid
+  licence. It was only used as a design reference.
+- **Manual reframe is a window over the 16:9 source**, not dragging on the canvas. It
+  avoids inverse crop maths.
+- **Do not make the preview faster by lowering `compositionWidth`/`compositionHeight`.**
+  Tried and reverted: the Player already draws at display size, so it gained nothing and
+  moved captions away from where the export puts them. Profile first.
+- **Extending a clip only appends to the end of its source file.** Existing frame numbers
+  never shift, so captions, cuts and overlays stay valid.
+- **Upload first.** Media and sound panels put the user's own files on top and stock search
+  below. No music catalogue, by the owner's choice (keep it halal).
+- **AI-generated b-roll is parked.** Image generation needs a paid Gemini key, so Settings
+  would need a second, clearly labelled key.
+
+## Finding clips
+
+- **No whole-video analysis.** Sending video to Gemini was estimated at over $5 for a
+  one-hour podcast. Audio is about $0.05 an hour and is the way to add tone awareness.
+- **Emotion scoring was never built.** The plan was to run `emotion2vec+ large` locally on
+  3-second windows and pass the peaks to the prompt as hints. Hume's API has shut down.
+
+## Podcast trailer
+
+Lessons from comparing our output with three real *Diary of a CEO* intros:
+
+- A trailer must read as one coherent script. Moments are complete thoughts of about 3 to
+  10 seconds, and an answer directly follows its question.
+- The hook is one shocking line that needs no setup, never a statement of the topic.
+- The identity card needs a real achievement or stakes. No card beats "to my right is X".
+- Exactly one line is cut off: the last. It must withhold the payoff, not resolve it.
+
+Tried and dropped:
+
+| Approach | Result |
+|---|---|
+| Montage of 2-4 second fragments | Word salad |
+| Only asking for longer clips (5-14 s) | Slower word salad; length follows from coherence |
+| Best of 3 with an AI judge | The judge shared the model's bias: same bad opening and ending every run |
+| `gemini-3-flash-preview` | Better hooks, but ran 79-98 s against a 60 s target |
+
+One run on `gemini-3.5-flash` fixed length and hooks, so a single run is the default. Best
+of N is still available through `TRAILER_CANDIDATES`. Known weak spot: the final question
+can be generic instead of tied to what the trailer set up. A music bed under the dialogue
+was planned, but music cannot save an incoherent cut.
+
+## Export speed: browser rendering (August 2026, dropped)
+
+We tried exporting in the browser with WebGPU/WebCodecs, as Recordly does. It was reverted:
+no speed-up was noticed, and no valid benchmark, visual comparison, Intel Mac test or
+Windows test was completed. The test build also never set the flag that turned the fast path
+on, so the idea is unproven rather than disproved.
+
+Before trying again:
+
+1. Measure the same clip from the export click to the finished file, with decoding, drawing
+   and encoding timed separately.
+2. Compare pictures and sound with server exports, including captions and effects.
+3. Test Apple silicon, Intel Mac and Windows.
+4. Keep the server renderer as the automatic fallback.
+
+Stop every development process on ports 8000 and 3100 before testing the installed app. It
+attaches to whatever backend is already running, and both share one data folder.
+
+## Performance goals
+
+- The app must run on a normal 8-16 GB laptop with no graphics card. Defaults suit laptops;
+  servers raise the limits through the settings in `.env.example`.
+- Performance changes need before and after numbers on the same video.
+- Not goals: rewriting in another language, requiring a cloud GPU, dropping Remotion.
+- Open: hardware encoding outside macOS (NVENC, Quick Sync, AMF), and an install without
+  PyTorch for people who never use the YOLO fallback.
+
+## Skipped on purpose
+
+AI upscaling, searching across an archive, an autonomous editing agent, team accounts and
+SSO, and an Android app. Wrong scale for this product; revisit only if asked.
+
+## Not built yet
+
+**Voiceover and AI hook.** Type a script, pick a voice, generate the speech, and add it as
+an entry in the framing's `audio[]` track. Reuse the existing volume and ducking sliders.
+Open question: which speech service to use.
+
+**XML export for Premiere and DaVinci.** Write an FCP7-style XML that points at the clip's
+source and the kept ranges, plus an SRT for captions. Animated captions go out as a baked
+overlay, because editing programs cannot reproduce them.
+
+**Smaller ideas:** censoring swear words (mute the sound, mask the caption, reversible),
+brand templates (logo, fonts, caption style), and a custom thumbnail per clip.
