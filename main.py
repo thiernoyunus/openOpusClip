@@ -18,7 +18,7 @@ import yt_dlp
 from google.genai import types
 from dotenv import load_dotenv
 import json
-from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, resolve_backend, transcribe
+from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, release_models, resolve_backend, transcribe
 from ffmpeg_utils import video_codec_args
 from gemini_models import DEFAULT_GEMINI_MODEL
 import llm
@@ -2005,7 +2005,12 @@ def analyze_framing_range(input_video, start_frame, end_frame, aspect_ratio, out
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 def transcribe_video(video_path, whisper_model="base"):
-    return transcribe(video_path, whisper_model)
+    try:
+        return transcribe(video_path, whisper_model)
+    finally:
+        # The rest of the job is video work: don't hold 1-4 GB of speech
+        # models in memory while clips are being tracked and encoded.
+        release_models()
 
 
 def transcription_diagnostic_context(whisper_model):

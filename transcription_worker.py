@@ -44,6 +44,7 @@ from transcription import (
     _transcribe_faster_whisper,
     _transcribe_mlx_whisper,
     _transcribe_soniox,
+    release_models,
     resolve_backend,
 )
 
@@ -55,6 +56,10 @@ from transcription import (
 # videos legitimately take a while; the worker is single-threaded so two jobs
 # queued back-to-back will still be serviced in order.
 REQUEST_TIMEOUT_S = float(os.environ.get("WHISPER_WORKER_REQUEST_TIMEOUT", "1800"))
+
+# Give the model's memory back after this long without a job (0 = never). It
+# stays warm for back-to-back videos; the next job after a break just reloads.
+IDLE_UNLOAD_S = float(os.environ.get("WHISPER_WORKER_IDLE_UNLOAD", "300"))
 
 # Listener settings - picked by FastAPI and passed via env. 0 means "let the
 # OS assign a free port", which is what we use in normal startup.
@@ -69,6 +74,24 @@ _WRITE_LOCK = threading.Lock()
 # multiple large Whisper models at once. Only the first request per model pays
 # the load cost; lru_cache keeps it warm afterwards.
 _MODEL_LOCK = threading.Lock()
+
+# When the last job finished; None while nothing is loaded.
+_last_job_done = None
+
+
+def _unload_if_idle(now):
+    """Free the model once the worker has sat idle for IDLE_UNLOAD_S."""
+    global _last_job_done
+    if not IDLE_UNLOAD_S or _last_job_done is None or now - _last_job_done < IDLE_UNLOAD_S:
+        return
+    if not _MODEL_LOCK.acquire(blocking=False):
+        return  # a job is running
+    try:
+        release_models()
+        _last_job_done = None
+        print("\U0001f4a4 [worker] idle; speech model unloaded.", file=sys.stderr, flush=True)
+    finally:
+        _MODEL_LOCK.release()
 
 
 # ---------------------------------------------------------------------------
@@ -275,6 +298,8 @@ def _handle(conn, addr):
             )
             _send_message(conn, {"id": req_id, "result": result})
         finally:
+            global _last_job_done
+            _last_job_done = time.monotonic()
             _MODEL_LOCK.release()
 
     except Exception as exc:
@@ -326,6 +351,7 @@ def main():
             try:
                 conn, addr = sock.accept()
             except socket.timeout:
+                _unload_if_idle(time.monotonic())
                 continue
             except OSError:
                 break
