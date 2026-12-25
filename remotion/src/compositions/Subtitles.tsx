@@ -10,7 +10,7 @@ import {
   continueRender,
 } from "remotion";
 import type { SubtitleConfig, SubtitleEmojiAnimation, SubtitleStyle } from "../lib/types";
-import { groupCaptionsIntoBlocks, getActiveWordIndex } from "../lib/captions";
+import { groupCaptionsIntoBlocks, getActiveWordIndex, toBlock } from "../lib/captions";
 import { dominantDir } from "../lib/rtl";
 import { getFontStack, captionFontFaces, BUNDLED_CAPTION_FONTS } from "../lib/fonts";
 import { getCaptionTemplate, resolveTemplateId, captionWordSpacing, wordGrowth, useWordPush, captionOutlineStyle } from "../lib/captionTemplates";
@@ -565,7 +565,7 @@ export const Subtitles: React.FC<SubtitlesProps> = ({ config }) => {
     const out: Block[] = [];
     let run: Block["words"] = [];
     const flush = () => {
-      if (run.length) out.push({ words: run, startMs: run[0].startMs, endMs: run[run.length - 1].endMs, text: run.map((w) => w.text).join(" ") });
+      if (run.length) out.push(toBlock(run));
     };
     let key: string | null = null;
     for (const w of block.words) {
