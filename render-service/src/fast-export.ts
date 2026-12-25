@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { ChildProcess } from "node:child_process";
 import type { Readable } from "node:stream";
@@ -39,6 +40,12 @@ const STALL_MS = 60_000;
 /** Decoded audio is held in memory (~11 MB a minute). */
 const MAX_SOURCE_SPAN_SEC = 20 * 60;
 const SAMPLE_RATE = 48000;
+/** Slices shorter than this don't win back what starting one costs. */
+const MIN_SLICE_FRAMES = 60;
+/** Decoders at work at once (one per panel per slice): each holds ~20 frames. */
+const MAX_DECODERS = 8;
+/** Threads for each slice's decoder and encoder. */
+const threadsEach = (slices: number) => Math.max(1, Math.ceil(os.availableParallelism() / slices));
 
 /** Framing fields this file knows about. A new one means: use the normal export. */
 const KNOWN_FRAMING = new Set([
@@ -112,7 +119,8 @@ export interface FastExportOptions {
   outputLocation: string;
   browserExecutable?: string;
   gl: OpenGlRenderer | null;
-  pages: number;
+  /** Parts of the clip to work on side by side. */
+  slices: number;
   x264Preset: string;
   crf: number;
   onProgress: (fraction: number) => void;
@@ -248,7 +256,7 @@ const decode = (res: Resources, src: Source, first: number, filters: string, w: 
   // Half a frame early so rounding can't skip the frame we want.
   const from = Math.max(0, (first - 0.5) / src.fps);
   const proc = res.ffmpeg([
-    "-ss", from.toFixed(6), "-i", src.path, "-map", "0:v:0", "-an",
+    "-threads", "2", "-ss", from.toFixed(6), "-i", src.path, "-map", "0:v:0", "-an",
     "-vf", filters, "-fps_mode", "passthrough",
     "-c:v", "rawvideo", "-pix_fmt", "yuvj420p", "-f", "image2pipe", "-",
   ]);
@@ -279,7 +287,7 @@ type Box = NonNullable<PlanClip["background"]>;
 
 /** Draws one panel of a clip: a (moving) window onto the enlarged video. */
 const panelPainter = (
-  res: Resources, src: Source, panel: Panel, background: Box | null, sourceFrame: (f: number) => number, W: number, H: number
+  res: Resources, src: Source, panel: Panel, background: Box | null, sourceFrame: (f: number) => number, first: number, W: number, H: number
 ): Painter => {
   const w = even(panel.width), h = even(panel.height);
   const left = even(panel.left), top = even(panel.top);
@@ -293,7 +301,7 @@ const panelPainter = (
   const ch = Math.min(src.height - cy, 2 * Math.ceil((y1 / sy - cy) / 2) + 2);
   const bw = Math.max(w, even(cw * sx)), bh = Math.max(h, even(ch * sy));
   const dec = decode(
-    res, src, sourceFrame(0),
+    res, src, sourceFrame(first),
     `crop=${cw}:${ch}:${cx}:${cy},scale=${bw}:${bh}:flags=bilinear:${TO_JPEG_COLOURS}`, bw, bh
   );
   const at = (v: number, max: number) => {
@@ -318,11 +326,11 @@ const panelPainter = (
   };
 };
 
-const clipPainters = (res: Resources, src: Source, clip: PlanClip, fps: number, W: number, H: number): Painter[] => {
+const clipPainters = (res: Resources, src: Source, clip: PlanClip, first: number, fps: number, W: number, H: number): Painter[] => {
   // The browser shows the last source frame at or before each output frame's time.
   const sourceFrame = (f: number) =>
     Math.min(src.frames - 1, Math.floor(((clip.trimBefore + f) / fps) * src.fps + 0.01));
-  return clip.panels.map((p) => panelPainter(res, src, p, clip.background, sourceFrame, W, H));
+  return clip.panels.map((p) => panelPainter(res, src, p, clip.background, sourceFrame, first, W, H));
 };
 
 /** The clips' own sound, cut to the sample and joined, as a WAV file. */
@@ -456,15 +464,12 @@ interface TextPictures {
   /** Output frames at which the text changes. */
   frames: number[];
   top: number;
-  height: number;
   /** Picture number i (they are asked for in order). */
   picture: (i: number) => Promise<TextPicture>;
 }
 
-/** Finds the distinct pictures of the text and photographs them, many at a time. */
-const drawText = async (
-  res: Resources, browser: any, o: FastExportOptions, props: any, total: number, onLook: (fraction: number) => void
-): Promise<TextPictures> => {
+/** The browser side: starts the page server, then draws the text of one slice per tab. */
+const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, props: any, total: number) => {
   const { width, height, fps } = o.props;
   const server = await RenderInternals.prepareServer({
     webpackConfigOrServeUrl: o.serveUrl,
@@ -480,144 +485,113 @@ const drawText = async (
   });
   res.add(() => server.closeServer(true));
 
-  const open = async (page: any, sheet: { frames?: number[]; perSheet: number; top: number; height: number }) => {
-    await page.goto({ url: `http://localhost:${server.offthreadPort}`, timeout: 30000, options: {} });
-    await page.evaluate(mount, "OverlaySheet", JSON.stringify({ ...props, sheet }), total, fps, width, height);
-  };
-  // Pass 1, no screenshots: when does the text change, and where is it? Many
-  // frames at a time, because each new sheet costs a browser repaint.
-  const LOOK = 30;
-  const pages = await Promise.all(
-    Array.from({ length: o.pages }, async (_, i) => {
-      const page = await browser.newPage({
-        context: () => null, logLevel: "error", indent: false, pageIndex: i, onBrowserLog: null, onLog: () => {},
-      });
-      await page.setViewport({ width, height, deviceScaleFactor: 1 });
-      // tsx (npm run dev) wraps functions in a helper the page doesn't have.
-      await page.evaluateOnNewDocument("window.__name = (f) => f");
-      await page.evaluateOnNewDocument(
-        (input: string) => {
-          Object.assign(window, {
-            remotion_puppeteerTimeout: 30000,
-            remotion_isMainTab: false,
-            remotion_mediaCacheSizeInBytes: null,
-            remotion_initialMemoryAvailable: 1e9,
-            remotion_sampleRate: 48000,
-            remotion_inputProps: input,
-            remotion_initialFrame: 0,
-            remotion_attempt: 1,
-            remotion_proxyPort: 0,
-            remotion_audioEnabled: false,
-            remotion_videoEnabled: true,
-            remotion_logLevel: "error",
-            remotion_broadcastChannel: new BroadcastChannel("remotion-video-frame-extraction"),
-            process: { env: { NODE_ENV: "production" } },
-          });
-        },
-        JSON.stringify(props)
-      );
-      await open(page, { perSheet: LOOK, top: 0, height });
-      const client = page._client();
-      await client.send("Target.activateTarget", { targetId: page.target()._targetId });
-      return { page, client };
-    })
-  );
+  /** Finds the distinct pictures of the text in frames [from, to) and photographs them. */
+  return async (index: number, from: number, to: number): Promise<TextPictures> => {
+    const page = await browser.newPage({
+      context: () => null, logLevel: "error", indent: false, pageIndex: index, onBrowserLog: null, onLog: () => {},
+    });
+    await page.setViewport({ width, height, deviceScaleFactor: 1 });
+    // tsx (npm run dev) wraps functions in a helper the page doesn't have.
+    await page.evaluateOnNewDocument("window.__name = (f) => f");
+    await page.evaluateOnNewDocument(
+      (input: string) => {
+        Object.assign(window, {
+          remotion_puppeteerTimeout: 30000,
+          remotion_isMainTab: false,
+          remotion_mediaCacheSizeInBytes: null,
+          remotion_initialMemoryAvailable: 1e9,
+          remotion_sampleRate: 48000,
+          remotion_inputProps: input,
+          remotion_initialFrame: 0,
+          remotion_attempt: 1,
+          remotion_proxyPort: 0,
+          remotion_audioEnabled: false,
+          remotion_videoEnabled: true,
+          remotion_logLevel: "error",
+          remotion_broadcastChannel: new BroadcastChannel("remotion-video-frame-extraction"),
+          process: { env: { NODE_ENV: "production" } },
+        });
+      },
+      JSON.stringify(props)
+    );
+    const open = async (sheet: { frames: number[]; perSheet: number; top: number; height: number }) => {
+      await page.goto({ url: `http://localhost:${server.offthreadPort}`, timeout: 30000, options: {} });
+      await page.evaluate(mount, "OverlaySheet", JSON.stringify({ ...props, sheet }), total, fps, width, height);
+    };
 
-  const looks = Math.ceil(total / LOOK);
-  const share = Math.ceil(looks / pages.length);
-  let looked = 0;
-  const found = (
-    await Promise.all(
-      pages.map(async ({ page }, w) => {
-        const parts: Array<ReturnType<typeof inspect>> = [];
-        for (let i = w * share; i < Math.min(looks, (w + 1) * share); i++) {
-          await page.evaluate(show, i, "OverlaySheet");
-          parts.push(await page.evaluate(inspect));
-          onLook(++looked / looks);
-        }
-        return parts;
-      })
-    )
-  ).flat();
-  if (found.some((q) => q.blends)) throw new Error("text that blends with the footage");
-  const frames = found.flatMap((q) => q.frames);
-  const top = Math.min(height - 2, Math.max(0, 2 * Math.floor(Math.min(...found.map((q) => q.top)) / 2)));
-  const bottom = Math.min(height, 2 * Math.ceil(Math.max(...found.map((q) => q.bottom)) / 2));
-  const strip = Math.max(2, bottom - top);
-
-  // Pass 2: photograph the strips, as many as fit the canvas per screenshot.
-  const perSheet = Math.max(1, Math.floor(height / strip));
-  const sheets = Math.ceil(frames.length / perSheet);
-  const sheetH = perSheet * strip;
-  const shots: Array<{ promise: Promise<Buffer>; resolve: (b: Buffer) => void }> = Array.from({ length: sheets }, () => {
-    let resolve!: (b: Buffer) => void;
-    return { promise: new Promise<Buffer>((r) => (resolve = r)), resolve };
-  });
-  // Unpacks the PNGs in order as they arrive.
-  const unpack = res.ffmpeg([
-    "-f", "image2pipe", "-framerate", "1", "-c:v", "png", "-i", "-",
-    "-c:v", "rawvideo", "-pix_fmt", "rgba", "-fps_mode", "passthrough", "-f", "image2pipe", "-",
-  ]);
-  const unpacked = finished(unpack);
-  let next = 0;
-  // How far ahead of the footage the photos may run, to bound memory.
-  let used = 0;
-  let wake: Array<() => void> = [];
-  const AHEAD = 24;
-  const shoot = async ({ page, client }: { page: any; client: any }) => {
-    await open(page, { frames, perSheet, top, height: strip });
-    await page.evaluate("document.body.style.background = 'transparent'");
-    await client.send("Emulation.setDefaultBackgroundColorOverride", { color: { r: 0, g: 0, b: 0, a: 0 } });
-    while (next < sheets) {
-      const i = next++;
-      while (i > used + AHEAD) await new Promise<void>((r) => wake.push(r));
+    // Pass 1, no screenshots: when does the text change, and where is it? Many
+    // frames at a time, because each new sheet costs a browser repaint.
+    const LOOK = 30;
+    const all = Array.from({ length: to - from }, (_, i) => from + i);
+    await open({ frames: all, perSheet: LOOK, top: 0, height });
+    const client = page._client();
+    await client.send("Target.activateTarget", { targetId: page.target()._targetId });
+    const found: Array<ReturnType<typeof inspect>> = [];
+    for (let i = 0; i * LOOK < all.length; i++) {
       await page.evaluate(show, i, "OverlaySheet");
-      const { value } = await client.send("Page.captureScreenshot", {
-        format: "png",
-        captureBeyondViewport: false,
-        optimizeForSpeed: true,
-        fromSurface: true,
-        clip: { x: 0, y: 0, width, height: sheetH, scale: 1 },
-      });
-      shots[i].resolve(Buffer.from(value.data, "base64"));
+      found.push(await page.evaluate(inspect));
     }
-  };
-  const shooting = Promise.all(pages.map(shoot));
-  const feeding = (async () => {
-    for (const s of shots) {
-      const png = await s.promise;
-      if (!unpack.stdin!.write(png)) await new Promise((r) => unpack.stdin!.once("drain", r));
-    }
-    unpack.stdin!.end();
-  })();
-  const failed = Promise.all([shooting, feeding, unpacked]).then(() => new Promise<never>(() => {}));
-  failed.catch(() => {});
+    if (found.some((q) => q.blends)) throw new Error("text that blends with the footage");
+    const frames = found.flatMap((q) => q.frames);
+    const top = Math.min(height - 2, Math.max(0, 2 * Math.floor(Math.min(...found.map((q) => q.top)) / 2)));
+    const bottom = Math.min(height, 2 * Math.ceil(Math.max(...found.map((q) => q.bottom)) / 2));
+    const strip = Math.max(2, bottom - top);
 
-  const it = pieces(unpack.stdout!, width * sheetH * 4);
-  let sheet = -1;
-  let rgba: Buffer;
-  return {
-    frames,
-    top,
-    height: strip,
-    async picture(i) {
-      const want = Math.floor(i / perSheet);
-      while (sheet < want) {
-        const r = await Promise.race([it.next(), failed]);
-        if (r.done) throw new Error("text pictures ended early");
-        rgba = r.value;
-        used = ++sheet;
-        wake.forEach((w) => w());
-        wake = [];
+    // Pass 2: photograph the strips, as many as fit the canvas per screenshot.
+    const perSheet = Math.max(1, Math.floor(height / strip));
+    const sheetH = perSheet * strip;
+    // Unpacks the PNGs. When nobody reads the pictures yet its pipe fills up,
+    // which holds back the camera: only a few are ever in memory.
+    const unpack = res.ffmpeg([
+      "-threads", "1", "-f", "image2pipe", "-framerate", "1", "-c:v", "png", "-i", "-",
+      "-c:v", "rawvideo", "-pix_fmt", "rgba", "-fps_mode", "passthrough", "-f", "image2pipe", "-",
+    ]);
+    const unpacked = finished(unpack);
+    const shoot = async () => {
+      await open({ frames, perSheet, top, height: strip });
+      await page.evaluate("document.body.style.background = 'transparent'");
+      await client.send("Emulation.setDefaultBackgroundColorOverride", { color: { r: 0, g: 0, b: 0, a: 0 } });
+      for (let i = 0; i * perSheet < frames.length; i++) {
+        await page.evaluate(show, i, "OverlaySheet");
+        const { value } = await client.send("Page.captureScreenshot", {
+          format: "png",
+          captureBeyondViewport: false,
+          optimizeForSpeed: true,
+          fromSurface: true,
+          clip: { x: 0, y: 0, width, height: sheetH, scale: 1 },
+        });
+        if (!unpack.stdin!.write(Buffer.from(value.data, "base64"))) {
+          await new Promise((r) => unpack.stdin!.once("drain", r));
+        }
       }
-      const y = (i % perSheet) * strip;
-      const pic = textPicture(rgba.subarray(y * width * 4, (y + strip) * width * 4), width, strip);
-      // Ink on the edge of the strip means the strip was cut too tight.
-      if ((pic.inkOnTop && top > 0) || (pic.inkOnBottom && top + strip < height)) {
-        throw new Error("text reaches outside its measured strip");
-      }
-      return pic;
-    },
+      unpack.stdin!.end();
+    };
+    const failed = Promise.all([shoot(), unpacked]).then(() => new Promise<never>(() => {}));
+    failed.catch(() => {}); // seen by whoever asks for the next picture
+
+    const it = pieces(unpack.stdout!, width * sheetH * 4);
+    let sheet = -1;
+    let rgba: Buffer;
+    return {
+      frames,
+      top,
+      async picture(i) {
+        const want = Math.floor(i / perSheet);
+        while (sheet < want) {
+          const r = await Promise.race([it.next(), failed]);
+          if (r.done) throw new Error("text pictures ended early");
+          rgba = r.value;
+          sheet++;
+        }
+        const y = (i % perSheet) * strip;
+        const pic = textPicture(rgba.subarray(y * width * 4, (y + strip) * width * 4), width, strip);
+        // Ink on the edge of the strip means the strip was cut too tight.
+        if ((pic.inkOnTop && top > 0) || (pic.inkOnBottom && top + strip < height)) {
+          throw new Error("text reaches outside its measured strip");
+        }
+        return pic;
+      },
+    };
   };
 };
 
@@ -626,7 +600,8 @@ const drawText = async (
 /** Writes the finished MP4, or throws; then nothing usable is left behind. */
 export async function fastExport(o: FastExportOptions): Promise<void> {
   const res = new Resources();
-  const audioFile = `${o.outputLocation}.fast.wav`;
+  // Next to the export, so there is room for it and it never crosses disks.
+  const tmp = fs.mkdtempSync(path.join(path.dirname(o.outputLocation), ".fast-"));
   let lastMove = Date.now();
   let watchdog: NodeJS.Timeout | undefined;
   const stalled = new Promise<never>((_, reject) => {
@@ -639,7 +614,7 @@ export async function fastExport(o: FastExportOptions): Promise<void> {
     o.onProgress(fraction);
   };
   try {
-    await Promise.race([run(res, o, audioFile, move), stalled]);
+    await Promise.race([run(res, o, tmp, move), stalled]);
   } catch (err) {
     await res.close();
     fs.rmSync(o.outputLocation, { force: true });
@@ -647,13 +622,12 @@ export async function fastExport(o: FastExportOptions): Promise<void> {
   } finally {
     clearInterval(watchdog);
     await res.close();
-    fs.rmSync(audioFile, { force: true });
-    fs.rmSync(`${audioFile}.src.wav`, { force: true });
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
 
-const run = async (res: Resources, o: FastExportOptions, audioFile: string, move: (fraction: number) => void) => {
-  const t0 = Date.now();
+const run = async (res: Resources, o: FastExportOptions, tmp: string, move: (fraction: number) => void) => {
+  const started = Date.now();
   const { width: W, height: H, fps } = o.props;
   const src = await readSource(o.sourcePath);
   const wanted = o.props.framing.source;
@@ -680,22 +654,65 @@ const run = async (res: Resources, o: FastExportOptions, audioFile: string, move
     if (p.width < 2 || p.height < 2) throw new Error("tiny panel");
   }
 
-  // Finding the text pictures is roughly the first tenth of the work.
-  const audio = writeAudio(res, src, plan, fps, audioFile);
-  audio.catch(() => {});
-  const text = await drawText(res, browser, o, props, total, (x) => move(x * 0.1));
-  await audio;
-  const t1 = Date.now();
+  // Every slice has its own tab, decoder and encoder, all running side by side:
+  // that is what keeps every core busy. The slices are joined without
+  // re-encoding, like the slices of the normal export.
+  const panels = Math.max(...plan.clips.map((c) => c.panels.length));
+  const slices = Math.max(1, Math.min(o.slices, Math.floor(total / MIN_SLICE_FRAMES), Math.floor(MAX_DECODERS / panels)));
+  const drawText = await textDrawer(res, browser, o, props, total);
+  let done = 0;
+  const tick = () => move(++done / total);
+  const parts = Array.from({ length: slices }, (_, i) => ({
+    file: path.join(tmp, `${i}.ts`),
+    from: Math.round((total * i) / slices),
+    to: Math.round((total * (i + 1)) / slices),
+  }));
+  const audio = path.join(tmp, "audio.wav");
+  await Promise.all([
+    writeAudio(res, src, plan, fps, audio),
+    ...parts.map((p, i) => renderSlice(res, o, src, plan, drawText(i, p.from, p.to), p, slices, tick)),
+  ]);
+
+  const list = path.join(tmp, "list.txt");
+  fs.writeFileSync(
+    list,
+    parts.map((p) => `file '${path.basename(p.file)}'\nduration ${((p.to - p.from) / fps).toFixed(6)}\n`).join("")
+  );
+  await finished(res.ffmpeg([
+    "-y", "-f", "concat", "-i", list, "-i", audio, "-map", "0:v", "-map", "1:a",
+    "-c:v", "copy", "-video_track_timescale", "90000",
+    "-c:a", "libfdk_aac", "-b:a", "320k", "-cutoff", "18000",
+    "-movflags", "+faststart", "-f", "mp4", o.outputLocation,
+  ]));
+  console.log(`${LOG} ${total} frames in ${slices} slices: ${((Date.now() - started) / 1000).toFixed(1)}s`);
+};
+
+/** Draws output frames [from, to) into a video file of their own. */
+const renderSlice = async (
+  res: Resources, o: FastExportOptions, src: Source, plan: Plan, drawing: Promise<TextPictures>,
+  { file, from, to }: { file: string; from: number; to: number }, slices: number, tick: () => void
+) => {
+  const { width: W, height: H, fps } = o.props;
+  // The clips (or parts of them) that play in this slice.
+  let at = 0;
+  const pieces = plan.clips.flatMap((clip) => {
+    const first = Math.max(0, from - at), last = Math.min(clip.frames, to - at);
+    at += clip.frames;
+    return first < last ? [{ clip, first, last }] : [];
+  });
+  const painters = (i: number) =>
+    i < pieces.length ? clipPainters(res, src, pieces[i].clip, pieces[i].first, fps, W, H) : [];
+  // Start each clip's decoders while the one before plays: they take a moment.
+  let current = painters(0);
+  const text = await drawing;
 
   const encoder = res.ffmpeg([
     "-y", "-f", "image2pipe", "-frame_size", String(frameBytes(W, H)), "-c:v", "rawvideo",
     "-pixel_format", "yuvj420p", "-video_size", `${W}x${H}`, "-framerate", String(fps), "-i", "-",
-    "-i", audioFile, "-map", "0:v", "-map", "1:a",
-    // Same encoder settings and colour labels as the normal export.
+    // Same colour labels as the normal export.
     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", o.x264Preset, "-crf", String(o.crf),
-    "-colorspace", "bt470bg", "-color_range", "pc", "-video_track_timescale", "90000",
-    "-c:a", "libfdk_aac", "-b:a", "320k", "-cutoff", "18000",
-    "-movflags", "+faststart", "-f", "mp4", o.outputLocation,
+    "-threads", String(threadsEach(slices)),
+    "-colorspace", "bt470bg", "-color_range", "pc", "-f", "mpegts", file,
   ]);
   const encoded = finished(encoder);
   const write = (b: Buffer) =>
@@ -704,18 +721,15 @@ const run = async (res: Resources, o: FastExportOptions, audioFile: string, move
   // Two buffers: one is being filled while the other is on its way to ffmpeg.
   const canvases = [0, 1].map(() => Buffer.alloc(frameBytes(W, H)));
   let writing: Promise<void> = Promise.resolve();
-  let frame = 0;
+  let frame = from;
   let shown = -1;
   let picture: TextPicture | null = null;
-  // Start the next clip's decoders while this one plays: each takes a moment.
-  let upcoming: Painter[] | null = clipPainters(res, src, plan.clips[0], fps, W, H);
-  for (let c = 0; c < plan.clips.length; c++) {
-    const painters = upcoming!;
-    upcoming = c + 1 < plan.clips.length ? clipPainters(res, src, plan.clips[c + 1], fps, W, H) : null;
-    for (let f = 0; f < plan.clips[c].frames; f++, frame++) {
+  for (const [i, { first, last }] of pieces.entries()) {
+    const upcoming = painters(i + 1);
+    for (let f = first; f < last; f++, frame++) {
       const out = canvases[frame % 2];
       fillBlack(out, W, H);
-      for (const p of painters) await p.paint(out, f);
+      for (const p of current) await p.paint(out, f);
       if (plan.dim[frame]) darken(out, W, H, plan.dim[frame]);
       while (shown + 1 < text.frames.length && text.frames[shown + 1] <= frame) {
         picture = await text.picture(++shown);
@@ -728,15 +742,12 @@ const run = async (res: Resources, o: FastExportOptions, audioFile: string, move
       });
       writing = write(out);
       writing.catch(() => {});
-      move(0.1 + ((frame + 1) / total) * 0.9);
+      tick();
     }
-    painters.forEach((p) => p.stop());
+    current.forEach((p) => p.stop());
+    current = upcoming;
   }
   await writing.catch(() => {});
   encoder.stdin!.end();
   await encoded;
-  console.log(
-    `${LOG} ${total} frames, ${text.frames.length} distinct text pictures (${text.height}px strip): ` +
-      `prepare ${((t1 - t0) / 1000).toFixed(1)}s, draw+encode ${((Date.now() - t1) / 1000).toFixed(1)}s`
-  );
 };
