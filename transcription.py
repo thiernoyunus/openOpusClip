@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import re
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 import threading
 import os
@@ -1279,6 +1280,12 @@ def detect_quiet_levels(audio, sr=16000, min_silence=SILENCE_MIN_S):
 GAPLESS_S = 0.02
 
 
+def _range_finder(ranges):
+    """near(lo, hi) -> the ranges touching [lo, hi]. `ranges` is sorted, disjoint."""
+    starts, ends = [r[0] for r in ranges], [r[1] for r in ranges]
+    return lambda lo, hi: ranges[bisect_left(ends, lo):bisect_right(starts, hi)]
+
+
 def _apply_silence_gaps(segments, silences, sure_silences=(), soft_silences=()):
     """Line the gap between each pair of words up with the silence the audio
     actually has there. Mutates word start/end in place; times in seconds.
@@ -1303,8 +1310,9 @@ def _apply_silence_gaps(segments, silences, sure_silences=(), soft_silences=()):
       the speaker's level (soft_silences) count as pause too. Touching words
       don't get this: the dip between two words said in one breath is quiet.
 
-    ponytail: O(words * silences) scan; switch to a two-pointer merge if it ever
-    runs on multi-hour audio.
+    The silence lists are sorted and don't overlap, so each pair only looks at
+    the few silences around it (bisect): a 3 h recording has ~30k words and
+    ~5k silences, and scanning them all for every word took ~20 s.
     """
     words = [
         w
@@ -1318,13 +1326,15 @@ def _apply_silence_gaps(segments, silences, sure_silences=(), soft_silences=()):
     # pulled-back edge must never pass it.
     mids = [(w["start"] + w["end"]) / 2 for w in words]
     with_soft = _merge_ranges([*silences, *soft_silences]) if soft_silences else silences
+    near_soft, near_all = _range_finder(with_soft), _range_finder(silences)
+    near_sure = _range_finder(sure_silences)
     for i, (a, b) in enumerate(zip(words, words[1:])):
         if b["start"] - a["end"] > GAPLESS_S:
             lo, hi = a["end"], b["start"]
-            pool = with_soft
+            pool = near_soft(lo, hi)
         else:
             lo, hi = (a["start"] + a["end"]) / 2, (b["start"] + b["end"]) / 2
-            pool = silences
+            pool = near_all(lo, hi)
         best = None
         for s, e in pool:
             s, e = max(s, lo), min(e, hi)
@@ -1342,7 +1352,8 @@ def _apply_silence_gaps(segments, silences, sure_silences=(), soft_silences=()):
             end, start = (b["start"] if not _is_filler(a) else a["end"]), b["start"]
         a["end"], b["start"] = end, start
         if start - end > GAPLESS_S:
-            for s, e in sure_silences:
+            for s, e in near_sure(min(a["end"], mids[i]) - GAPLESS_S,
+                                  max(b["start"], mids[i + 1]) + GAPLESS_S):
                 if s < a["end"] <= e + GAPLESS_S:
                     a["end"] = max(s, mids[i])
                 if s - GAPLESS_S <= b["start"] < e:
