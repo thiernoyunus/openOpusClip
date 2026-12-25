@@ -1624,6 +1624,8 @@ def _more_clips_worker(job_id: str, ai: "llm.LLMSettings"):
             cmd += ["--translate-clips",
                     "--source-language", _language_arg(tr.get("source_language"), "auto"),
                     "--target-language", _language_arg(tr.get("target_language"), "English")]
+            if tr.get("notes"):
+                cmd += ["--translate-notes", tr["notes"]]
         env = os.environ.copy()
         llm.settings_to_env(ai, env)
 
@@ -2076,7 +2078,7 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
 
     tmp_paths = []
     try:
-        from ffmpeg_utils import video_codec_args  # matches how _source.mp4 was encoded
+        from ffmpeg_utils import concat_command, video_codec_args, write_concat_list  # matches how _source.mp4 was encoded
 
         output_dir = os.path.join(OUTPUT_DIR, job_id)
         original_path = os.path.join(output_dir, "original.mp4")
@@ -2131,23 +2133,12 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
         # 2. Concat the segment onto the end of the editor source.
         list_path = os.path.join(output_dir, f".extend_{task_id}_list.txt")
         tmp_paths.append(list_path)
-        def _concat_quote(p):
-            # ffmpeg concat demuxer: single-quote the path and escape any
-            # embedded single quote (paths can carry a video title's apostrophe).
-            return os.path.abspath(p).replace("'", "'\\''")
-        with open(list_path, "w") as f:
-            f.write(f"file '{_concat_quote(source_path)}'\n")
-            f.write(f"file '{_concat_quote(seg_path)}'\n")
+        write_concat_list(list_path, [source_path, seg_path])
         combined_path = os.path.join(output_dir, f".extend_{task_id}_out.mp4")
         tmp_paths.append(combined_path)
 
         def _concat(reencode):
-            cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_path]
-            if reencode:
-                cmd += [*video_codec_args("intermediate", keyframe_interval=15), "-c:a", "aac"]
-            else:
-                cmd += ["-c", "copy"]
-            cmd.append(combined_path)
+            cmd = concat_command(list_path, combined_path, reencode)
             return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
         cat = _concat(reencode=False)

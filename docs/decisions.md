@@ -48,8 +48,8 @@ Tried and dropped:
 | Best of 3 with an AI judge | The judge shared the model's bias: same bad opening and ending every run |
 | `gemini-3-flash-preview` | Better hooks, but ran 79-98 s against a 60 s target |
 
-One run on `gemini-3.5-flash` fixed length and hooks, so a single run is the default. Best
-of N is still available through `TRAILER_CANDIDATES`. Known weak spot: the final question
+One run on `gemini-3.5-flash` fixed length and hooks, so the app does a single run;
+the best-of-N code is gone. Known weak spot: the final question
 can be generic instead of tied to what the trailer set up. A music bed under the dialogue
 was planned, but music cannot save an incoherent cut.
 

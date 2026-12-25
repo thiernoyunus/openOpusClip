@@ -30,3 +30,20 @@ def video_codec_args(quality='intermediate', keyframe_interval=None):
     if keyframe_interval:
         args += ['-g', str(keyframe_interval), '-keyint_min', str(keyframe_interval), '-sc_threshold', '0']
     return args
+
+
+def write_concat_list(list_path, paths):
+    """Write the file list ffmpeg's concat demuxer reads."""
+    with open(list_path, 'w', encoding='utf-8') as f:
+        for path in paths:
+            # Paths are single-quoted, so escape any quote in a folder or title.
+            quoted = os.path.abspath(path).replace("'", "'\\''")
+            f.write(f"file '{quoted}'\n")
+
+
+def concat_command(list_path, out_path, reencode=False):
+    """ffmpeg command that joins the listed videos, copying the streams unless
+    reencode is set (the fallback for parts whose streams don't match)."""
+    codecs = ([*video_codec_args('intermediate', keyframe_interval=15), '-c:a', 'aac']
+              if reencode else ['-c', 'copy'])
+    return ['ffmpeg', '-y', '-f', 'concat', '-safe', '0', '-i', list_path, *codecs, out_path]

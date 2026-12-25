@@ -129,12 +129,9 @@ def test_model_list_filters_and_orders(monkeypatch):
     ]
 
 
-def test_trailer_cost_total_survives_providers_without_prices(monkeypatch):
-    """DeepSeek run crashed adding None costs; the total is now just unknown."""
-    import main
-    assert main._sum_costs([None, None]) is None
-    assert main._sum_costs([0.5, None]) is None
-    assert main._sum_costs([0.5, 0.25]) == 0.75
+def test_read_timeouts_are_retried():
+    """httpx words a read timeout as "timed out", without the word "timeout"."""
+    assert llm.is_retryable_provider_error(httpx.ReadTimeout("The read operation timed out"))
 
 
 def test_failure_labels_follow_the_chosen_provider(monkeypatch):

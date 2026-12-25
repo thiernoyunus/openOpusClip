@@ -417,6 +417,7 @@ def is_retryable_provider_error(error):
         "rate limit",
         "temporarily",
         "timeout",
+        "timed out",
     ]
     return any(marker in error_text for marker in retryable_markers)
 
