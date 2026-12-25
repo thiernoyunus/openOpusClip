@@ -1019,6 +1019,37 @@ Technical Details: {str(error)}
 """
 
 
+def _download_reusing_lookup(ydl, url, info):
+    """Download with the lookup we already have instead of asking YouTube again.
+
+    Same steps as yt-dlp's own --load-info-json. Falls back to one full lookup if
+    the reused details fail (e.g. an expired or refused link).
+    """
+    formats = info.get("formats") or []
+    if (
+        info.get("_type", "video") != "video"
+        or "entries" in info
+        # Just-ended livestreams carry live generators, which can't be copied.
+        or any(callable(f.get("fragments")) for f in formats)
+    ):
+        return ydl.extract_info(url, download=True)
+
+    reused = ydl.sanitize_info(info, True)
+    # sanitize_info drops this private mark. yt-dlp needs it to test the HLS
+    # formats of newly uploaded videos before picking one.
+    for copy, original in zip(reused.get("formats") or [], formats):
+        if original.get("__needs_testing"):
+            copy["__needs_testing"] = True
+    try:
+        return ydl.process_ie_result(reused, download=True)
+    except (yt_dlp.utils.DownloadError, yt_dlp.utils.ExtractorError) as e:
+        cause = (getattr(e, "exc_info", None) or (None, None))[1]
+        if isinstance(cause, yt_dlp.utils.PostProcessingError):
+            raise  # Local ffmpeg problem: a new lookup can't fix it.
+        print(f"⚠️ Download with the first lookup failed ({e}); looking the video up again.")
+        return ydl.extract_info(url, download=True)
+
+
 def download_youtube_video(url, output_dir="."):
     """
     Downloads a YouTube video using yt-dlp.
@@ -1152,7 +1183,6 @@ def download_youtube_video(url, output_dir="."):
             sanitized_title = sanitize_filename(video_title)
         except Exception as e:
             # Force print to stderr/stdout immediately so it's captured before crash
-            import sys
             import traceback
             
             # Print minimal error first to ensure something gets out
@@ -1198,7 +1228,7 @@ def download_youtube_video(url, output_dir="."):
     
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+            info = _download_reusing_lookup(ydl, url, info)
             requested = info.get("requested_downloads") or info.get("requested_formats") or []
             if requested:
                 selected = ", ".join(
