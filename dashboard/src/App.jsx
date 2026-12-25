@@ -176,6 +176,15 @@ function App() {
     setPickedClips(setClipList(jobId, 'picked', getClipList(jobId, 'picked').filter((x) => !indexes.includes(x))));
   };
 
+  // A finished render replaced the clip's video. Matched by its edits file, not
+  // its position: another project may be open by the time the render is done.
+  const showRenderedClip = (clip, videoUrl, editedAt) => setResults((r) => (r?.clips ? {
+    ...r,
+    clips: r.clips.map((c) => (c.framing_url && c.framing_url === clip.framing_url
+      ? { ...c, video_url: videoUrl, ...(editedAt ? { rendered_edited_at: editedAt } : {}) }
+      : c)),
+  } : r));
+
   // Deleting is real: the clip's files go from the server (and from the S3
   // backup when one is configured). The clip keeps its slot, so the clips
   // after it are not renumbered.
@@ -1722,7 +1731,7 @@ function App() {
                         jobId={jobId}
                         zernioKey={zernioKey}
                         socialAccounts={socialAccounts}
-                        geminiApiKey={apiKey}
+                        onRendered={showRenderedClip}
                         scheduled={scheduledClips.includes(i)}
                         onScheduled={() => markScheduled([i])}
                         picked={pickedClips.includes(i)}
@@ -1863,6 +1872,7 @@ function App() {
         scheduledIndexes={scheduledClips}
         preselected={pickedClips}
         onScheduled={markScheduled}
+        onRendered={showRenderedClip}
       />
 
       {showProcessingModal && (
@@ -1896,21 +1906,7 @@ function App() {
             setEditingClip(null);
             setFramingVersions((v) => ({ ...v, [key]: (v[key] || 0) + 1 }));
           }}
-          onExported={(newVideoUrl, renderedEditedAt) => {
-            setResults((prev) => {
-              if (!prev?.clips?.[editingClip]) return prev;
-              const clips = prev.clips.map((c, i) =>
-                i === editingClip
-                  ? {
-                      ...c,
-                      video_url: newVideoUrl,
-                      ...(renderedEditedAt ? { rendered_edited_at: renderedEditedAt } : {}),
-                    }
-                  : c
-              );
-              return { ...prev, clips };
-            });
-          }}
+          onExported={(videoUrl, editedAt) => showRenderedClip(results.clips[editingClip], videoUrl, editedAt)}
         />
       )}
     </div>

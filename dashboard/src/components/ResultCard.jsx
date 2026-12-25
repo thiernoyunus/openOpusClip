@@ -1,9 +1,11 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Download, Share2, Instagram, Youtube, Video, CheckCircle, AlertCircle, X, Loader2, Wand2, Calendar, Clock, Play, Pause, ArrowUp, ArrowDown, FileText, Crop, Flame, Check, Trash2 } from 'lucide-react';
+import { Download, Share2, CheckCircle, AlertCircle, X, Loader2, Wand2, Calendar, Clock, Play, Pause, ArrowUp, ArrowDown, FileText, Crop, Flame, Check, Trash2 } from 'lucide-react';
 import { getApiUrl } from '../config';
 import { captureError, track } from '../analytics';
 import RemotionPreview from './RemotionPreview';
-import { renderClipOnServer, applyRender } from '../lib/renderClip';
+import { PlatformIcon, YoutubeVisibility } from './social';
+import { overlayCaptions, prepareClipFile } from '../lib/renderClip';
+import { postClip } from '../lib/social';
 import { outputDurationFrames } from '@remotion-src/lib/edl';
 import { loadDefaultCaptionStyle } from './editor/useEditorState';
 
@@ -20,33 +22,18 @@ const scoreTheme = (score) => {
 };
 
 // Solid dark fill + bright colored number + colored border = readable on any frame
-const ScoreBadge = ({ score, lg, box }) => {
+const ScoreBadge = ({ score }) => {
     const t = scoreTheme(score);
-    // OpusClip-style: big bold number in a solid boxed badge with a colored border
-    if (box) {
-        return (
-            <span className={`inline-flex flex-col items-center justify-center bg-black/85 ${t.text} border-2 ${t.border} rounded-lg shadow-md w-12 h-12 leading-none`}>
-                <span className="text-xl font-extrabold tabular-nums">{score}</span>
-            </span>
-        );
-    }
     return (
-        <span className={`inline-flex items-center gap-1 bg-black/85 ${t.text} border ${t.border} font-bold rounded-md tabular-nums shadow-sm ${lg ? 'text-sm px-2 py-1' : 'text-xs px-1.5 py-1'}`}>
-            <Flame size={lg ? 13 : 12} /> {score}
+        <span className={`inline-flex items-center gap-1 bg-black/85 ${t.text} border ${t.border} font-bold rounded-md tabular-nums shadow-sm text-xs px-1.5 py-1`}>
+            <Flame size={12} /> {score}
         </span>
     );
 };
 
 const BREAKDOWN_LABELS = { hook: 'Hook', flow: 'Flow', value: 'Value', trend: 'Trend' };
 
-// The only three settings YouTube accepts for who can see an upload.
-const YT_VISIBILITIES = [
-    { value: 'public', label: 'Public' },
-    { value: 'unlisted', label: 'Unlisted' },
-    { value: 'private', label: 'Private' },
-];
-
-export default function ResultCard({ clip, index, prevIndex = null, nextIndex = null, jobId, zernioKey, socialAccounts = [], openIndex, setOpenIndex, onEdit, framingVersion = 0, scheduled = false, onScheduled, picked = false, onTogglePick, onDelete }) {
+export default function ResultCard({ clip, index, prevIndex = null, nextIndex = null, jobId, zernioKey, socialAccounts = [], openIndex, setOpenIndex, onEdit, framingVersion = 0, onRendered, scheduled = false, onScheduled, picked = false, onTogglePick, onDelete }) {
     const isOpen = openIndex === index;
     const [showModal, setShowModal] = useState(false);
     const [confirmDelete, setConfirmDelete] = useState(false);
@@ -56,17 +43,8 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
     const previewPlayerRef = React.useRef(null);
     const [captions, setCaptions] = useState([]);
     const videoRef = React.useRef(null);
-    // Where the visible player was last left, in seconds. The plain <video> and
-    // the Remotion preview swap places (see useFramingPreview), so videoRef is
-    // null half the time — this is the one reading that works for both.
-    const lastPreviewTimeRef = React.useRef(0);
-    const originalVideoUrl = getApiUrl(clip.video_url); // Base URL for Remotion when not EDL-edited
-    const [currentVideoUrl, setCurrentVideoUrl] = useState(originalVideoUrl);
-
-    // Keep card video URL in sync when parent updates clip.video_url (e.g. editor export)
-    useEffect(() => {
-        setCurrentVideoUrl(originalVideoUrl);
-    }, [originalVideoUrl]);
+    const detailPlayerRef = React.useRef(null); // the detail window's player: a <video> or a Remotion player
+    const videoUrl = getApiUrl(clip.video_url);
 
     // Account selection: default every connected account to ON until the user unticks it
     const [accountToggles, setAccountToggles] = useState({});
@@ -94,51 +72,26 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
     const [posting, setPosting] = useState(false);
     const [postResult, setPostResult] = useState(null);
 
-    // Server-side burn progress (download / social share)
-    const [isRendering, setIsRendering] = useState(false);
-    const [renderProgress, setRenderProgress] = useState(null); // 0–100 for UI
-    // Cache last burned output so a second click doesn't re-render
-    const renderCacheRef = useRef(null); // { key, downloadUrl, filename, applied }
-    // Drop cache when editor closes / framing version bumps
-    useEffect(() => {
-        renderCacheRef.current = null;
-    }, [framingVersion, index]);
-    // Local mirror of clip.rendered_edited_at after applyRender from this card
-    const [localRenderedEditedAt, setLocalRenderedEditedAt] = useState(clip.rendered_edited_at ?? null);
-    useEffect(() => {
-        setLocalRenderedEditedAt(clip.rendered_edited_at ?? null);
-    }, [clip.rendered_edited_at]);
+    // Set while a file is being prepared for download / social (0–100).
+    const [renderProgress, setRenderProgress] = useState(null);
+    const isRendering = renderProgress !== null;
+    const [downloadError, setDownloadError] = useState(null);
 
     const [clipDuration, setClipDuration] = useState(clip.end != null && clip.start != null ? clip.end - clip.start : 30);
 
-    // Caption config saved in the editor for this clip (position/style/on-off),
-    // loaded from the clip's framing. null = clip has no framing / not loaded.
-    const [framingCaptions, setFramingCaptions] = useState(null);
     // Full framing JSON (EDL) — used when the user has edited the clip in the editor
     const [framingFull, setFramingFull] = useState(null);
 
     // Default captions in the preview (Opus-style): overlay the same caption
     // engine the editor/export use, so the user sees captions WITHOUT opening
-    // the editor. Only on an untouched clip (any applied edit is already baked
-    // into currentVideoUrl).
+    // the editor. Edited clips draw their own from framingFull instead.
     // The default style can change in another clip's editor ("Set as default
     // style"), so it is a dependency: untouched cards must follow it.
     const defaultStyleKey = JSON.stringify(loadDefaultCaptionStyle());
-    const previewSubtitles = React.useMemo(() => {
-        if (captions.length === 0) return null;
-        if (currentVideoUrl !== originalVideoUrl) return null;
-        // Prefer what the user set in the editor: keep its position/style but use
-        // the clip-relative caption timings from the transcript endpoint.
-        if (framingCaptions) {
-            if (framingCaptions.subtitles) return { ...framingCaptions.subtitles, captions };
-            // Captions were explicitly turned off in the editor → show none.
-            if (framingCaptions.captionsInitialized) return null;
-        }
-        // Untouched clip → fall back to the user's default caption style, if on.
-        const defaults = JSON.parse(defaultStyleKey);
-        if (defaults?.enabled !== true) return null;
-        return { captions, position: defaults.position, style: defaults.style };
-    }, [captions, currentVideoUrl, originalVideoUrl, framingCaptions, defaultStyleKey]);
+    const previewSubtitles = React.useMemo(
+        () => overlayCaptions(framingFull, captions, JSON.parse(defaultStyleKey)),
+        [captions, framingFull, defaultStyleKey],
+    );
 
     // Fetch clip duration from transcript endpoint
     // framingVersion: re-fetch after editor extends/edits so captions stay current
@@ -161,22 +114,15 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
     // The ?v= also defeats the browser's heuristic cache on the static JSON.
     useEffect(() => {
         if (!clip.framing_url) {
-            setFramingCaptions(null);
             setFramingFull(null);
             return;
         }
         let alive = true;
-        setFramingCaptions(null); // drop the previous clip's config so it can't flash
-        setFramingFull(null);
+        setFramingFull(null); // drop the previous clip's config so it can't flash
         fetch(getApiUrl(clip.framing_url) + `?v=${framingVersion}`)
             .then(res => res.ok ? res.json() : null)
             .then(f => {
-                if (!alive || !f) return;
-                setFramingFull(f);
-                setFramingCaptions({
-                    subtitles: f.subtitles ?? null,
-                    captionsInitialized: f.captionsInitialized ?? false,
-                });
+                if (alive && f) setFramingFull(f);
             })
             .catch(() => {});
         return () => { alive = false; };
@@ -192,7 +138,7 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
     // would shift every timestamp — the frame picked here would not be the
     // frame Instagram receives, and the offset could even land past the end.
     const coverMatchesPost = !isEdited
-        || (localRenderedEditedAt ?? clip.rendered_edited_at) === framingFull?.editedAt;
+        || clip.rendered_edited_at === framingFull.editedAt;
 
     // Furthest into the posted file a cover frame can sit. Derived from the
     // effective duration so a trim shortens it — the picked offset is kept
@@ -206,126 +152,29 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
         Math.round((effectiveDuration || clipDuration || 30) * 1000) - Math.round(1000 / 30),
     );
 
-    // Initialize/Reset form when modal opens
-    useEffect(() => {
-        if (showModal) {
-            setPostTitle(clip.video_title_for_youtube_short || "Viral Short");
-            setPostDescription(clip.video_description_for_instagram || clip.video_description_for_tiktok || "");
-            setIsScheduling(false);
-            setScheduleDate("");
-            setPostResult(null);
-        }
-    }, [showModal, clip]);
+    const openPostModal = () => {
+        setPostTitle(clip.video_title_for_youtube_short || "Viral Short");
+        setPostDescription(clip.video_description_for_instagram || clip.video_description_for_tiktok || "");
+        setIsScheduling(false);
+        setScheduleDate("");
+        setPostResult(null);
+        setShowModal(true);
+    };
 
-    /**
-     * Ensure the file on disk matches what the card preview shows (edits + captions).
-     * Returns { downloadUrl, filename, applied } where:
-     * - applied: true if video_url was promoted (edited burn)
-     * - filename: set when a captions-only render was produced (pass to social/post)
-     * - downloadUrl: absolute or API-relative URL to fetch for download
-     */
-    const ensureRenderedFile = useCallback(async () => {
-        const renderedEditedAt = localRenderedEditedAt ?? clip.rendered_edited_at;
-        const isFreshEdit = isEdited && renderedEditedAt && framingFull?.editedAt
-            && renderedEditedAt === framingFull.editedAt;
-
-        // Edited clip already burned for this framing revision → use current video_url
-        if (isFreshEdit) {
-            return { downloadUrl: currentVideoUrl, filename: null, applied: true };
-        }
-
-        const needsRender = isEdited || !!previewSubtitles;
-        if (!needsRender) {
-            return { downloadUrl: currentVideoUrl, filename: null, applied: false };
-        }
-
-        const cacheKey = isEdited
-            ? `edit:${framingVersion}:${framingFull.editedAt}`
-            : `captions:${framingVersion}:${JSON.stringify({ style: previewSubtitles?.style, position: previewSubtitles?.position })}:${captions.length}`;
-        if (renderCacheRef.current?.key === cacheKey) {
-            return renderCacheRef.current;
-        }
-
-        setIsRendering(true);
+    const ensureRenderedFile = async () => {
         setRenderProgress(0);
-        track('clip_render_started', {
-            operation_category: isEdited ? 'edit_burn' : 'captions_burn',
-        });
         try {
-            let props;
-            if (isEdited) {
-                props = {
-                    videoUrl: clip.video_url || '',
-                    sourceVideoUrl: clip.source_url,
-                    framing: framingFull,
-                    durationInFrames: outputDurationFrames(framingFull, 30),
-                    fps: 30,
-                    width: framingFull.outputWidth ?? 1080,
-                    height: framingFull.outputHeight ?? 1920,
-                    subtitles: framingFull.subtitles ?? null,
-                    hook: null,
-                    effects: null,
-                };
-            } else {
-                // Default caption style on an untouched clip — burn overlay only
-                props = {
-                    videoUrl: currentVideoUrl,
-                    sourceVideoUrl: clip.source_url,
-                    framing: null,
-                    durationInFrames: Math.round(clipDuration * 30),
-                    fps: 30,
-                    width: 1080,
-                    height: 1920,
-                    subtitles: previewSubtitles,
-                    hook: null,
-                    effects: null,
-                };
-            }
-
-            const { filename } = await renderClipOnServer({
+            return await prepareClipFile({
+                clip,
                 jobId,
                 clipIndex: index,
-                props,
-                // Render service reports 0–100 (same as editor Export progress)
-                onProgress: (p) => setRenderProgress(Math.round(p ?? 0)),
+                onProgress: (p) => setRenderProgress(Math.round(p)),
+                onRendered,
             });
-
-            if (isEdited) {
-                const applied = await applyRender({ jobId, clipIndex: index, filename });
-                const newUrl = getApiUrl(applied.new_video_url);
-                setCurrentVideoUrl(newUrl);
-                setLocalRenderedEditedAt(framingFull.editedAt);
-                const result = { key: cacheKey, downloadUrl: newUrl, filename: null, applied: true };
-                renderCacheRef.current = result;
-                track('clip_render_completed', { result_category: 'edited_clip' });
-                return result;
-            }
-
-            // Captions-only: do NOT applyRender (keep raw clip for live overlay preview).
-            // The render service's outputUrl is a server-local file path — the file is
-            // only served under /videos/{jobId}/, so build that URL instead.
-            const result = {
-                key: cacheKey,
-                downloadUrl: getApiUrl(`/videos/${jobId}/${encodeURIComponent(filename)}`),
-                filename,
-                applied: false,
-            };
-            renderCacheRef.current = result;
-            track('clip_render_completed', { result_category: 'captioned_clip' });
-            return result;
-        } catch (error) {
-            track('clip_render_failed', { failure_category: 'render' });
-            captureError(error, { area: 'clip_render' });
-            throw error;
         } finally {
-            setIsRendering(false);
             setRenderProgress(null);
         }
-    }, [
-        localRenderedEditedAt, clip.rendered_edited_at, clip.video_url, clip.source_url,
-        isEdited, framingFull, framingVersion, previewSubtitles, captions.length,
-        currentVideoUrl, clipDuration, jobId, index,
-    ]);
+    };
 
     const handlePost = async () => {
         if (!zernioKey) {
@@ -345,73 +194,33 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
 
         setPosting(true);
         setPostResult(null);
-        const _platforms = [...new Set(selectedAccounts.map((a) => a.platform))].sort().join('-');
-        const platformCount = _platforms ? _platforms.split('-').length : 0;
-        track('social_post_started', { mode: isScheduling ? 'schedule' : 'post', source: 'clip_card', platform_count: platformCount, platforms: _platforms });
-
         try {
-            // Burn edits/captions before upload so social matches the card preview
-            const prepared = await ensureRenderedFile();
-
-            const payload = {
-                job_id: jobId,
-                clip_index: index,
-                api_key: zernioKey,
-                accounts: selectedAccounts.map((a) => {
-                    const target = { accountId: a.id, platform: a.platform };
-                    if (a.platform === 'youtube') target.visibility = ytVisibility[a.id] || 'public';
-                    // Only send an offset we can stand behind (see coverMatchesPost), and
-                    // clamp it — a later trim can leave the stored pick past the end.
-                    // Omitted when 0, which is the first frame and the default anyway.
-                    if (a.platform === 'instagram' && coverMatchesPost && igCoverMs[a.id]) {
-                        target.thumbOffset = Math.min(Math.round(igCoverMs[a.id]), coverMaxMs);
-                    }
-                    return target;
-                }),
+            await postClip({
+                prepare: ensureRenderedFile,
+                source: 'clip_card',
+                jobId,
+                clipIndex: index,
+                zernioKey,
+                accounts: selectedAccounts,
+                ytVisibility,
+                // Only send an offset we can stand behind (see coverMatchesPost), and
+                // clamp it — a later trim can leave the stored pick past the end.
+                thumbOffsets: coverMatchesPost
+                    ? Object.fromEntries(Object.entries(igCoverMs).map(([id, ms]) => [id, Math.min(Math.round(ms), coverMaxMs)]))
+                    : {},
                 title: postTitle,
-                description: postDescription
-            };
-
-            // Captions-only burns are not applied to video_url — pass filename so
-            // the backend uploads the temporary render instead of the raw mp4.
-            if (prepared.filename) {
-                payload.filename = prepared.filename;
-            }
-
-            if (isScheduling && scheduleDate) {
-                // Convert to ISO-8601
-                payload.scheduled_date = new Date(scheduleDate).toISOString();
-                // Optional: pass timezone if needed, backend defaults to UTC or we can send user's timezone
-                payload.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-            }
-
-            const res = await fetch(getApiUrl('/api/social/post'), {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
+                description: postDescription,
+                scheduledDate: isScheduling ? new Date(scheduleDate).toISOString() : null,
+                timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
             });
-
-            if (!res.ok) {
-                const errText = await res.text();
-                let detail = errText;
-                try {
-                    detail = JSON.parse(errText).detail || errText;
-                } catch { /* plain text */ }
-                throw new Error(detail);
-            }
-
             setPostResult({ success: true, msg: isScheduling ? "Scheduled successfully!" : "Posted successfully!" });
             if (onScheduled) onScheduled();
-            track('social_post_completed', { mode: isScheduling ? 'schedule' : 'post', source: 'clip_card', platform_count: platformCount, platforms: _platforms });
             setTimeout(() => {
                 setShowModal(false);
                 setPostResult(null);
             }, 3000);
-
         } catch (e) {
             setPostResult({ success: false, msg: `Failed: ${e.message}` });
-            track('social_post_failed', { mode: isScheduling ? 'schedule' : 'post', source: 'clip_card', platform_count: platformCount, platforms: _platforms, error_category: 'client' });
-            captureError(e, { area: 'social_post' });
         } finally {
             setPosting(false);
         }
@@ -419,6 +228,7 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
 
     const handleDownload = async () => {
         track('clip_download_started', { source_category: 'clip_card' });
+        setDownloadError(null);
         try {
             const prepared = await ensureRenderedFile();
             const response = await fetch(prepared.downloadUrl);
@@ -439,6 +249,7 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
             track('clip_download_failed', { failure_category: 'download' });
             captureError(err, { area: 'clip_download' });
             // Do not fall back to the raw file — user expects what they saw
+            setDownloadError(`Download failed: ${err.message}`);
         }
     };
 
@@ -454,6 +265,12 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
     const useFramingPreview = isEdited || !!previewSubtitles;
     // The card's player, whichever one is showing (both have play() and pause()).
     const cardPlayer = () => (useFramingPreview ? previewPlayerRef.current : videoRef.current);
+
+    // Seconds into the clip where the player in view (detail window or card) stands.
+    const playerTime = () => {
+        const p = isOpen ? detailPlayerRef.current : cardPlayer();
+        return p?.getCurrentFrame ? p.getCurrentFrame() / 30 : p?.currentTime ?? 0;
+    };
 
     // Like Opus Clip: the round button plays and pauses in place; a click
     // anywhere else on the card opens the clip, even while it's playing.
@@ -496,28 +313,26 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
                 >
                     {playing && useFramingPreview ? (
                         <RemotionPreview
-                            videoUrl={isEdited ? currentVideoUrl : originalVideoUrl}
+                            videoUrl={videoUrl}
                             sourceVideoUrl={isEdited ? getApiUrl(clip.source_url) : null}
                             framing={isEdited ? framingFull : null}
                             durationInSeconds={effectiveDuration}
                             subtitles={isEdited ? (framingFull.subtitles ?? null) : previewSubtitles}
-                            loop={false}
                             controls={false}
                             playerRef={previewPlayerRef}
-                            onPlay={(t) => { setPaused(false); lastPreviewTimeRef.current = t; }}
-                            onPause={(t) => { setPaused(true); if (typeof t === 'number') lastPreviewTimeRef.current = t; }}
+                            onPlay={() => setPaused(false)}
+                            onPause={() => setPaused(true)}
                             onEnded={() => { setPaused(true); setPlaying(false); }}
                         />
                     ) : (
                     <video
                         ref={videoRef}
-                        src={currentVideoUrl}
+                        src={videoUrl}
                         playsInline
                         preload="metadata"
                         className="w-full h-full object-cover"
                         onPlay={() => { setPaused(false); }}
                         onPause={() => { setPaused(true); }}
-                        onTimeUpdate={(e) => { lastPreviewTimeRef.current = e.currentTarget.currentTime; }}
                         onEnded={() => { setPaused(true); setPlaying(false); if (videoRef.current) videoRef.current.currentTime = 0; }}
                     />
                     )}
@@ -593,7 +408,7 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
                     <span className="text-[10px] text-muted bg-surface2 border border-edge px-1.5 py-0.5 rounded tabular-nums">{durSec}s</span>
                 </div>
                 <div className="flex items-center gap-1 mt-2">
-                    <button onClick={(e) => { e.stopPropagation(); setShowModal(true); }} title="Post / schedule" className="w-7 h-7 rounded-md flex items-center justify-center text-muted hover:text-fg hover:bg-white/5 transition-colors"><Share2 size={15} /></button>
+                    <button onClick={(e) => { e.stopPropagation(); openPostModal(); }} title="Post / schedule" className="w-7 h-7 rounded-md flex items-center justify-center text-muted hover:text-fg hover:bg-white/5 transition-colors"><Share2 size={15} /></button>
                     <button
                         onClick={(e) => { e.stopPropagation(); handleDownload(); }}
                         title={isRendering ? `Preparing… ${renderPct || ''}`.trim() : 'Download'}
@@ -613,6 +428,7 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
                         </button>
                     )}
                 </div>
+                {downloadError && <p role="alert" className="mt-1.5 text-[11px] text-red-300 leading-snug">{downloadError}</p>}
             </div>
 
             {/* Clip detail modal */}
@@ -629,17 +445,17 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
                         <div className="w-[clamp(200px,26vw,280px)] shrink-0 bg-black relative">
                             {useFramingPreview ? (
                                 <RemotionPreview
-                                    videoUrl={isEdited ? currentVideoUrl : originalVideoUrl}
+                                    videoUrl={videoUrl}
                                     sourceVideoUrl={isEdited ? getApiUrl(clip.source_url) : null}
                                     framing={isEdited ? framingFull : null}
                                     durationInSeconds={effectiveDuration}
                                     subtitles={isEdited ? (framingFull.subtitles ?? null) : previewSubtitles}
                                     className="aspect-[9/16]"
-                                    loop={false}
                                     autoPlay={false}
+                                    playerRef={detailPlayerRef}
                                 />
                             ) : (
-                                <video src={currentVideoUrl} controls playsInline className="w-full h-full object-cover aspect-[9/16]" />
+                                <video ref={detailPlayerRef} src={videoUrl} controls playsInline className="w-full h-full object-cover aspect-[9/16]" />
                             )}
                             <span className="absolute top-3 right-3 bg-black/65 text-white text-[11px] font-medium px-1.5 py-0.5 rounded tabular-nums">{fmtTime(durSec)}</span>
                         </div>
@@ -690,13 +506,14 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
                             {clip.framing_url && clip.source_url && onEdit && (
                                 <ActionBtn icon={Crop} label="Edit clip" primary data-tour="edit-clip" onClick={() => { setOpenIndex(null); onEdit(index); }} />
                             )}
-                            <ActionBtn icon={Share2} label="Publish on Social" primary onClick={() => setShowModal(true)} />
+                            <ActionBtn icon={Share2} label="Publish on Social" primary onClick={openPostModal} />
                             <ActionBtn
                                 icon={Download}
                                 label={isRendering ? `Preparing… ${renderPct || ''}`.trim() : 'Download HD'}
                                 loading={isRendering}
                                 onClick={handleDownload}
                             />
+                            {downloadError && <p role="alert" className="text-[11px] text-red-300 leading-snug">{downloadError}</p>}
                         </div>
                     </div>
                 </div>
@@ -790,8 +607,6 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
                                             // Clamped so the readout, the preview seek and the slider
                                             // all agree after a trim shortens the clip.
                                             const coverMs = Math.min(igCoverMs[acc.id] || 0, coverMaxMs);
-                                            // Bound by the posted file's own length — a trimmed edit is
-                                            // shorter than the original, and an offset past its end is invalid.
                                             return (
                                             <div key={acc.id} className="bg-white/5 rounded-lg border border-white/5 overflow-hidden">
                                                 <label className="flex items-center gap-3 p-3 cursor-pointer hover:bg-white/10 transition-colors">
@@ -802,10 +617,7 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
                                                         className="w-4 h-4 rounded border-zinc-600 bg-black/50 text-primary focus:ring-primary"
                                                     />
                                                     <div className="flex items-center gap-2 text-sm text-white">
-                                                        {acc.platform === 'tiktok' ? <Video size={16} className="text-cyan-400" /> :
-                                                         acc.platform === 'instagram' ? <Instagram size={16} className="text-pink-400" /> :
-                                                         acc.platform === 'youtube' ? <Youtube size={16} className="text-red-400" /> :
-                                                         <Share2 size={16} className="text-zinc-400" />}
+                                                        <PlatformIcon platform={acc.platform} size={16} />
                                                         <span className="ph-mask">{acc.displayName || acc.username}</span>
                                                         <span className="text-xs text-zinc-500 capitalize">{acc.platform}</span>
                                                     </div>
@@ -815,21 +627,10 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
                                                 {isSelected && acc.platform === 'youtube' && (
                                                     <div className="px-3 pb-3 pt-2.5 border-t border-edge">
                                                         <div className="text-[11px] font-bold text-muted uppercase tracking-wide mb-1.5">Who can see it</div>
-                                                        <div className="flex gap-1 p-0.5 bg-black/40 border border-edge rounded-lg">
-                                                            {YT_VISIBILITIES.map((v) => {
-                                                                const active = (ytVisibility[acc.id] || 'public') === v.value;
-                                                                return (
-                                                                    <button
-                                                                        key={v.value}
-                                                                        type="button"
-                                                                        onClick={() => setYtVisibility({ ...ytVisibility, [acc.id]: v.value })}
-                                                                        className={`flex-1 py-1.5 rounded-md text-xs font-medium transition-colors ${active ? 'bg-surface2 text-fg' : 'text-muted hover:text-fg'}`}
-                                                                    >
-                                                                        {v.label}
-                                                                    </button>
-                                                                );
-                                                            })}
-                                                        </div>
+                                                        <YoutubeVisibility
+                                                            value={ytVisibility[acc.id]}
+                                                            onChange={(v) => setYtVisibility({ ...ytVisibility, [acc.id]: v })}
+                                                        />
                                                         {isScheduling && (
                                                             <p className="mt-2 text-[11px] text-muted leading-snug">
                                                                 Scheduled uploads go up right away as private, then switch to your choice at the scheduled time.
@@ -877,7 +678,7 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
                                                                 frame instead of leaving the thumbnail blank. */}
                                                             <video
                                                                 ref={(el) => { coverPreviewRefs.current[acc.id] = el; }}
-                                                                src={currentVideoUrl}
+                                                                src={videoUrl}
                                                                 muted
                                                                 playsInline
                                                                 preload="metadata"
@@ -897,7 +698,7 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
                                                                 <button
                                                                     type="button"
                                                                     onClick={() => setCoverMs(acc.id, Math.min(
-                                                                        Math.round((videoRef.current?.currentTime ?? lastPreviewTimeRef.current) * 1000),
+                                                                        Math.round(playerTime() * 1000),
                                                                         coverMaxMs,
                                                                     ))}
                                                                     className="mt-1.5 text-[11px] text-muted hover:text-fg underline underline-offset-2"

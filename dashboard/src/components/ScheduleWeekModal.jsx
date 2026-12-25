@@ -1,58 +1,34 @@
 import React, { useState } from 'react';
 import {
-    X, Loader2, Calendar, Clock, CheckCircle, AlertCircle, Video, Instagram, Youtube,
+    X, Loader2, Calendar, Clock, CheckCircle, AlertCircle, Youtube,
     ChevronLeft, ChevronRight, Globe, ExternalLink, Pencil, RotateCcw, Check, Plus
 } from 'lucide-react';
-import { getApiUrl } from '../config';
-import { captureError, track } from '../analytics';
+import { PlatformIcon, YoutubeVisibility } from './social';
+import { prepareClipFile } from '../lib/renderClip';
+import { postClip } from '../lib/social';
 
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 const DEFAULT_TIMES = ['09:00', '13:00', '18:00'];
 
-// The only three settings YouTube accepts for who can see an upload.
-const YT_VISIBILITIES = [
-    { value: 'public', label: 'Public' },
-    { value: 'unlisted', label: 'Unlisted' },
-    { value: 'private', label: 'Private' },
-];
-
 // Zernio stores uploaded media for 7 days, so the backend rejects anything
 // scheduled further out than that (app.py -> _reject_if_beyond_media_window).
 const MEDIA_WINDOW_DAYS = 7;
 
-const TIMEZONES = [
-    { value: 'Pacific/Midway', label: '(GMT-11:00) Midway' },
-    { value: 'Pacific/Honolulu', label: '(GMT-10:00) Honolulu' },
-    { value: 'America/Anchorage', label: '(GMT-09:00) Alaska' },
-    { value: 'America/Los_Angeles', label: '(GMT-08:00) Los Angeles' },
-    { value: 'America/Denver', label: '(GMT-07:00) Denver' },
-    { value: 'America/Mexico_City', label: '(GMT-06:00) Mexico City' },
-    { value: 'America/Chicago', label: '(GMT-06:00) Chicago' },
-    { value: 'America/New_York', label: '(GMT-05:00) New York' },
-    { value: 'America/Bogota', label: '(GMT-05:00) Bogota' },
-    { value: 'America/Caracas', label: '(GMT-04:00) Caracas' },
-    { value: 'America/Santiago', label: '(GMT-04:00) Santiago' },
-    { value: 'America/Argentina/Buenos_Aires', label: '(GMT-03:00) Buenos Aires' },
-    { value: 'America/Sao_Paulo', label: '(GMT-03:00) Sao Paulo' },
-    { value: 'Atlantic/Azores', label: '(GMT-01:00) Azores' },
-    { value: 'UTC', label: '(GMT+00:00) UTC' },
-    { value: 'Europe/London', label: '(GMT+00:00) London' },
-    { value: 'Europe/Madrid', label: '(GMT+01:00) Madrid' },
-    { value: 'Europe/Paris', label: '(GMT+01:00) Paris' },
-    { value: 'Europe/Berlin', label: '(GMT+01:00) Berlin' },
-    { value: 'Europe/Rome', label: '(GMT+01:00) Rome' },
-    { value: 'Africa/Lagos', label: '(GMT+01:00) Lagos' },
-    { value: 'Europe/Istanbul', label: '(GMT+03:00) Istanbul' },
-    { value: 'Asia/Dubai', label: '(GMT+04:00) Dubai' },
-    { value: 'Asia/Kolkata', label: '(GMT+05:30) India' },
-    { value: 'Asia/Bangkok', label: '(GMT+07:00) Bangkok' },
-    { value: 'Asia/Shanghai', label: '(GMT+08:00) Shanghai' },
-    { value: 'Asia/Tokyo', label: '(GMT+09:00) Tokyo' },
-    { value: 'Australia/Sydney', label: '(GMT+10:00) Sydney' },
-    { value: 'Pacific/Auckland', label: '(GMT+12:00) Auckland' },
-];
+const LOCAL_TIMEZONE = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+
+// The user's own zone comes first: browsers may report a name (Asia/Kolkata vs
+// Asia/Calcutta, UTC) that their own list of zones does not contain.
+let timezoneOptions = null;
+function getTimezoneOptions() {
+    timezoneOptions ??= [...new Set([LOCAL_TIMEZONE, 'UTC', ...Intl.supportedValuesOf('timeZone')])].map((value) => {
+        const offset = new Intl.DateTimeFormat('en', { timeZone: value, timeZoneName: 'shortOffset' })
+            .formatToParts().find((p) => p.type === 'timeZoneName').value;
+        return { value, label: `${value.replace(/_/g, ' ')} (${offset})` };
+    });
+    return timezoneOptions;
+}
 
 /* ------------------------------------------------------------------ *
  * Date helpers. Dates move around as plain "YYYY-MM-DD" day keys so a
@@ -119,10 +95,6 @@ function nextTimeSlot(existing) {
         const candidate = minutesToTime(base + step);
         if (!taken.has(candidate)) return candidate;
     }
-    for (let step = 1; step <= 1440; step += 1) {
-        const candidate = minutesToTime(base + step);
-        if (!taken.has(candidate)) return candidate;
-    }
     return '12:00';
 }
 
@@ -140,21 +112,8 @@ function formatDayKey(dayKey, today) {
  * Same shape as a slot's own date+time, so the two can be compared as strings.
  */
 function nowInTimezone(timezone) {
-    try {
-        const parts = new Intl.DateTimeFormat('en-CA', {
-            timeZone: timezone,
-            year: 'numeric', month: '2-digit', day: '2-digit',
-            hour: '2-digit', minute: '2-digit', hour12: false,
-        }).formatToParts(new Date()).reduce((acc, p) => {
-            acc[p.type] = p.value;
-            return acc;
-        }, {});
-        const hour = parts.hour === '24' ? '00' : parts.hour;
-        return `${parts.year}-${parts.month}-${parts.day}T${hour}:${parts.minute}`;
-    } catch {
-        const d = new Date();
-        return `${toDayKey(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-    }
+    // Swedish dates print as "2026-04-06 12:00".
+    return new Date().toLocaleString('sv-SE', { timeZone: timezone, dateStyle: 'short', timeStyle: 'short' }).replace(' ', 'T');
 }
 
 /** Today's calendar day in an IANA timezone, as "YYYY-MM-DD". */
@@ -173,7 +132,7 @@ function todayInTimezone(timezone) {
  * Pure — no React, no clock reads except the "is this in the past" flag,
  * which takes the current time as an argument.
  *
- * @returns {Array<{index, date, time, autoDate, autoTime, edited, isPast}>}
+ * @returns {Array<{index, date, time, edited, isPast}>}
  */
 function computeScheduleSlots({ clipIndexes, startDate, times, overrides = {}, now = null }) {
     const slotTimes = normalizeTimes(times);
@@ -192,8 +151,6 @@ function computeScheduleSlots({ clipIndexes, startDate, times, overrides = {}, n
             index: clipIndex,
             date,
             time,
-            autoDate,
-            autoTime,
             edited: Boolean(override) && (date !== autoDate || time !== autoTime),
             isPast: now ? `${date}T${time}` <= now : false,
         });
@@ -214,25 +171,8 @@ function suggestPerDay({ clipCount, startDate, latestTime, windowEnd }) {
     return null;
 }
 
-function detectTimezone() {
-    try {
-        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-        if (TIMEZONES.find((t) => t.value === tz)) return tz;
-        return 'UTC';
-    } catch {
-        return 'UTC';
-    }
-}
-
-function PlatformIcon({ platform }) {
-    if (platform === 'tiktok') return <Video size={14} className="text-cyan-400" />;
-    if (platform === 'instagram') return <Instagram size={14} className="text-pink-400" />;
-    if (platform === 'youtube') return <Youtube size={14} className="text-red-400" />;
-    return <Globe size={14} className="text-muted" />;
-}
-
-export default function ScheduleWeekModal({ isOpen, onClose, clips, jobId, zernioKey, socialAccounts = [], onViewCalendar, scheduledIndexes = [], preselected = [], onScheduled }) {
-    const [timezone, setTimezone] = useState(detectTimezone);
+export default function ScheduleWeekModal({ isOpen, onClose, clips, jobId, zernioKey, socialAccounts = [], onViewCalendar, scheduledIndexes = [], preselected = [], onScheduled, onRendered }) {
+    const [timezone, setTimezone] = useState(LOCAL_TIMEZONE);
     // One post a day to start with — "Add time" is how you ask for more.
     const [times, setTimes] = useState([DEFAULT_TIMES[0]]); // one clip goes out at each time, every day
     const [startOffset, setStartOffset] = useState(1); // days from today
@@ -246,6 +186,7 @@ export default function ScheduleWeekModal({ isOpen, onClose, clips, jobId, zerni
 
     const [scheduling, setScheduling] = useState(false);
     const [progress, setProgress] = useState({ current: 0, total: 0, results: [] });
+    const [preparing, setPreparing] = useState(null);  // { index, pct } while a clip's file is made
     const [done, setDone] = useState(false);
     const [warning, setWarning] = useState(null);
 
@@ -403,19 +344,6 @@ export default function ScheduleWeekModal({ isOpen, onClose, clips, jobId, zerni
     };
 
     const handleScheduleAll = async () => {
-        if (!zernioKey) return;
-        if (selectedAccounts.length === 0) return;
-
-        if (hasBadTimes) {
-            setWarning('Fix the post times first — every time must be filled in and different from the others.');
-            return;
-        }
-
-        if (clashingSlots.size > 0) {
-            setWarning(`${clashingSlots.size} clips are set for the same moment as another clip. Give each one its own time before scheduling.`);
-            return;
-        }
-
         // Re-check against the clock at submit time — the modal may have been
         // sitting open long enough for a slot to slip into the past.
         const freshNow = nowInTimezone(timezone);
@@ -426,21 +354,9 @@ export default function ScheduleWeekModal({ isOpen, onClose, clips, jobId, zerni
             return;
         }
 
-        // Zernio rejects anything past the 7-day media window, so never start
-        // uploading a batch that is guaranteed to fail partway through.
-        const [freshDay, freshTime] = freshNow.split('T');
-        const freshWindowEnd = `${addDays(freshDay, MEDIA_WINDOW_DAYS)}T${freshTime}`;
-        const tooLate = fresh.filter((s) => `${s.date}T${s.time}` > freshWindowEnd);
-        if (tooLate.length > 0) {
-            setWarning(`${tooLate.length} clip${tooLate.length === 1 ? ' is' : 's are'} set for more than ${MEDIA_WINDOW_DAYS} days from now, which is further ahead than we can book. Add more posting times, or start on an earlier date.`);
-            return;
-        }
-
         setWarning(null);
         setScheduling(true);
         setDone(false);
-        const _platforms = [...new Set(selectedAccounts.map((a) => a.platform))].sort().join('-');
-        const platformCount = _platforms ? _platforms.split('-').length : 0;
         const total = fresh.length;
         setProgress({ current: 0, total, results: [] });
 
@@ -449,44 +365,36 @@ export default function ScheduleWeekModal({ isOpen, onClose, clips, jobId, zerni
             const { index, date, time } = fresh[i];
             const clip = clips[index];
 
-            // Local datetime string: "2026-04-06T12:00:00"
-            // Zernio interprets it in the IANA timezone sent alongside
-            const scheduledDate = `${date}T${time}:00`;
-
-            const payload = {
-                job_id: jobId,
-                clip_index: index,
-                api_key: zernioKey,
-                accounts: selectedAccounts.map((a) => {
-                    const target = { accountId: a.id, platform: a.platform };
-                    if (a.platform === 'youtube') target.visibility = ytVisibility[a.id] || 'public';
-                    return target;
-                }),
-                title: clip.video_title_for_youtube_short || 'Viral Short',
-                description: clip.video_description_for_instagram || clip.video_description_for_tiktok || '',
-                scheduled_date: scheduledDate,
-                timezone
-            };
-
             try {
-                track('social_post_started', { mode: 'schedule', source: 'week_scheduler', platform_count: platformCount, platforms: _platforms });
-                const res = await fetch(getApiUrl('/api/social/post'), {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload)
+                await postClip({
+                    prepare: async () => {
+                        const onProgress = (p) => setPreparing({ index, pct: Math.round(p) });
+                        onProgress(0);
+                        try {
+                            const file = await prepareClipFile({ clip, jobId, clipIndex: index, onProgress, onRendered });
+                            if (`${date}T${time}` <= nowInTimezone(timezone)) {
+                                throw new Error('Its time passed while the video was being prepared. Pick a later one.');
+                            }
+                            return file;
+                        } finally {
+                            setPreparing(null);
+                        }
+                    },
+                    source: 'week_scheduler',
+                    jobId,
+                    clipIndex: index,
+                    zernioKey,
+                    accounts: selectedAccounts,
+                    ytVisibility,
+                    title: clip.video_title_for_youtube_short || 'Viral Short',
+                    description: clip.video_description_for_instagram || clip.video_description_for_tiktok || '',
+                    // Local time: Zernio reads it in the timezone sent alongside.
+                    scheduledDate: `${date}T${time}:00`,
+                    timezone,
                 });
-
-                if (!res.ok) {
-                    const errText = await res.text();
-                    throw new Error(errText);
-                }
-
                 results.push({ index, success: true });
-                track('social_post_completed', { mode: 'schedule', source: 'week_scheduler', platform_count: platformCount, platforms: _platforms });
             } catch (e) {
                 results.push({ index, success: false, error: e.message });
-                track('social_post_failed', { mode: 'schedule', source: 'week_scheduler', platform_count: platformCount, platforms: _platforms, error_category: 'client' });
-                captureError(e, { area: 'social_schedule' });
             }
 
             setProgress({ current: i + 1, total, results: [...results] });
@@ -612,7 +520,7 @@ export default function ScheduleWeekModal({ isOpen, onClose, clips, jobId, zerni
                                 disabled={scheduling}
                                 className={`${inputClass} w-full cursor-pointer`}
                             >
-                                {TIMEZONES.map((tz) => (
+                                {getTimezoneOptions().map((tz) => (
                                     <option key={tz.value} value={tz.value}>{tz.label}</option>
                                 ))}
                             </select>
@@ -769,7 +677,11 @@ export default function ScheduleWeekModal({ isOpen, onClose, clips, jobId, zerni
                                                 {slot && (
                                                     <div className="text-[11px] text-muted mt-0.5 tabular-nums">
                                                         {formatDayKey(slot.date, todayInTz)} &middot; {slot.time}
+                                                        {preparing?.index === clipIndex && ` · Preparing video… ${preparing.pct}%`}
                                                     </div>
+                                                )}
+                                                {result?.error && (
+                                                    <p role="alert" className="text-[11px] text-red-300 mt-0.5 leading-snug break-words">{result.error}</p>
                                                 )}
                                             </div>
 
@@ -890,22 +802,11 @@ export default function ScheduleWeekModal({ isOpen, onClose, clips, jobId, zerni
                                                 <Youtube size={12} /> Who can see it on <span className="ph-mask">{acc.displayName || acc.username}</span>
                                             </span>
                                         </div>
-                                        <div className="flex gap-1 p-0.5 bg-black/40 border border-edge rounded-lg">
-                                            {YT_VISIBILITIES.map((v) => {
-                                                const active = (ytVisibility[acc.id] || 'public') === v.value;
-                                                return (
-                                                    <button
-                                                        key={v.value}
-                                                        type="button"
-                                                        onClick={() => setYtVisibility((s) => ({ ...s, [acc.id]: v.value }))}
-                                                        disabled={scheduling}
-                                                        className={`flex-1 py-1.5 rounded-md text-xs transition-colors disabled:opacity-50 ${active ? 'bg-surface2 text-fg' : 'text-muted hover:text-fg'}`}
-                                                    >
-                                                        {v.label}
-                                                    </button>
-                                                );
-                                            })}
-                                        </div>
+                                        <YoutubeVisibility
+                                            value={ytVisibility[acc.id]}
+                                            onChange={(v) => setYtVisibility((s) => ({ ...s, [acc.id]: v }))}
+                                            disabled={scheduling}
+                                        />
                                         <p className="mt-2 text-[11px] text-muted leading-snug">
                                             Scheduled uploads go up right away as private, then switch to your choice at the scheduled time.
                                         </p>

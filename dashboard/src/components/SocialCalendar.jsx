@@ -1,13 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Calendar, ChevronLeft, ChevronRight, RotateCcw, Loader2, X, Trash2, Clock, ExternalLink, Instagram, Youtube, Video, Globe, AlertCircle, Eye, Heart, MessageCircle, Share2, TrendingUp, Users } from 'lucide-react';
+import { Calendar, ChevronLeft, ChevronRight, RotateCcw, Loader2, X, Trash2, Clock, ExternalLink, AlertCircle, Eye, Heart, MessageCircle, Share2, TrendingUp, Users } from 'lucide-react';
 import { getApiUrl } from '../config';
-
-const PlatformIcon = ({ platform, size = 13 }) => {
-  if (platform === 'tiktok') return <Video size={size} className="text-cyan-400" />;
-  if (platform === 'instagram') return <Instagram size={size} className="text-pink-400" />;
-  if (platform === 'youtube') return <Youtube size={size} className="text-red-400" />;
-  return <Globe size={size} className="text-zinc-400" />;
-};
+import { PlatformIcon } from './social';
 
 const STATUS_STYLES = {
   scheduled: 'bg-purple-500/15 border-purple-500/30 text-purple-300',
@@ -65,8 +59,10 @@ export default function SocialCalendar({ zernioKey, accounts = [], onGoToSetting
   const headers = { 'X-Zernio-Key': zernioKey };
 
   const monthBounds = (d) => {
-    const from = new Date(d.getFullYear(), d.getMonth(), 1);
-    const to = new Date(d.getFullYear(), d.getMonth() + 1, 0);
+    // A day wider on each side: these become UTC days, and the grid keeps only
+    // the posts that fall in this month locally.
+    const from = new Date(d.getFullYear(), d.getMonth(), 0);
+    const to = new Date(d.getFullYear(), d.getMonth() + 1, 2);
     const iso = (x) => x.toISOString().slice(0, 10);
     return { dateFrom: iso(from), dateTo: iso(to) };
   };
@@ -313,7 +309,7 @@ export default function SocialCalendar({ zernioKey, accounts = [], onGoToSetting
                 <Loader2 size={14} className="animate-spin" /> Loading posts...
               </div>
             )}
-            {!loading && posts.length === 0 && !error && (
+            {!loading && Object.keys(postsByDay).length === 0 && !error && (
               <p className="text-center text-xs text-muted py-6">No posts scheduled this month. Use the Share button on a clip to schedule one.</p>
             )}
           </>
@@ -422,7 +418,7 @@ export default function SocialCalendar({ zernioKey, accounts = [], onGoToSetting
               <Clock size={13} />
               {new Date(selectedPost.scheduledFor || selectedPost.publishedAt || selectedPost.createdAt).toLocaleString()}
               <span className="flex items-center gap-1.5 ml-auto">
-                {(selectedPost.platforms || []).map((pl, i) => <PlatformIcon key={i} platform={pl.platform} />)}
+                {(selectedPost.platforms || []).map((pl, i) => <PlatformIcon key={i} platform={pl.platform} size={13} />)}
               </span>
             </div>
 

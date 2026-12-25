@@ -35,8 +35,9 @@ before(async () => {
 });
 after(async () => { await browser?.close(); });
 
-async function openProject() {
+async function openProject({ editedClips = [], failRenderOf = null } = {}) {
   const context = await browser.newContext({
+    timezoneId: 'Asia/Kolkata', // Chromium reports it under its old name, Asia/Calcutta
     storageState: { cookies: [], origins: [{ origin: base.origin, localStorage: [
       { name: 'openshorts_projects', value: JSON.stringify([{ id: 'job-1', title: 'Saved clips', status: 'complete', clipCount: 3, createdAt: Date.now() - 3600000 }]) },
       { name: 'openshorts_projects_migrated_v1', value: '1' },
@@ -45,6 +46,7 @@ async function openProject() {
   });
   const calls = [];
   const renders = [];
+  const posts = [];
   await context.route('**/*', async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -55,10 +57,17 @@ async function openProject() {
     if (pathname === '/api/status/job-1') return route.fulfill({ json: { status: 'completed', result: { clips }, logs: [] } });
     if (pathname.endsWith('/transcript')) return route.fulfill({ json: { durationSec: 5, captions: [{ text: 'hello', startMs: 0, endMs: 900, timestampMs: 0, confidence: 1 }] } });
     const saved = pathname.match(/clip_(\d)\.framing\.json$/);
-    if (saved) return route.fulfill({ json: framing(Number(saved[1])) });
+    if (saved) return route.fulfill({ json: { ...framing(Number(saved[1])), ...(editedClips.includes(Number(saved[1])) ? { editedAt: 'edit-1' } : {}) } });
     if (pathname === '/api/render') {
       renders.push(request.postDataJSON());
       return route.fulfill({ json: { renderId: `r${renders.length}` } });
+    }
+    if (pathname === `/api/render/r${1 + renders.findIndex((r) => r.clipIndex === failRenderOf)}`) return route.fulfill({ json: { status: 'error', error: 'Renderer ran out of memory' } });
+    if (pathname === '/api/clips/apply-render') return route.fulfill({ json: { success: true, new_video_url: `/videos/job-1/${request.postDataJSON().filename}` } });
+    if (pathname === '/api/social/accounts') return route.fulfill({ json: { accounts: [{ id: 'acc1', platform: 'tiktok', displayName: 'Account one' }] } });
+    if (pathname === '/api/social/post') {
+      posts.push(request.postDataJSON());
+      return route.fulfill({ json: {} });
     }
     if (pathname.startsWith('/api/render/')) return route.fulfill({ json: { status: 'done', progress: 100, outputUrl: `/out/${pathname.split('/').pop()}.mp4` } });
     if (pathname.startsWith('/videos/')) return route.fulfill({ contentType: 'video/mp4', body: 'x' });
@@ -67,10 +76,14 @@ async function openProject() {
   const page = await context.newPage();
   page.on('dialog', (dialog) => dialog.accept());
   await page.goto(base.href);
+  // Typed into Settings so the app stores the key its own way.
+  await page.getByRole('button', { name: 'Settings', exact: true }).first().click();
+  await page.locator('input[placeholder="zern_..."]').first().fill('zern_test_key');
+  await page.getByRole('button', { name: 'Clip Generator', exact: true }).first().click();
   await page.getByText('Saved clips', { exact: true }).click();
   await page.getByText('Clip title 2', { exact: true }).waitFor();
   await page.waitForLoadState('networkidle');
-  return { context, page, calls, renders };
+  return { context, page, calls, renders, posts };
 }
 
 const card = (page, i) => page.locator('[data-tour="clip-card"]').filter({ hasText: `Clip title ${i}` });
@@ -118,6 +131,25 @@ test("closing one clip's editor refreshes only that clip and keeps other clips' 
     assert.equal(renders.length, 2, 'clip A must be rendered again in the new default style');
     assert.equal(renders[1].clipIndex, 0);
     assert.equal(renders[1].props.subtitles.style.fontColor, '#FF0000');
+  } finally {
+    await context.close();
+  }
+});
+
+test('scheduling several clips posts what the cards show, and nothing for a clip whose render fails', async () => {
+  const { context, page, renders, posts } = await openProject({ editedClips: [1], failRenderOf: 2 });
+  try {
+    await page.getByRole('button', { name: 'Schedule week' }).click();
+    assert.equal(await page.locator('select').last().inputValue(), 'Asia/Calcutta');
+    await page.getByRole('button', { name: 'Add time' }).click();
+    await page.getByRole('button', { name: 'Add time' }).click();
+    await page.getByRole('button', { name: 'Schedule 3 clips' }).click();
+    await page.getByText('2 scheduled, 1 failed').waitFor({ timeout: 20000 });
+    await page.getByText('Renderer ran out of memory').waitFor();
+
+    assert.deepEqual(renders.map((r) => [r.clipIndex, !!r.props.framing]), [[0, false], [1, true], [2, false]]);
+    // The edited clip's render became its video; the captioned one has to be named.
+    assert.deepEqual(posts.map((p) => [p.clip_index, p.filename, p.timezone]), [[0, 'r1.mp4', 'Asia/Calcutta'], [1, undefined, 'Asia/Calcutta']]);
   } finally {
     await context.close();
   }

@@ -15,7 +15,8 @@ import TextPanel from './TextPanel';
 import MediaPanel from './MediaPanel';
 import ExtendClipModal from './ExtendClipModal';
 import { getPhase, runTourPhase, stopTour } from '../../lib/platformTour.js';
-import { renderClipOnServer, applyRender } from '../../lib/renderClip';
+import { renderClipOnServer, applyRender, editedClipProps } from '../../lib/renderClip';
+import { pollTask } from '../../lib/pollTask';
 import { captureError, track } from '../../analytics';
 import { aiHeaders } from '../../lib/aiSettings';
 
@@ -587,22 +588,10 @@ export default function EditorView({ clip, index, jobId, onClose, onExported }) 
             // Persist the framing first so export and saved state never diverge
             if (state.dirty) await saveFraming();
 
-            const durationInFrames = outputDurationFrames(state.framing, EDITOR_FPS);
             const { filename } = await renderClipOnServer({
                 jobId,
                 clipIndex: index,
-                props: {
-                    videoUrl: clip.video_url || '',
-                    sourceVideoUrl: clip.source_url,
-                    framing: state.framing,
-                    durationInFrames,
-                    fps: EDITOR_FPS,
-                    width: state.framing.outputWidth ?? 1080,
-                    height: state.framing.outputHeight ?? 1920,
-                    subtitles: state.framing.subtitles ?? null,
-                    hook: null,
-                    effects: null,
-                },
+                props: editedClipProps(clip, state.framing),
                 onProgress: setExportProgress,
             });
 
@@ -724,41 +713,37 @@ export default function EditorView({ clip, index, jobId, onClose, onExported }) 
             }
             const { task_id } = await res.json();
             const deadline = Date.now() + 600000; // ~10 min (includes the reframe analysis)
-            for (;;) {
-                await new Promise((r) => setTimeout(r, 2000));
-                if (Date.now() > deadline) throw new Error('Adding the section timed out.');
-                const st = await fetch(getApiUrl(`/api/clips/${jobId}/${index}/extend/${task_id}`));
-                if (!st.ok) throw new Error('Lost contact with the server.');
-                const task = await st.json();
-                if (task.status === 'done') {
-                    const { newDurationFrames, insertStart, insertEnd, words, clips, faceTracks } = task.result;
-                    const fps = state.framing?.source?.fps || EDITOR_FPS;
-                    // Constant offset (origVideoSec = originalOffsetSec + sourceStart/fps),
-                    // NOT an absolute origSec — a later trim/split/cut moves sourceStart,
-                    // and this stays correct across that since it doesn't bake in a
-                    // specific frame position.
-                    const originalOffsetSec = startSec - insertStart / fps;
-                    setSourceVersion(Date.now());
-                    dispatch({
-                        type: 'EXTEND_SOURCE',
-                        newDurationFrames,
-                        clips: (clips || []).map((c) => ({ ...c, originalOffsetSec })),
-                        clip: {
-                            sourceStart: insertStart,
-                            sourceEnd: insertEnd,
-                            layout: 'fill',
-                            originalOffsetSec,
-                        },
-                        faceTracks,
-                        afterClipId,
-                        atStart,
-                        words,
-                    });
-                    setCaptions((prev) => [...prev, ...(words || [])]);
-                    break;
-                }
-                if (task.status === 'error') throw new Error(task.error || 'Adding the section failed.');
-            }
+            const task = await pollTask(getApiUrl(`/api/clips/${jobId}/${index}/extend/${task_id}`), {
+                intervalMs: 2000,
+                lostMessage: 'Lost contact with the server.',
+                onStatus: () => {
+                    if (Date.now() > deadline) throw new Error('Adding the section timed out.');
+                },
+            });
+            const { newDurationFrames, insertStart, insertEnd, words, clips, faceTracks } = task.result;
+            const fps = state.framing?.source?.fps || EDITOR_FPS;
+            // Constant offset (origVideoSec = originalOffsetSec + sourceStart/fps),
+            // NOT an absolute origSec — a later trim/split/cut moves sourceStart,
+            // and this stays correct across that since it doesn't bake in a
+            // specific frame position.
+            const originalOffsetSec = startSec - insertStart / fps;
+            setSourceVersion(Date.now());
+            dispatch({
+                type: 'EXTEND_SOURCE',
+                newDurationFrames,
+                clips: (clips || []).map((c) => ({ ...c, originalOffsetSec })),
+                clip: {
+                    sourceStart: insertStart,
+                    sourceEnd: insertEnd,
+                    layout: 'fill',
+                    originalOffsetSec,
+                },
+                faceTracks,
+                afterClipId,
+                atStart,
+                words,
+            });
+            setCaptions((prev) => [...prev, ...(words || [])]);
         } catch (e) {
             showError(e.message);
         } finally {
