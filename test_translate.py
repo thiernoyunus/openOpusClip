@@ -5,6 +5,9 @@ import os
 import subprocess
 import tempfile
 
+import httpx
+import pytest
+
 import translate as tr
 
 
@@ -150,3 +153,87 @@ def test_translation_fails_when_lines_stay_missing():
     except RuntimeError:
         return
     raise AssertionError("an empty reply must not pass as a translation")
+
+
+def _scripted(monkeypatch, *steps):
+    """A client that plays steps in order (an exception to raise, or how many
+    of the asked lines to answer; None = not JSON). Returns (client, calls, sleeps)."""
+    steps, calls, sleeps = list(steps), [], []
+    monkeypatch.setattr(tr.time, "sleep", sleeps.append)
+
+    class Models:
+        def generate_content(self, model, contents, config=None):
+            ids = [e["id"] for e in json.loads(contents.split("Events to translate (JSON):\n", 1)[1].split("\n\nReply", 1)[0])]
+            calls.append(ids)
+            step = steps.pop(0)
+            if isinstance(step, Exception):
+                raise step
+
+            class R:
+                text = "not json" if step is None else json.dumps(
+                    {"events": [{"id": i, "text": f"T{i}"} for i in ids[:step]]})
+            return R()
+
+    class Client:
+        models = Models()
+
+    return Client(), calls, sleeps
+
+
+def _events(n=2):
+    return [{"start": i, "end": i + 1, "source": "a"} for i in range(n)]
+
+
+def _translate(client, ev, **kw):
+    return tr.translate_events(ev, client, "m", log=lambda *_: None, **kw)
+
+
+def test_rate_limit_waits_as_told_then_asks_only_for_missing_lines(monkeypatch):
+    client, calls, sleeps = _scripted(monkeypatch, 1, RuntimeError("429 quota, retry in 20s"), 9)
+    ev = _translate(client, _events())
+    assert [e["text"] for e in ev] == ["T0", "T1"]
+    assert calls == [[0, 1], [1], [1]] and sleeps == [21]
+
+
+@pytest.mark.parametrize("error", [
+    RuntimeError("503 overloaded"), RuntimeError("502 ChatGPT stopped early"),
+    httpx.ReadTimeout("The read operation timed out"),
+])
+def test_temporary_errors_back_off_and_do_not_wait_after_the_last_try(monkeypatch, error):
+    client, calls, sleeps = _scripted(monkeypatch, error, error, error)
+    with pytest.raises(type(error)) as caught:
+        _translate(client, _events())
+    assert caught.value is error and len(calls) == 3 and sleeps == [5, 10]
+
+
+def test_bad_key_stops_at_once_with_the_original_error(monkeypatch):
+    error = RuntimeError("401 OpenAI error: invalid api key")
+    client, calls, sleeps = _scripted(monkeypatch, error)
+    with pytest.raises(RuntimeError) as caught:
+        _translate(client, _events())
+    assert caught.value is error and len(calls) == 1 and sleeps == []
+
+
+def test_bad_json_is_asked_again_without_waiting(monkeypatch):
+    client, calls, sleeps = _scripted(monkeypatch, None, 9)
+    _translate(client, _events())
+    assert len(calls) == 2 and sleeps == []
+
+
+def test_interactive_calls_never_wait_past_their_cap(monkeypatch):
+    cap = tr.INTERACTIVE_MAX_WAIT
+    # A long wait fails right away; short ones add up to at most the cap.
+    client, calls, sleeps = _scripted(monkeypatch, RuntimeError("429 retry in 20s"))
+    with pytest.raises(RuntimeError, match="429"):
+        _translate(client, _events(), max_wait=cap)
+    assert len(calls) == 1 and sleeps == []
+    client, calls, sleeps = _scripted(monkeypatch, *[RuntimeError("429 retry in 2s")] * 2)
+    with pytest.raises(RuntimeError, match="429"):
+        tr.translate_clip(_transcript([("a.", 0, 1)]), 0, 1, client, "m", log=lambda *_: None, max_wait=cap)
+    assert len(calls) == 2 and sum(sleeps) == 3 <= cap
+
+
+def test_app_calls_use_the_interactive_cap():
+    # Both places a person waits on (retranslate a line, extend a clip).
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py"), encoding="utf-8") as f:
+        assert f.read().count("max_wait=translate_mod.INTERACTIVE_MAX_WAIT") == 2
