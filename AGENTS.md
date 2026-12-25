@@ -2,6 +2,17 @@
 
 This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
 
+## Waiting on slow commands
+
+Half of all command time in this repo's past sessions was spent in `sleep` loops waiting for something else. Avoid that:
+
+- **Start anything over a minute in the background** (packaging, `build-stage.sh`, long renders, uploads) and carry on with other work. You are told when it finishes, so don't poll its log.
+- **If you must wait, wait on the process**, not on text in a log: a loop that greps for "done" runs to its time limit when the command crashes. Check for the failure case too.
+- **Know what is normal.** `npm run build` in `dashboard/` takes about 5 seconds, lint about 10, the Python tests about 25, one packaged Mac version 8 to 10 minutes. If a command takes 5 times longer than that, stop it and find out why instead of waiting or starting it again.
+- **Check free disk space first** (`df -h .`) before packaging or when a build is unusually slow. The Mac has filled up several times during packaging.
+- **Don't repeat a build or test run when no file has changed** since the last one.
+- **A browser page that doesn't load within 30 seconds won't.** Check that the server is up with `curl` before opening it.
+
 ## Project Overview
 
 OpenShorts is an AI-powered vertical video generator that transforms long YouTube videos or local uploads into viral-ready short clips (9:16 format) for TikTok, Instagram Reels, and YouTube Shorts. Uses Google Gemini 2.0 Flash for viral moment detection and title generation.
