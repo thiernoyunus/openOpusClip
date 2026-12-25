@@ -27,7 +27,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -74,15 +73,15 @@ jobs:
           (cd ci-proof && npm init -y >/dev/null && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm i --no-audit --no-fund playwright)
           mkdir -p "$PROOF_WORK"
       - name: "#243 start times"
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.PROOF_WORK }}
         timeout-minutes: 20
         run: node ci-proof/startup.mjs
       - name: "#252 local file"
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.PROOF_WORK }}
         timeout-minutes: 20
         run: node ci-proof/upload.mjs
       - name: "#261 export"
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.PROOF_WORK }}
         timeout-minutes: 45
         run: node ci-proof/export.mjs
       - name: Tests of the three PRs
