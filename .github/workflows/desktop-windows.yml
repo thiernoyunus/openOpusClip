@@ -148,6 +148,8 @@ jobs:
             electron/dist/latest.yml
           if-no-files-found: error
           retention-days: 14
+          # The installer is already compressed; zipping it again saves nothing.
+          compression-level: 0
 
       - name: Finalize detailed release notes
         if: startsWith(github.ref, 'refs/tags/v')
