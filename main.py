@@ -6,6 +6,7 @@ import argparse
 import re
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from scenedetect import open_video, SceneManager
 from scenedetect.detectors import ContentDetector
 import os
@@ -3385,6 +3386,10 @@ def clear_resume_checkpoint(output_dir):
             pass
 
 
+# Clips translated at the same time (--translate-clips).
+TRANSLATE_WORKERS = 3
+
+
 def translate_chosen_clips(clips_data, transcript, args):
     """Translate each chosen clip's speech (--translate-clips) into
     shorts[i]['translation'] = {target_language, cues}. Exits the job on failure."""
@@ -3400,23 +3405,61 @@ def translate_chosen_clips(clips_data, transcript, args):
         report_failure('translate', 'provider_missing_credentials', ai.provider, ai.model)
         print(f"❌ No API key for {ai.label}. Add it in Settings.")
         sys.exit(2)
-    client = llm.make_client(ai)
     shorts = clips_data['shorts']
-    print(f"🌐 Translating {len(shorts)} clip(s) into {args.target_language} with {ai.label} ({ai.model})...")
-    for i, clip in enumerate(shorts):
+    local = threading.local()  # one AI client per thread
+    stop = threading.Event()  # a clip failed for good: make no more AI calls
+    busy = threading.Event()  # rate limited despite waiting: start no more clips in parallel
+    failures = []  # (clip index, error), first failure first
+
+    def log(message):
+        # One write per line, so lines from different threads never mix.
+        print(f"{message}\n", end="", flush=True)
+
+    def translate_one(i):
+        """Clip i's subtitles. Raises on failure, after telling the others."""
         try:
-            cues = translate_mod.translate_clip(
-                transcript, float(clip['start']), float(clip['end']), client, ai.model,
+            if not hasattr(local, 'client'):
+                local.client = llm.make_client(ai)
+            return translate_mod.translate_clip(
+                transcript, float(shorts[i]['start']), float(shorts[i]['end']), local.client, ai.model,
                 source=args.source_language, target=args.target_language,
                 notes=args.translate_notes,
-                log=lambda m: print(f"   {m}"),
+                log=lambda m: log(f"   Clip {i+1}: {m.strip()}"), stop=stop,
             )
+        except translate_mod.Stopped:
+            raise
         except Exception as e:
-            report_failure('translate', classify_provider_error(e), ai.provider, ai.model)
-            print(f"❌ Translating clip {i+1} failed: {e}")
-            sys.exit(2)
-        clip['translation'] = {'target_language': args.target_language, 'cues': cues}
-        print(f"   ✅ Clip {i+1}: {len(cues)} subtitle(s)")
+            if classify_provider_error(e) == 'provider_rate_limited':
+                busy.set()
+            else:
+                failures.append((i, e))
+                stop.set()
+            raise
+
+    def translate_parallel(i):
+        if stop.is_set() or busy.is_set():
+            raise translate_mod.Stopped("Not started")
+        return translate_one(i)
+
+    log(f"🌐 Translating {len(shorts)} clip(s) into {args.target_language} with {ai.label} ({ai.model})...")
+    with ThreadPoolExecutor(max_workers=TRANSLATE_WORKERS) as pool:
+        futures = [pool.submit(translate_parallel, i) for i in range(len(shorts))]
+    for i, future in enumerate(futures):
+        if failures:
+            break
+        try:
+            # Clips the rate limit stopped are done here, one at a time.
+            cues = translate_one(i) if future.exception() else future.result()
+        except Exception as e:
+            failures.append((i, e))
+            break
+        shorts[i]['translation'] = {'target_language': args.target_language, 'cues': cues}
+        log(f"   ✅ Clip {i+1}: {len(cues)} subtitle(s)")
+    if failures:
+        i, e = failures[0]
+        report_failure('translate', classify_provider_error(e), ai.provider, ai.model)
+        log(f"❌ Translating clip {i+1} failed: {e}")
+        sys.exit(2)
     clips_data['translate_clips'] = {
         'target_language': args.target_language,
         'source_language': args.source_language,
