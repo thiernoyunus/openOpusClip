@@ -125,7 +125,7 @@ const ratio = (r: string): number => {
   return n / (d || 1);
 };
 
-const readSource = async (file: string): Promise<Source> => {
+const probeFile = async (file: string): Promise<any> => {
   const { stdout } = await RenderInternals.callFf({
     bin: "ffprobe",
     args: ["-v", "error", "-show_streams", "-of", "json", file],
@@ -134,7 +134,21 @@ const readSource = async (file: string): Promise<Source> => {
     binariesDirectory: null,
     cancelSignal: undefined,
   });
-  const probe = JSON.parse(stdout);
+  return JSON.parse(stdout);
+};
+
+/** Last look at the finished file: anything missing means the normal export has to do it. */
+export const checkResult = (probe: any, frames: number, fps: number): string | null => {
+  const v = probe.streams?.find((s: any) => s.codec_type === "video");
+  const a = probe.streams?.find((s: any) => s.codec_type === "audio");
+  if (!v || !a) return "result without picture or sound";
+  if (Number(v.nb_frames) !== frames) return `result has ${v.nb_frames} frames instead of ${frames}`;
+  if (Math.abs(Number(a.duration) - frames / fps) > 0.2) return `result has ${a.duration}s of sound`;
+  return null;
+};
+
+const readSource = async (file: string): Promise<Source> => {
+  const probe = await probeFile(file);
   const problem = checkSource(probe);
   if (problem) throw new Error(problem);
   const v = probe.streams.find((s: any) => s.codec_type === "video");
@@ -488,6 +502,8 @@ const run = async (res: Resources, o: FastExportOptions, tmp: string, move: (fra
     "-c:a", "libfdk_aac", "-b:a", "320k", "-cutoff", "18000",
     "-movflags", "+faststart", "-f", "mp4", o.outputLocation,
   ]));
+  const problem = checkResult(await probeFile(o.outputLocation), total, fps);
+  if (problem) throw new Error(problem);
   console.log(`${LOG} ${total} frames in ${count} slices: ${((Date.now() - started) / 1000).toFixed(1)}s`);
 };
 
