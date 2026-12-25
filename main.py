@@ -115,7 +115,7 @@ You are a senior short-form video editor. Read the ENTIRE transcript and {timest
 - Only NUMBERS with decimal point, up to 3 decimals (examples: 0, 1.250, 17.350).
 - Ensure 0 ≤ start < end ≤ VIDEO_DURATION_SECONDS.
 - Each clip between {min_len} and {max_len} s (inclusive).
-- Prefer starting 0.2–0.4 s BEFORE the hook and ending 0.2–0.4 s AFTER the payoff.
+- {margin_rule}
 - Use silence moments for natural cuts; never cut in the middle of a word or phrase.
 - STRICTLY FORBIDDEN to use time formats other than absolute seconds.
 
@@ -2242,11 +2242,15 @@ def build_viral_prompt(transcript_result, video_duration, min_clip_length=15,
     lines = '' if os.environ.get('OPENSHORTS_WORD_PROMPT') == '1' else _build_clip_lines(transcript_result)
     if lines:
         timestamps = "line timestamps"
+        # snap_clips_to_words adds the margin, and only where there is silence.
+        margin_rule = ("Start exactly on the first word of the hook and end exactly on the last "
+                       "word of the payoff. A short margin is added for you.")
         transcript_block = (
             "TRANSCRIPT (one line per phrase: [start-end] text, where start/end are "
             "seconds; a label like \"S1:\" names the speaker when known):\n" + lines)
     else:
         timestamps = "word-level timestamps"
+        margin_rule = "Prefer starting 0.2–0.4 s BEFORE the hook and ending 0.2–0.4 s AFTER the payoff."
         words = [[w.get('word', ''), round(w['start'], 2), round(w['end'], 2)]
                  for seg in transcript_result['segments']
                  for w in seg.get('words', []) if _timed(w)]
@@ -2259,6 +2263,7 @@ def build_viral_prompt(transcript_result, video_duration, min_clip_length=15,
     return GEMINI_PROMPT_TEMPLATE.format(
         video_duration=video_duration,
         timestamps=timestamps,
+        margin_rule=margin_rule,
         transcript_block=transcript_block,
         min_len=min_clip_length,
         max_len=max_clip_length,
