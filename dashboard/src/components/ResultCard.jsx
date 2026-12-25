@@ -4,6 +4,7 @@ import { getApiUrl } from '../config';
 import { captureError, track } from '../analytics';
 import RemotionPreview from './RemotionPreview';
 import { renderClipOnServer, applyRender } from '../lib/renderClip';
+import { readErrorMessage } from '../lib/readErrorMessage';
 import { outputDurationFrames } from '@remotion-src/lib/edl';
 import { loadDefaultCaptionStyle } from './editor/useEditorState';
 
@@ -392,12 +393,7 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
             });
 
             if (!res.ok) {
-                const errText = await res.text();
-                let detail = errText;
-                try {
-                    detail = JSON.parse(errText).detail || errText;
-                } catch { /* plain text */ }
-                throw new Error(detail);
+                throw new Error(await readErrorMessage(res, `server error ${res.status}`));
             }
 
             setPostResult({ success: true, msg: isScheduling ? "Scheduled successfully!" : "Posted successfully!" });

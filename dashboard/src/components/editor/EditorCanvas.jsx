@@ -18,7 +18,6 @@ export const EDITOR_FPS = 30;
 const apiAssetUrl = (url) =>
     typeof url === 'string' && url.startsWith('/videos/') ? getApiUrl(url) : url;
 const withPlayableUrls = (framing) => {
-    if (!framing) return framing;
     const mapList = (list) =>
         Array.isArray(list) ? list.map((it) => (it && it.url ? { ...it, url: apiAssetUrl(it.url) } : it)) : list;
     return {
@@ -43,8 +42,8 @@ const EditorCanvas = forwardRef(function EditorCanvas(
     playerRef
 ) {
     // Output canvas = the clip's aspect ratio (defaults to 9:16 for older clips).
-    const outW = framing?.outputWidth ?? 1080;
-    const outH = framing?.outputHeight ?? 1920;
+    const outW = framing.outputWidth ?? 1080;
+    const outH = framing.outputHeight ?? 1920;
     const clipAspect = outW / outH;
     // "Preview on social media": the box becomes an iPhone screen and the
     // video sits on it the way TikTok / Shorts / Reels place it (filling the
@@ -144,7 +143,6 @@ const EditorCanvas = forwardRef(function EditorCanvas(
                     borderRadius: phoneRadius,
                     transform: shownZoom !== 1 ? `scale(${shownZoom})` : undefined,
                 }}
-                data-social-preview-box={phone ? socialPlatform : undefined}
             >
                 {/* The video layer. Fills the box normally; in phone view it
                     is the video's rect on the screen (it can be wider than the
@@ -170,9 +168,8 @@ const EditorCanvas = forwardRef(function EditorCanvas(
                     {trackerOn ? (
                         <TrackerOverlay playerRef={playerRef} framing={framing} dispatch={dispatch} />
                     ) : (
-                        // Per-tile crop selection — mutually exclusive with the Tracker
-                        // (only one full-canvas click layer at a time). No-op unless the
-                        // active clip is a multi-panel 9:16 layout.
+                        // Click-to-crop — mutually exclusive with the Tracker (only one
+                        // full-canvas click layer at a time). 9:16 only.
                         <PanelCropOverlay playerRef={playerRef} framing={framing} dispatch={dispatch} sourceUrl={sourceUrl} />
                     )}
                     {/* Drag-to-reposition handle for captions. Only the handle itself
