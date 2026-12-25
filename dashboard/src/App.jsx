@@ -230,7 +230,7 @@ function App() {
   }, [moreClipsNotice]);
   const [openClip, setOpenClip] = useState(null);
   const [editingClip, setEditingClip] = useState(null); // clip index being edited in EditorView
-  const [framingVersion, setFramingVersion] = useState(0); // bumped on editor close so cards refetch framing
+  const [framingVersions, setFramingVersions] = useState({}); // `${jobId}:${clip index}` -> count, bumped on editor close so only that card refetches
   // Homescreen quick tools: focus the submit card on one job (captions / editor)
   // instead of full AI clipping. quickToolJobId remembers which job to auto-open
   // in the editor when it finishes (session-scoped — recovered jobs won't auto-open).
@@ -1742,7 +1742,7 @@ function App() {
                           }
                           setEditingClip(clipIndex);
                         }}
-                        framingVersion={framingVersion}
+                        framingVersion={framingVersions[`${jobId}:${i}`] || 0}
                       />
                     ))}
                     {/* Trailing tiles — rendered AFTER the sorted real cards and
@@ -1895,7 +1895,11 @@ function App() {
           clip={results.clips[editingClip]}
           index={editingClip}
           jobId={jobId}
-          onClose={() => { setEditingClip(null); setFramingVersion((v) => v + 1); }}
+          onClose={() => {
+            const key = `${jobId}:${editingClip}`;
+            setEditingClip(null);
+            setFramingVersions((v) => ({ ...v, [key]: (v[key] || 0) + 1 }));
+          }}
           onExported={(newVideoUrl, renderedEditedAt) => {
             setResults((prev) => {
               if (!prev?.clips?.[editingClip]) return prev;
