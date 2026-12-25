@@ -127,43 +127,63 @@ const decode = (res: Resources, src: Source, first: number, filters: string, w: 
 type Painter = { paint: (out: Buffer, f: number) => Promise<void>; stop: () => void };
 type Box = NonNullable<PlanClip["background"]>;
 
+/**
+ * Along one axis: which stretch of the source to enlarge, to how many pixels, and
+ * where in that the window starts at each output frame. A window that stands still
+ * stays sharpest (and is quickest to copy) on whole pixels, even ones because the
+ * colour is stored at half size; so then a stretch is picked that makes it land on
+ * one. A moving window keeps its fractions, or a slow pan would visibly step.
+ */
+export const cutOut = (positions: number[], window: number, scale: number, size: number) => {
+  let min = Infinity, max = -Infinity;
+  for (const p of positions) {
+    min = Math.min(min, p);
+    max = Math.max(max, p);
+  }
+  const stretch = (start: number) => {
+    const length = Math.min(size - start, 2 * Math.ceil(((max + window) / scale - start) / 2) + 2);
+    const big = Math.max(window, even(length * scale));
+    // Rounding `big` changes the scale a hair: line up the middle of the window.
+    const real = big / length;
+    const at = (p: number) =>
+      Math.min(big - window, Math.max(0, ((p + window / 2) / scale - start) * real - window / 2));
+    return { start, length, big, at };
+  };
+  const first = Math.max(0, 2 * Math.floor(min / scale / 2) - 2);
+  let best = stretch(first);
+  if (max - min > 0.1) return { ...best, at: positions.map(best.at) };
+  const miss = (s: typeof best) => Math.abs(s.at(min) - even(s.at(min)));
+  for (let start = first - 2; start >= Math.max(0, first - 20); start -= 2) {
+    const s = stretch(start);
+    if (miss(s) < miss(best) - 0.01) best = s;
+  }
+  const rest = miss(best) < 0.3 ? even(best.at(min)) : Math.round(best.at(min));
+  return { ...best, at: positions.map(() => Math.min(best.big - window, rest)) };
+};
+
 /** Draws one panel of a clip: a (moving) window onto the enlarged video. */
 const panelPainter = (
   res: Resources, src: Source, panel: Panel, background: Box | null, sourceFrame: (f: number) => number, first: number, W: number, H: number
 ): Painter => {
   const w = even(panel.width), h = even(panel.height);
   const left = even(panel.left), top = even(panel.top);
-  const still = panel.x.every((v) => v === panel.x[0]) && panel.y.every((v) => v === panel.y[0]);
   // Enlarge only the part of the source this panel ever shows.
-  const sx = panel.videoW / src.width, sy = panel.videoH / src.height;
-  const x0 = Math.min(...panel.x), x1 = Math.max(...panel.x) + w;
-  const y0 = Math.min(...panel.y), y1 = Math.max(...panel.y) + h;
-  const cx = Math.max(0, 2 * Math.floor(x0 / sx / 2) - 2), cy = Math.max(0, 2 * Math.floor(y0 / sy / 2) - 2);
-  const cw = Math.min(src.width - cx, 2 * Math.ceil((x1 / sx - cx) / 2) + 2);
-  const ch = Math.min(src.height - cy, 2 * Math.ceil((y1 / sy - cy) / 2) + 2);
-  const bw = Math.max(w, even(cw * sx)), bh = Math.max(h, even(ch * sy));
+  const x = cutOut(panel.x, w, panel.videoW / src.width, src.width);
+  const y = cutOut(panel.y, h, panel.videoH / src.height, src.height);
   const dec = decode(
     res, src, sourceFrame(first),
-    `crop=${cw}:${ch}:${cx}:${cy},scale=${bw}:${bh}:flags=bilinear:${TO_JPEG_COLOURS}`, bw, bh
+    `crop=${x.length}:${y.length}:${x.start}:${y.start},scale=${x.big}:${y.big}:flags=bilinear:${TO_JPEG_COLOURS}`,
+    x.big, y.big
   );
-  const at = (v: number, max: number) => {
-    const c = Math.min(max, Math.max(0, v));
-    // A still shot stays sharpest on whole pixels; a moving one needs the
-    // fractions or a slow pan visibly steps.
-    return still ? Math.round(c) : c;
-  };
   // The backdrop is made from the panel's own picture: no second decoder.
-  const backdrop = background && blurredBackdrop(W, H, background, bw, bh, top, top + h);
+  const backdrop = background && blurredBackdrop(W, H, background, x.big, y.big, top, top + h);
   return {
     stop: dec.stop,
     async paint(out, f) {
       const pic = await dec.frame(sourceFrame(f));
       backdrop?.(out, pic);
       const i = Math.min(f, panel.x.length - 1);
-      pasteWindow(
-        out, W, H, left, top, w, h, pic, bw, bh,
-        at(panel.x[i] - cx * sx, bw - w), at(panel.y[i] - cy * sy, bh - h)
-      );
+      pasteWindow(out, W, H, left, top, w, h, pic, x.big, y.big, x.at[i], y.at[i]);
     },
   };
 };
@@ -301,7 +321,7 @@ const renderSlice = async (
   await encoded;
 };
 
-// Runs only as a worker thread; the tests import nothing from here.
+// Runs only as a worker thread; not when a test imports this file.
 if (parentPort) {
   const port = parentPort;
   const send = (m: FromSlice) => port.postMessage(m);

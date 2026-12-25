@@ -51,10 +51,10 @@ export const pasteWindow = (
         continue;
       }
       const n = s + (iy + r < maxY ? from.stride : 0);
-      if (!fy) {
-        for (let k = 0; k < inner; k++) {
-          out[o + k] = (src[s + k] * (128 - fx) + src[s + k + 1] * fx + 64) >> 7;
-        }
+      if (!fx || !fy) {
+        // Blend along one axis only.
+        const next = fx ? s + 1 : n, f = fx || fy, g = 128 - f;
+        for (let k = 0; k < inner; k++) out[o + k] = (src[s + k] * g + src[next + k] * f + 64) >> 7;
       } else {
         for (let k = 0; k < inner; k++) {
           out[o + k] =

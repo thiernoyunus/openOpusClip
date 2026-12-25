@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { checkSource, whyNotFast } from "../src/fast-export.js";
+import { cutOut } from "../src/fast-slice.js";
 import { addText, blurredBackdrop, darken, fillBlack, frameBytes, pasteWindow, textPicture } from "../src/pixels.js";
 
 const props = (over: object = {}, framing: object = {}) => ({
@@ -88,6 +89,22 @@ test("a window is cut from the right place, with fractions blended", () => {
   // At the far edge there is no neighbour to blend with.
   pasteWindow(out, W, H, 0, 0, W, H, src, 32, 32, 16, 16);
   assert.equal(out[W * H - 1], 124);
+});
+
+test("a still camera lands on whole pixels, a moving one keeps its fractions", () => {
+  const scale = 1920 / 1080;
+  const still = cutOut([1103.23, 1103.23, 1103.2300001], 1080, scale, 1920);
+  assert.ok(still.start % 2 === 0 && still.length % 2 === 0 && still.big % 2 === 0);
+  assert.ok(still.at.every((v) => v === still.at[0] && Number.isInteger(v)));
+  // The middle of the window shows the source pixel it should.
+  const middle = still.start + ((still.at[0] + 540) * still.length) / still.big;
+  assert.ok(Math.abs(middle - (1103.23 + 540) / scale) < 0.3, String(middle));
+
+  const moving = cutOut([1200, 1200.4, 1230], 1080, scale, 1920);
+  assert.ok(Math.abs(moving.at[1] - moving.at[0] - 0.4) < 0.01);
+  assert.ok(moving.at[2] + 1080 <= moving.big);
+  const edge = cutOut([1920 * scale - 1080], 1080, scale, 1920);
+  assert.ok(edge.start + edge.length <= 1920 && edge.at[0] + 1080 <= edge.big);
 });
 
 test("fades and see-through text land on the expected brightness", () => {
