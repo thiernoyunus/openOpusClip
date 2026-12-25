@@ -171,7 +171,7 @@ def test_pull_back_never_passes_the_transcribed_middle():
 
 def test_level_pauses_apply_when_silero_finds_none():
     orig = transcription.detect_speech_gaps
-    transcription.detect_speech_gaps = lambda path, with_sure=False: ([], [], [(1.2, 1.6)])
+    transcription.detect_speech_gaps = lambda path, with_sure=False, audio=None: ([], [], [(1.2, 1.6)])
     try:
         result = {"segments": [{"words": [
             {"word": "a", "start": 0.0, "end": 1.0}, {"word": "b", "start": 1.5, "end": 2.5}]}]}

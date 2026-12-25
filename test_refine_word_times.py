@@ -2,102 +2,123 @@
 
 Run: .venv/bin/python -m pytest test_refine_word_times.py
 
-The two audio passes are stubbed (they have their own tests), so this checks
-which words move, how clip edges follow them, and what is left alone.
+The timing model is replaced by one that answers from the audio it is given,
+so this checks that a part gets the same times a full pass gives it, how clip
+edges follow their words, and what is left alone.
 """
+import copy
+import json
 import subprocess
 
+import numpy as np
 import pytest
 
 import main
 import transcription as tr
+import word_align
 
 
 @pytest.fixture
 def video(tmp_path):
+    """100 s with a loud half second in every second."""
     path = tmp_path / "v.wav"
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
-                    "anullsrc=r=16000:cl=mono", "-t", "100", str(path)], check=True)
+                    "aevalsrc='0.3*sin(2*PI*300*t)*between(mod(t,1),0.3,0.8)':s=16000:d=100",
+                    "-c:a", "pcm_s16le", str(path)], check=True)
     return str(path)
 
 
 @pytest.fixture(autouse=True)
-def fake_passes(monkeypatch):
-    """The audio "says" every word starts and ends 0.1 s later."""
-    def align(_wav, result):
-        for w in result["segments"][0]["words"]:
-            w["start"] += 0.1
-            w["end"] += 0.1
-    monkeypatch.setattr(tr, "_align_word_times", align)
-    monkeypatch.setattr(tr, "_recover_silence_gaps", lambda *_: None)
+def fake_model(monkeypatch):
+    """Hears a word's first letter where the sound starts."""
+    monkeypatch.setenv("OPENSHORTS_WORD_ALIGN", "1")
+    monkeypatch.setattr(tr, "_rough_audio", None)
+
+    def emissions(audio):
+        n = len(audio) // word_align.FRAME_SAMPLES
+        loud = np.abs(np.asarray(audio)[:n * 320].reshape(n, 320)).max(axis=1) > 0.05
+        first = loud & ~np.concatenate(([False], loud[:-1]))
+        logp = np.full((n, 32), -12.0)
+        logp[~first, word_align.BLANK] = -0.01
+        logp[first, word_align.TOKEN["A"]] = -0.01
+        return logp
+
+    monkeypatch.setattr(word_align, "emissions", emissions)
+    # The voice detector doesn't hear a beep as a voice: say where it is quiet.
+    gaps = [(i + 0.8, i + 1.3) for i in range(99)]
+    monkeypatch.setattr(tr, "detect_speech_gaps", lambda *a, **k: (gaps, [], []))
 
 
-def _transcript(**extra):
-    words = [{"word": f"w{i}", "start": float(i), "end": i + 0.5} for i in range(100)]
-    return {"language": "en", "segments": [{"words": words}], "word_times": "rough", **extra}
+def _raw():
+    """Words the transcriber stretched 0.1 s into the quiet on both sides."""
+    words = [{"word": "a", "start": i + 0.2, "end": i + 0.9} for i in range(100)]
+    return {"language": "en", "text": "", "segments": [{"words": words}]}
 
 
-def _starts(t):
-    return [w["start"] for w in t["segments"][0]["words"]]
+def _times(t):
+    return [(w["start"], w["end"]) for w in t["segments"][0]["words"]]
 
 
-def test_only_words_near_the_range_move(video):
-    t = _transcript()
-    tr.refine_word_times(video, t, [(40, 50)])
-    moved = [i for i, s in enumerate(_starts(t)) if s != i]
-    assert moved == list(range(36, 54))
-    assert t["segments"][0]["words"][40] == {"word": "w40", "start": 40.1, "end": 40.6}
+def _pair(video):
+    full, rough = _raw(), _raw()
+    tr._finish_word_times(video, full, True)
+    tr._finish_word_times(video, rough, False)
+    return full, json.loads(json.dumps(rough))
+
+
+@pytest.mark.parametrize("in_memory", [True, False])
+def test_a_part_gets_the_times_of_a_full_pass(video, in_memory):
+    full, part = _pair(video)
+    before = _times(part)
+    if not in_memory:  # a retry, "more clips" or Extend reads the file again
+        tr._rough_audio = None
+    tr.refine_word_times(video, part, [(40, 50)])
+    np.testing.assert_allclose(_times(part)[36:54], _times(full)[36:54])
+    assert _times(part)[40] != before[40]
+    assert _times(part)[:20] == before[:20] and _times(part)[70:] == before[70:]
+    assert tr._rough_audio is None
 
 
 def test_exact_transcripts_are_left_alone(video):
-    t = _transcript()
-    del t["word_times"]
-    tr.refine_word_times(video, t, [(40, 50)])
-    assert _starts(t) == [float(i) for i in range(100)]
+    full, _ = _pair(video)
+    before = _times(full)
+    tr.refine_word_times(video, full, [(40, 50)])
+    assert "rough_times" not in full and _times(full) == before
 
 
-def test_unreadable_audio_keeps_the_transcribers_times(tmp_path):
-    t = _transcript()
-    tr.refine_word_times(str(tmp_path / "missing.mp4"), t, [(40, 50)])
-    assert _starts(t) == [float(i) for i in range(100)]
+def test_unreadable_audio_keeps_the_transcribers_times(video, tmp_path):
+    _, part = _pair(video)
+    before = _times(part)
+    tr.refine_word_times(str(tmp_path / "missing.mp4"), part, [(40, 50)])
+    assert _times(part) == before
 
 
-def test_clip_edges_follow_their_words(video):
-    t = _transcript()
-    clips = [
-        {"start": 40.0, "end": 50.5},    # exactly on its words
-        {"start": 19.8, "end": 30.7},    # with a margin
-        {"start": 70.2, "end": 80.2},    # already inside a word: unchanged
-        {"start": None, "end": 5},       # unusable: untouched
-    ]
-    main.refine_chosen_clips(video, t, clips, 100.0)
-    assert [(c["start"], c["end"]) for c in clips] == [(40.1, 50.6), (19.9, 30.8), (70.2, 80.2), (None, 5)]
+def test_clip_edges_stay_on_their_words_and_in_their_pauses(video, monkeypatch):
+    words = [{"word": "a", "start": 1.0, "end": 2.0}, {"word": "b", "start": 2.0, "end": 3.0},
+             {"word": "c", "start": 4.0, "end": 5.0}]
+    t = {"segments": [{"words": words}], "rough_times": {"times": []}}
 
-
-def test_clip_end_stays_inside_the_video(video):
-    t = _transcript()
-    clips = [{"start": 90.0, "end": 100.0}]
-    main.refine_chosen_clips(video, t, clips, 100.0)
-    assert clips[0]["end"] == 100.0
+    def refine(_video, transcript, _ranges):
+        for w, (s, e) in zip(transcript["segments"][0]["words"], [(1.1, 1.8), (2.2, 2.9), (4.3, 5.0)]):
+            w["start"], w["end"] = s, e
+    monkeypatch.setattr(main, "refine_word_times", refine)
+    clips = [{"start": 2.0, "end": 5.0}, {"start": 1.0, "end": 2.0},
+             {"start": 3.5, "end": 9.0}, {"start": None, "end": 5}]
+    main.refine_chosen_clips(video, t, clips, 10.0)
+    assert [(c["start"], c["end"]) for c in clips] == [(2.2, 5.0), (1.1, 1.8), (3.6, 9.0), (None, 5)]
 
 
 def test_copy_carries_only_the_new_ranges(video):
-    refined, saved = _transcript(), _transcript()
-    tr.refine_word_times(video, refined, [(10, 12), (60, 62)])
-    tr.copy_word_times(refined, saved, [(60, 62)])
-    moved = [i for i, s in enumerate(_starts(saved)) if s != i]
-    assert moved == list(range(56, 66))
+    _, refined = _pair(video)
+    saved = copy.deepcopy(refined)
+    before = _times(saved)
+    tr.refine_word_times(video, refined, [(10, 12), (80, 82)])
+    tr.copy_word_times(refined, saved, [(80, 82)])
+    assert _times(saved)[78:84] == _times(refined)[78:84] != before[78:84]
+    assert _times(saved)[:30] == before[:30]
 
 
-def test_transcribe_marks_only_when_asked(monkeypatch):
-    monkeypatch.setenv("OPENSHORTS_WORD_ALIGN", "1")
-    t = _transcript()
-    del t["word_times"]
-    tr._align_or_mark("x", t, True)
-    assert "word_times" not in t and _starts(t)[0] == 0.1
-    tr._align_or_mark("x", t, False)
-    assert t["word_times"] == "rough"
-    german = {**_transcript(), "language": "de"}
-    del german["word_times"]
-    tr._align_or_mark("x", german, False)
-    assert "word_times" not in german
+def test_other_languages_get_the_usual_pass(video):
+    german = {**_raw(), "language": "de"}
+    tr._finish_word_times(video, german, False)
+    assert "rough_times" not in german

@@ -158,20 +158,24 @@ def emissions(audio):
 
 # --- Alignment --------------------------------------------------------------
 
-def _sounding(audio, sr):
-    """Per 20 ms bucket: is the sound near speaking level? None when the
-    recording is too short or too noisy to tell."""
+def _levels(audio, sr):
+    """Loudness in dB per 20 ms bucket."""
     hop = int(sr * LEVEL_STEP_S)
     n = len(audio) // hop
-    if n < 10:
-        return None
     frames = np.asarray(audio[: n * hop], dtype=np.float32).reshape(n, hop)
-    db = 20 * np.log10(np.sqrt(np.mean(frames * frames, axis=1)) + 1e-5)
-    floor = float(np.percentile(db, 2))
-    loud = db[db > floor + 12]
-    if len(loud) < n * 0.1:
+    return 20 * np.log10(np.sqrt(np.mean(frames * frames, axis=1)) + 1e-5)
+
+
+def speech_level(audio, sr=SAMPLE_RATE):
+    """The dB above which a recording is near speaking level. None when it is
+    too short or too noisy to tell."""
+    db = _levels(audio, sr)
+    if len(db) < 10:
         return None
-    return db > float(np.median(loud)) - EDGE_UNDER_SPEECH_DB
+    loud = db[db > float(np.percentile(db, 2)) + 12]
+    if len(loud) < len(db) * 0.1:
+        return None
+    return float(np.median(loud)) - EDGE_UNDER_SPEECH_DB
 
 
 def viterbi(logp, tokens):
@@ -230,25 +234,28 @@ def _windows(words):
     return runs
 
 
-def align_segments(segments, audio, sr=SAMPLE_RATE, on_progress=None):
+def align_segments(segments, audio, sr=SAMPLE_RATE, on_progress=None, runs=None, level=None, offset=0):
     """Move each word's start/end (in place, seconds) to where the audio says
-    it was said. Returns how many words were moved."""
+    it was said. Returns how many words were moved. Given `runs` (some of the
+    windows of a longer recording), that recording's speech_level() and the whole
+    second at which `audio` starts in it, only those are aligned."""
     words = [w for s in segments for w in s.get("words", [])
              if isinstance(w.get("start"), (int, float)) and isinstance(w.get("end"), (int, float))]
     if not words:
         return 0
-    total = len(audio) / sr
+    total = offset + len(audio) / sr
     moved = 0
-    sounding = _sounding(audio, sr)
+    if runs is None:
+        runs, level = _windows(words), speech_level(audio, sr)
+    sounding = None if level is None else _levels(audio, sr) > level
     aligned = set()
-    runs = _windows(words)
     for n, run in enumerate(runs):
         prev_end = words[run[0] - 1]["end"] if run[0] > 0 else 0.0
         next_start = words[run[-1] + 1]["start"] if run[-1] + 1 < len(words) else total
         # Read into the gaps either side, never into a neighbour's word.
         lo = max(0.0, prev_end, words[run[0]]["start"] - EDGE_PAD_S)
         hi = min(total, next_start, words[run[-1]]["end"] + EDGE_PAD_S)
-        a, b = int(lo * sr), int(hi * sr)
+        a, b = int(lo * sr) - offset * sr, int(hi * sr) - offset * sr
         if b - a < RECEPTIVE_SAMPLES:
             continue
         spelled = [(k, spell(words[k].get("word", ""))) for k in run]
@@ -288,15 +295,16 @@ def align_segments(segments, audio, sr=SAMPLE_RATE, on_progress=None):
         if on_progress:
             on_progress(n + 1, len(runs))
     if sounding is not None:
+        skip = round(offset / LEVEL_STEP_S)
         for k in sorted(aligned):
             w = words[k]
             lo = words[k - 1]["end"] if k > 0 else 0.0
             hi = words[k + 1]["start"] if k + 1 < len(words) else total
             i = int(w["start"] / LEVEL_STEP_S)
-            while i > 0 and (i - 1) * LEVEL_STEP_S >= lo and sounding[i - 1]:
+            while i > skip and (i - 1) * LEVEL_STEP_S >= lo and sounding[i - 1 - skip]:
                 i -= 1
             j = int(np.ceil(w["end"] / LEVEL_STEP_S))
-            while j < len(sounding) and (j + 1) * LEVEL_STEP_S <= hi and sounding[j]:
+            while j - skip < len(sounding) and (j + 1) * LEVEL_STEP_S <= hi and sounding[j - skip]:
                 j += 1
             w["start"] = round(min(w["start"], i * LEVEL_STEP_S), 3)
             w["end"] = round(max(w["end"], j * LEVEL_STEP_S), 3)

@@ -1996,40 +1996,33 @@ def transcribe_video(video_path, whisper_model="base", exact_times=True):
 
 def refine_chosen_clips(video_path, transcript, clips, duration):
     """Line up the words of the chosen clips with the audio, and move each
-    clip's start and end along with the word it was set to."""
-    if transcript.get('word_times') != 'rough':
+    clip's start and end along: a time on a word's edge stays on that edge, a
+    time in a pause stays in that pause."""
+    if not transcript.get('rough_times'):
         return
-    ranges = []
+    timed = []
     for clip in clips:
         try:
-            ranges.append((float(clip['start']), float(clip['end'])))
+            timed.append((clip, float(clip['start']), float(clip['end'])))
         except (KeyError, TypeError, ValueError):
-            ranges.append(None)
+            pass
     words = [w for seg in transcript['segments'] for w in seg.get('words') or []
              if w.get('start') is not None and w.get('end') is not None]
-    before = [(w['start'], w['end']) for w in words]
-    refine_word_times(video_path, transcript, [r for r in ranges if r])
-    tol = 0.02  # the model's times are rounded
-    for clip, r in zip(clips, ranges):
-        if not r:
-            continue
-        start, end = r
-        inside = [i for i, (s, e) in enumerate(before) if e > start + tol and s < end - tol]
-        if not inside:
-            continue
-        i, j = inside[0], inside[-1]
-        # A time that already cut into a word has no word edge to follow.
-        if before[i][0] >= start - tol:
-            start += words[i]['start'] - before[i][0]
-            if i > 0:  # keep the margin out of the previous word
-                start = max(start, min(words[i - 1]['end'], words[i]['start']))
-        if before[j][1] <= end + tol:
-            end += words[j]['end'] - before[j][1]
-            if j + 1 < len(words):
-                end = min(end, max(words[j + 1]['start'], words[j]['end']))
-        start, end = max(0.0, start), min(end, duration or end)
+
+    def edges():
+        flat = [x for w in words for x in (w['start'], w['end'])]
+        return np.maximum.accumulate([0.0, *flat, max(duration, *flat)]) if flat else np.zeros(1)
+
+    before = np.round(edges(), 2)  # as the AI saw them
+    refine_word_times(video_path, transcript, [(s, e) for _, s, e in timed])
+    after = edges()
+    for clip, start, end in timed:
+        # Where two words touched, a start follows the later word and (read
+        # backwards) an end the earlier one.
+        start = round(float(np.interp(start, before, after)), 3)
+        end = round(-float(np.interp(-end, -before[::-1], -after[::-1])), 3)
         if end > start:
-            clip['start'], clip['end'] = round(start, 3), round(end, 3)
+            clip['start'], clip['end'] = start, end
 
 
 def transcription_diagnostic_context(whisper_model):
