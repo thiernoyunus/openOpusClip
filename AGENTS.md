@@ -19,6 +19,11 @@ OpenShorts is an AI-powered vertical video generator that transforms long YouTub
 
 ## Development Commands
 
+### First-time setup (fresh clone or worktree)
+```bash
+scripts/dev-setup.sh   # Python + all four npm folders at once; skips what is already installed
+```
+
 ### Local Development (Docker)
 ```bash
 docker compose up --build   # Build and run full stack

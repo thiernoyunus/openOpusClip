@@ -30,7 +30,7 @@ stop_port() {
 }
 
 if [ ! -d "$ROOT_DIR/.venv" ]; then
-  echo "Missing .venv. Run: python3.11 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt"
+  echo "Missing .venv. Run: scripts/dev-setup.sh"
   exit 1
 fi
 
