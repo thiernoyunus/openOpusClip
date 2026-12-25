@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "lint": "eslint src --report-unused-disable-directives",
+    "lint": "eslint src --report-unused-disable-directives --cache --cache-strategy content --cache-location node_modules/.cache/eslint/",
     "test:analytics": "node src/analyticsSanitizer.selfcheck.mjs",
     "test:emoji": "node src/components/editor/emojiCatalog.selfcheck.mjs",
     "test:phrase": "node src/components/editor/phraseEdit.selfcheck.mjs",
