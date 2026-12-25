@@ -21,6 +21,7 @@ from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, resolve_b
 from ffmpeg_utils import video_codec_args
 from gemini_models import DEFAULT_GEMINI_MODEL
 import llm
+from llm import classify_provider_error, get_gemini_retry_delay, is_retryable_provider_error
 
 import warnings
 warnings.filterwarnings("ignore", category=UserWarning, module='google.protobuf')
@@ -1991,46 +1992,6 @@ class ClipAnalysisError(Exception):
         self.model = _safe_diagnostic_value(model)
         super().__init__(message)
 
-def is_retryable_provider_error(error):
-    error_text = str(error).lower()
-    retryable_markers = [
-        "503",
-        "529",
-        "overloaded",
-        "unavailable",
-        "high demand",
-        "429",
-        "resource_exhausted",
-        "rate limit",
-        "temporarily",
-        "timeout",
-    ]
-    return any(marker in error_text for marker in retryable_markers)
-
-
-def classify_provider_error(error):
-    """Map provider exceptions to stable, provider-neutral failure labels."""
-    error_text = str(error).lower()
-    if any(marker in error_text for marker in ("429", "rate limit", "resource_exhausted")):
-        return 'provider_rate_limited'
-    if any(marker in error_text for marker in ("timeout", "timed out")):
-        return 'provider_timeout'
-    return 'provider_request_error'
-
-def get_gemini_retry_delay(error, fallback_seconds):
-    """Use Gemini's suggested retry delay when the API includes one."""
-    error_text = str(error)
-    patterns = [
-        r"'retryDelay':\s*'(\d+(?:\.\d+)?)s'",
-        r'"retryDelay":\s*"(\d+(?:\.\d+)?)s"',
-        r"retry in (\d+(?:\.\d+)?)s",
-    ]
-    for pattern in patterns:
-        match = re.search(pattern, error_text, re.IGNORECASE)
-        if match:
-            return min(120, max(1, int(float(match.group(1))) + 1))
-    return fallback_seconds
-
 def build_more_clips_prompt(exclude_ranges, num_clips=None, base_prompt=""):
     """Compose the moment_prompt for 'generate more clips'.
 
@@ -2276,8 +2237,8 @@ def get_viral_clips(transcript_result, video_duration, max_retries=3,
 
     prompt = GEMINI_PROMPT_TEMPLATE.format(
         video_duration=video_duration,
-        transcript_text=json.dumps(transcript_result['text']),
-        words_json=json.dumps(words, separators=(',', ':')),
+        transcript_text=json.dumps(transcript_result['text'], ensure_ascii=False),
+        words_json=json.dumps(words, separators=(',', ':'), ensure_ascii=False),
         min_len=min_clip_length,
         max_len=max_clip_length,
         user_focus=user_focus,
@@ -2887,7 +2848,7 @@ def get_trailer_moments(transcript_result, video_duration, pace='standard', max_
               "model will infer host/guest from text alone.")
 
     prompt = TRAILER_PROMPT_TEMPLATE.format(
-        transcript=json.dumps(sentences),
+        transcript=json.dumps(sentences, separators=(',', ':'), ensure_ascii=False),
         duration=video_duration,
         min_moments=min_moments,
         max_moments=max_moments,
