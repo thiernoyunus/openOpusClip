@@ -17,7 +17,7 @@ import yt_dlp
 from google.genai import types
 from dotenv import load_dotenv
 import json
-from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, resolve_backend, transcribe
+from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, refine_word_times, resolve_backend, transcribe
 from ffmpeg_utils import video_codec_args
 from gemini_models import DEFAULT_GEMINI_MODEL
 import llm
@@ -1990,8 +1990,46 @@ def analyze_framing_range(input_video, start_frame, end_frame, aspect_ratio, out
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-def transcribe_video(video_path, whisper_model="base"):
-    return transcribe(video_path, whisper_model)
+def transcribe_video(video_path, whisper_model="base", exact_times=True):
+    return transcribe(video_path, whisper_model, exact_times=exact_times)
+
+
+def refine_chosen_clips(video_path, transcript, clips, duration):
+    """Line up the words of the chosen clips with the audio, and move each
+    clip's start and end along with the word it was set to."""
+    if transcript.get('word_times') != 'rough':
+        return
+    ranges = []
+    for clip in clips:
+        try:
+            ranges.append((float(clip['start']), float(clip['end'])))
+        except (KeyError, TypeError, ValueError):
+            ranges.append(None)
+    words = [w for seg in transcript['segments'] for w in seg.get('words') or []
+             if w.get('start') is not None and w.get('end') is not None]
+    before = [(w['start'], w['end']) for w in words]
+    refine_word_times(video_path, transcript, [r for r in ranges if r])
+    tol = 0.02  # the model's times are rounded
+    for clip, r in zip(clips, ranges):
+        if not r:
+            continue
+        start, end = r
+        inside = [i for i, (s, e) in enumerate(before) if e > start + tol and s < end - tol]
+        if not inside:
+            continue
+        i, j = inside[0], inside[-1]
+        # A time that already cut into a word has no word edge to follow.
+        if before[i][0] >= start - tol:
+            start += words[i]['start'] - before[i][0]
+            if i > 0:  # keep the margin out of the previous word
+                start = max(start, min(words[i - 1]['end'], words[i]['start']))
+        if before[j][1] <= end + tol:
+            end += words[j]['end'] - before[j][1]
+            if j + 1 < len(words):
+                end = min(end, max(words[j + 1]['start'], words[j]['end']))
+        start, end = max(0.0, start), min(end, duration or end)
+        if end > start:
+            clip['start'], clip['end'] = round(start, 3), round(end, 3)
 
 
 def transcription_diagnostic_context(whisper_model):
@@ -3592,7 +3630,10 @@ if __name__ == '__main__':
         transcription_provider, transcription_model = transcription_diagnostic_context(args.whisper_model)
         print(f"🔊 Transcribing audio ({transcription_model}) with {transcription_provider}...")
         try:
-            transcript = transcribe_video(input_video, args.whisper_model)
+            # Clips only need exact word times where a clip is, so those are
+            # worked out after the AI has chosen (refine_chosen_clips).
+            transcript = transcribe_video(input_video, args.whisper_model,
+                                          exact_times=args.mode != 'normal' or args.skip_analysis)
         except Exception as exc:
             report_failure(
                 'transcribe',
@@ -3817,6 +3858,8 @@ if __name__ == '__main__':
         print(f"🔥 Found {len(clips_data['shorts'])} viral clips!")
         if not args.skip_analysis:
             report_stage("analyze", "done")
+
+        refine_chosen_clips(input_video, transcript, clips_data['shorts'], duration)
 
         # Translated clips: translate each chosen moment now, before the slow
         # cutting and reframing, so a translation problem fails fast.

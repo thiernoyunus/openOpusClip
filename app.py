@@ -1617,6 +1617,11 @@ def _merge_more_clips(job_id: str, output_dir: str, meta_path: str, scratch_dir:
         shutil.move(src, dest)
 
     data["shorts"] = existing + new_shorts
+    # The run worked out exact word times around its new clips: keep them.
+    if data.get("transcript") and scratch_data.get("transcript"):
+        transcription.copy_word_times(
+            scratch_data["transcript"], data["transcript"],
+            [(float(s["start"]), float(s["end"])) for s in new_shorts])
     # Sum token cost when both runs reported it in the expected shape.
     ec, nc = data.get("cost_analysis"), scratch_data.get("cost_analysis")
     if isinstance(nc, dict):
@@ -2208,14 +2213,18 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
         # 0. A translated clip gets the added part translated too. Done first,
         # so a translation problem fails before the clip's source is changed.
         cues = None
+        refined = {}
+        json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
+        if json_files:
+            with open(json_files[0]) as f:
+                refined = json.load(f).get("transcript") or {}
+            # Only the clips' own words have exact times so far.
+            transcription.refine_word_times(original_path, refined, [(start_sec, end_sec)])
         translation = _clip_translation(output_dir, clip_index)
         if translation and ai is not None:
-            json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
-            with open(json_files[0]) as f:
-                transcript = json.load(f).get("transcript") or {}
             try:
                 cues = translate_mod.translate_clip(
-                    transcript, start_sec, end_sec, llm.make_client(ai), ai.model,
+                    refined, start_sec, end_sec, llm.make_client(ai), ai.model,
                     source=translation.get("source_language") or "auto",
                     target=translation.get("target_language") or "English",
                     max_wait=translate_mod.INTERACTIVE_MAX_WAIT,
@@ -2286,6 +2295,7 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
             with open(json_files[0]) as f:
                 data = json.load(f)
             transcript = data.get("transcript") or {}
+            transcription.copy_word_times(refined, transcript, [(start_sec, end_sec)])
             ext_record = {
                 "start_sec": start_sec,
                 "end_sec": end_sec,

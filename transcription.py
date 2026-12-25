@@ -7,6 +7,7 @@ import os
 import platform
 import socket as _socket
 import subprocess
+import tempfile
 import uuid
 from functools import lru_cache
 
@@ -1326,7 +1327,9 @@ def _is_filler(word):
 
 
 def transcribe(video_path, model_size="base", backend=None, strip_words=False,
-               on_segment=None):
+               on_segment=None, exact_times=True):
+    """exact_times=False leaves out the slow exact word timing and marks the
+    transcript, so refine_word_times() can do it later for just the parts used."""
     model = normalize_model(model_size)
     selected = resolve_backend(backend)
     # First use: fetch the model here, in the job's own process, so the
@@ -1362,7 +1365,7 @@ def transcribe(video_path, model_size="base", backend=None, strip_words=False,
             # probes and the inline fallback can take over cleanly.
             reset_worker_client()
         else:
-            _align_word_times(video_path, result)
+            _align_or_mark(video_path, result, exact_times)
             _recover_silence_gaps(video_path, result)
             return result
 
@@ -1384,9 +1387,86 @@ def transcribe(video_path, model_size="base", backend=None, strip_words=False,
         result = _transcribe_faster_whisper(video_path, model, strip_words=strip_words,
                                             on_segment=on_segment)
 
-    _align_word_times(video_path, result)
+    _align_or_mark(video_path, result, exact_times)
     _recover_silence_gaps(video_path, result)
     return result
+
+
+def _align_or_mark(video_path, result, exact_times):
+    if exact_times:
+        _align_word_times(video_path, result)
+        return
+    import word_align
+
+    if word_align.enabled() and word_align.is_english(result):
+        result["word_times"] = "rough"
+
+
+# Seconds of speech refined either side of a range: the editor can pull a clip
+# out by 3 s. The extra context beyond that is heard but not changed.
+REFINE_PAD_S = 4.0
+REFINE_CONTEXT_S = 4.0
+
+
+def _timed_words(transcript):
+    return [w for seg in transcript.get("segments") or [] for w in seg.get("words") or []
+            if isinstance(w.get("start"), (int, float)) and isinstance(w.get("end"), (int, float))]
+
+
+def refine_word_times(video_path, transcript, ranges):
+    """Exact word timing for only these [(start, end)] seconds of a transcript
+    made with exact_times=False (in place; others are left alone). Each part is
+    cut out and put through the same two passes a whole recording gets.
+    Best-effort: a part that fails keeps the transcriber's times."""
+    if transcript.get("word_times") != "rough":
+        return
+    words = _timed_words(transcript)
+    pad = REFINE_PAD_S + REFINE_CONTEXT_S
+    print("   🎯 Lining up the words of the chosen parts with the audio...", flush=True)
+    for lo, hi in _merge_ranges([(max(0.0, s - pad), e + pad) for s, e in ranges]):
+        part = [w for w in words if w["start"] >= lo and w["end"] <= hi]
+        if not part:
+            continue
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = os.path.join(tmp, "part.wav")
+            cut = subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{lo:.3f}", "-t", f"{hi - lo:.3f}",
+                 "-i", video_path, "-vn", "-ac", "1", "-ar", "16000", wav],
+                stdin=subprocess.DEVNULL, capture_output=True)
+            if cut.returncode != 0:
+                print("⚠️  Exact word timing skipped for one part: its audio could not be read.")
+                continue
+            moved = [{**w, "start": w["start"] - lo, "end": w["end"] - lo} for w in part]
+            sub = {"language": "en", "segments": [{"words": moved}]}
+            _align_word_times(wav, sub)
+            _recover_silence_gaps(wav, sub)
+        keep_lo, keep_hi = lo + REFINE_CONTEXT_S if lo > 0 else 0.0, hi - REFINE_CONTEXT_S
+        for w, m in zip(part, moved):
+            if w["end"] > keep_lo and w["start"] < keep_hi:
+                w["start"], w["end"] = round(m["start"] + lo, 3), round(m["end"] + lo, 3)
+    _untangle(words)
+    # Free the 380 MB timing model: what follows is video work.
+    import word_align
+    word_align._session = None
+
+
+def copy_word_times(source, target, ranges):
+    """Carry refined word times over to another copy of the same transcript."""
+    src, dst = _timed_words(source), _timed_words(target)
+    if [w.get("word") for w in src] != [w.get("word") for w in dst]:
+        return
+    for a, b in zip(src, dst):
+        if any(a["end"] > s - REFINE_PAD_S and a["start"] < e + REFINE_PAD_S for s, e in ranges):
+            b["start"], b["end"] = a["start"], a["end"]
+    _untangle(dst)
+
+
+def _untangle(words):
+    """A refined word may now overlap an untouched neighbour: meet halfway."""
+    for a, b in zip(words, words[1:]):
+        if b["start"] < a["end"]:
+            mid = round((a["end"] + b["start"]) / 2, 3)
+            a["end"], b["start"] = max(a["start"], mid), min(b["end"], mid)
 
 
 def _align_word_times(video_path, result):
