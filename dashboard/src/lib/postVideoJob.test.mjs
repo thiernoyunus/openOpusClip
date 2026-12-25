@@ -5,16 +5,18 @@ import { postVideoJob } from './postVideoJob.js';
 const file = new File(['video'], 'clip.mp4');
 const realFetch = globalThis.fetch;
 let sent;
+let space;
 
 const answer = (...statuses) => {
-  globalThis.fetch = async (_url, { headers, body }) => {
+  globalThis.fetch = async (url, { headers, body }) => {
+    if (url.includes('/space?')) return new Response('{}', { status: space });
     sent.push({ headers, body: Object.fromEntries(body) });
     return new Response('{}', { status: statuses.shift() });
   };
 };
 const run = () => postVideoJob('/api/process', file, { acknowledged: true }, { 'X-Gemini-Key': 'k' });
 
-beforeEach(() => { sent = []; });
+beforeEach(() => { sent = []; space = 200; });
 afterEach(() => {
   globalThis.fetch = realFetch;
   delete globalThis.openOpusFiles;
@@ -50,10 +52,19 @@ test('a refused or failed hand-over uploads the file', async () => {
 test('a lost copy uploads the file, other errors are shown as they are', async () => {
   globalThis.openOpusFiles = { handOver: async () => 'token' };
   answer(410, 200);
-  assert.equal((await run()).status, 200);
+  await run();
+  assert.equal(sent.length, 2);
   assert.ok(sent[1].body.file);
   sent = [];
   answer(400);
-  assert.equal((await run()).status, 400);
+  await assert.rejects(run(), { status: 400 });
   assert.equal(sent.length, 1);
+});
+
+test('a full disk is reported before anything is uploaded', async () => {
+  globalThis.openOpusFiles = { handOver: async () => null };
+  space = 507;
+  answer(200);
+  await assert.rejects(run(), { status: 507 });
+  assert.equal(sent.length, 0);
 });
