@@ -157,6 +157,11 @@ Write-Log "Staging into: $Stage"
 # --- Portable Python: start pip in the background ----------------------------
 # pip mostly waits on disk and network, so it runs alongside the npm builds in
 # steps a-c instead of after them. Step d waits for it and checks the result.
+#
+# --no-compile: .pyc files are matched to their .py by modification time, and
+# the installer does not keep modification times. In an installed 1.0.28,
+# 17,099 of 17,121 .pyc files were stale and Python ignored them, so building
+# and shipping them only cost time and download size.
 Write-Log "Staging portable CPython $PyVersion + starting pip in the background"
 $PyCached = Join-Path $Cache $PyTarball
 Get-Pinned -Url $PyUrl -Destination $PyCached -Sha256 $PySha256
@@ -255,27 +260,17 @@ if (-not (Get-ChildItem -Recurse -File -Filter '*.exe' $Compositor | Select-Obje
 Write-Info 'prod node_modules OK: renderer + win32 compositor + express, no bundler/rspack'
 
 # --- d. Finish the Python install started above ------------------------------
-Write-Log 'd. Waiting for pip, then compiling bytecode on every core'
+Write-Log 'd. Waiting for the background pip install'
 $PipInstall.WaitForExit()
 Get-Content $PipLog, $PipErrorLog | Write-Host
 if ($PipInstall.ExitCode -ne 0) { Die "pip install requirements failed (exit $($PipInstall.ExitCode))" }
-# pip compiles .pyc files one at a time, which took longer than the download
-# and install together. The packaged app never writes bytecode itself
-# (PYTHONDONTWRITEBYTECODE in electron/main.js), so the files must ship.
-# Exit code ignored, as pip does: some packages carry templates that are not
-# valid Python on their own.
-$SitePackages = Join-Path $Stage 'python\Lib\site-packages'
-& $PyExe -m compileall -q -j 0 $SitePackages | Out-Null
-$PycCount = @(Get-ChildItem -Recurse -File -Filter '*.pyc' $SitePackages).Count
-if ($PycCount -lt 1000) { Die "bytecode compile produced only $PycCount .pyc files" }
-Write-Info "compiled $PycCount .pyc files"
 
 # Keep the complete pip-resolved runtime. These packages are not optional from
 # the installer's point of view: faster-whisper, mediapipe, ultralytics and
 # torch all declare dependencies that are loaded lazily on real code paths.
 # Removing them made `pip check` fail and let the installer ship an app that
 # launched successfully but crashed only when a feature was exercised.
-Write-Log 'd2. Verifying Python dependency graph and removing only debug symbols'
+Write-Log 'd2. Verifying Python dependency graph and removing debug symbols and bytecode'
 $PyDir = Join-Path $Stage 'python'
 $before = Get-FolderSizeMB $PyDir
 $PipCheckOutput = @(& $PyExe -m pip check 2>&1)
@@ -296,7 +291,8 @@ if ($LASTEXITCODE -ne 0) {
 }
 # The .pdb files are Windows-only dead weight: python-build-standalone ships
 # debug symbols for every .pyd, which nothing in a released app can use.
-Get-ChildItem -Path $PyDir -Recurse -File -Filter '*.pdb' -ErrorAction SilentlyContinue |
+# The .pyc files are unusable after installation (see the pip step above).
+Get-ChildItem -Path $PyDir -Recurse -File -Include '*.pdb', '*.pyc' -ErrorAction SilentlyContinue |
     Remove-Item -Force -ErrorAction SilentlyContinue
 $after = Get-FolderSizeMB $PyDir
 Write-Info "python runtime: $before MB -> $after MB"
