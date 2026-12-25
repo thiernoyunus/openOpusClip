@@ -1,9 +1,10 @@
 import React from "react";
 import { Composition } from "remotion";
-import { ShortVideo, OverlaySheet } from "./compositions/ShortVideo";
+import { OverlaySheet, ShortVideo } from "./compositions/ShortVideo";
 import type { ShortVideoProps } from "./lib/types";
 import { shortVideoPropsSchema } from "./lib/types";
 import { outputDurationFrames } from "./lib/edl";
+import { footagePlan } from "./lib/footagePlan";
 
 const DEFAULT_PROPS: ShortVideoProps = {
   videoUrl: "",
@@ -78,6 +79,22 @@ const DEFAULT_PROPS: ShortVideoProps = {
   },
 };
 
+// The clip's real length: derive from the EDL when framing is present
+// (trims/cuts change duration), else honor the explicit prop.
+const outputSize = (props: ShortVideoProps) => {
+  const fps = props.fps || DEFAULT_PROPS.fps;
+  const durationInFrames =
+    props.framing && props.sourceVideoUrl
+      ? outputDurationFrames(props.framing, fps)
+      : props.durationInFrames || DEFAULT_PROPS.durationInFrames;
+  // Honor the clip's aspect ratio at export — the render service selects
+  // this composition, so the encoded dimensions come from here, not the
+  // registered defaults.
+  const width = props.width || DEFAULT_PROPS.width;
+  const height = props.height || DEFAULT_PROPS.height;
+  return { durationInFrames, fps, width, height };
+};
+
 export const RemotionRoot: React.FC = () => {
   return (
     <>
@@ -90,30 +107,21 @@ export const RemotionRoot: React.FC = () => {
         width={DEFAULT_PROPS.width}
         height={DEFAULT_PROPS.height}
         defaultProps={DEFAULT_PROPS}
-        // The clip's real length: derive from the EDL when framing is present
-        // (trims/cuts change duration), else honor the explicit prop.
-        calculateMetadata={({ props }) => {
-          const fps = props.fps || DEFAULT_PROPS.fps;
-          const durationInFrames =
-            props.framing && props.sourceVideoUrl
-              ? outputDurationFrames(props.framing, fps)
-              : props.durationInFrames || DEFAULT_PROPS.durationInFrames;
-          // Honor the clip's aspect ratio at export — the render service selects
-          // this composition, so the encoded dimensions come from here, not the
-          // registered defaults.
-          const width = props.width || DEFAULT_PROPS.width;
-          const height = props.height || DEFAULT_PROPS.height;
-          return { durationInFrames, fps, width, height };
-        }}
+        calculateMetadata={({ props }) => outputSize(props)}
       />
+      {/* Used by the fast export only (render-service/src/fast-export.ts). */}
       <Composition
         id="OverlaySheet"
         component={OverlaySheet}
-        durationInFrames={1}
-        fps={30}
-        width={1080}
-        height={1920}
-        defaultProps={{} as Record<string, unknown>}
+        durationInFrames={DEFAULT_PROPS.durationInFrames}
+        fps={DEFAULT_PROPS.fps}
+        width={DEFAULT_PROPS.width}
+        height={DEFAULT_PROPS.height}
+        defaultProps={DEFAULT_PROPS as unknown as Record<string, unknown>}
+        calculateMetadata={({ props }) => {
+          const p = props as unknown as ShortVideoProps;
+          return { ...outputSize(p), props: { ...props, plan: footagePlan(p) } };
+        }}
       />
     </>
   );

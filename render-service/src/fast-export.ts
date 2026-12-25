@@ -1,376 +1,742 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
-import { openBrowser, selectComposition, RenderInternals } from "@remotion/renderer";
-import { placedRanges } from "../../remotion/src/lib/edl";
-import { interpolateCrop, smoothedFaceRect, cropForFace, centerCrop } from "../../remotion/src/lib/reframe";
+import type { ChildProcess } from "node:child_process";
+import type { Readable } from "node:stream";
+import {
+  openBrowser,
+  RenderInternals,
+  selectComposition,
+  type OpenGlRenderer,
+} from "@remotion/renderer";
+import {
+  addText,
+  blurredBackdrop,
+  pasteWindow,
+  fillBlack,
+  darken,
+  frameBytes,
+  textPicture,
+  type TextPicture,
+} from "./pixels.js";
 
-// Prototype "fast export": ffmpeg draws the footage, Chrome draws only the
-// distinct pictures of the layers above it (captions/hook/text/fades).
+/**
+ * Fast export: the normal export screenshots a browser for every single frame,
+ * which is nearly all of the waiting. Here the browser only draws the text
+ * (captions, hook, text boxes) and only once per distinct picture of it; ffmpeg
+ * cuts and scales the footage, and this file lays the two on top of each other.
+ *
+ * Only for exports it can reproduce faithfully: whyNotFast(), checkSource() and
+ * footagePlan() (remotion/src/lib/footagePlan.ts) turn everything else away, and
+ * any error here makes the caller fall back to the normal export.
+ *
+ * Uses Remotion's own ffmpeg, like the rest of this service. That build has very
+ * few filters (no overlay, blur or fps), hence the pixel work in pixels.ts.
+ */
 
-const ms = (t: number) => Math.round(performance.now() - t);
-const FFMPEG = process.env.FAST_FFMPEG || "ffmpeg";
+const LOG = "[fast-export]";
+/** Give up (and fall back) when nothing has moved for this long. */
+const STALL_MS = 60_000;
+/** Decoded audio is held in memory (~11 MB a minute). */
+const MAX_SOURCE_SPAN_SEC = 20 * 60;
+const SAMPLE_RATE = 48000;
 
-/** null = this export can use the fast path; otherwise why not. */
+/** Framing fields this file knows about. A new one means: use the normal export. */
+const KNOWN_FRAMING = new Set([
+  "version", "source", "faceTracks", "clips", "segments", "clipInFrame", "clipOutFrame",
+  "captionsOriginFrame", "cuts", "subtitles", "textOverlays", "music", "transitions",
+  "broll", "overlays", "audio", "sourceVolume",
+]);
+const KNOWN_TRANSITIONS = new Set(["fadeIn", "fadeOut", "cutCrossfade", "cutStyle"]);
+const KNOWN_LAYOUTS = new Set(["fill", "fit", "split", "three", "four", "screenshare", "gameplay"]);
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+/** null = this export may take the fast path; otherwise the reason it can't. */
 export const whyNotFast = (p: any): string | null => {
-  const f = p.framing;
+  const f = p?.framing;
+  if (process.env.RENDER_FAST_EXPORT === "0") return "switched off";
   if (!f || !p.sourceVideoUrl) return "no framing";
-  if (p.effects?.segments?.length) return "effects";
-  if (f.broll?.length) return "b-roll";
-  if ((f.overlays ?? []).some((o: any) => o.kind === "video" || true)) return "overlays";
+  const unknown =
+    Object.keys(f).find((k) => !KNOWN_FRAMING.has(k)) ??
+    Object.keys(f.transitions ?? {}).find((k) => !KNOWN_TRANSITIONS.has(k));
+  if (unknown) return `unknown setting ${unknown}`;
+  if (p.effects?.segments?.length) return "video effects";
+  if (f.broll?.length || f.overlays?.length) return "b-roll or image overlays";
+  if (f.music || f.audio?.length) return "added music or sounds";
   if (f.transitions?.cutCrossfade && f.transitions.cutStyle === "zoom") return "zoom cuts";
-  if (f.music || f.audio?.length) return "extra audio";
   if (Math.abs(p.width / p.height - 9 / 16) >= 0.01) return "not 9:16";
+  if (p.width % 2 || p.height % 2) return "odd canvas size";
+  const layout = [...(f.clips ?? []), ...(f.segments ?? [])].find((c) => !KNOWN_LAYOUTS.has(c.layout));
+  if (layout) return `layout ${layout.layout}`;
+  // Its colours depend on the footage underneath.
+  if (p.subtitles?.style?.template === "blend-difference") return "blend caption style";
   return null;
 };
 
-const PANELS: Record<string, [number, number, number, number, boolean?][]> = {
-  split: [[0, 0, 1, 1 / 2], [0, 1 / 2, 1, 1 / 2]],
-  three: [[0, 0, 1, 1 / 3], [0, 1 / 3, 1, 1 / 3], [0, 2 / 3, 1, 1 / 3]],
-  four: [[0, 0, 0.5, 0.5], [0.5, 0, 0.5, 0.5], [0, 0.5, 0.5, 0.5], [0.5, 0.5, 0.5, 0.5]],
-  screenshare: [[0, 0, 1, 0.6, true], [0, 0.6, 1, 0.4]],
-  gameplay: [[0, 0, 1, 0.3], [0, 0.3, 1, 0.7, true]],
-};
+interface Source {
+  path: string;
+  width: number;
+  height: number;
+  fps: number;
+  frames: number;
+}
 
-/** ffmpeg expression: picture N belongs at output frame frames[N]. */
-export const ptsExpr = (frames: number[]) => {
-  let e = `N+${frames[0] ?? 0}`;
-  for (let i = 1; i < frames.length; i++) {
-    const gap = frames[i] - frames[i - 1] - 1;
-    if (gap > 0) e += `+${gap}*gte(N,${i})`;
+/** Shape of footagePlan()'s answer (remotion/src/lib/footagePlan.ts). */
+interface Panel {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  videoW: number;
+  videoH: number;
+  x: number[];
+  y: number[];
+}
+interface PlanClip {
+  frames: number;
+  trimBefore: number;
+  background: { left: number; top: number; width: number; height: number } | null;
+  panels: Panel[];
+}
+interface Plan {
+  unsupported: string | null;
+  clips: PlanClip[];
+  dim: Record<number, number>;
+  volume: number;
+}
+
+export interface FastExportOptions {
+  /** Same props the normal export gets. */
+  props: any;
+  sourcePath: string;
+  serveUrl: string;
+  outputLocation: string;
+  browserExecutable?: string;
+  gl: OpenGlRenderer | null;
+  pages: number;
+  x264Preset: string;
+  crf: number;
+  onProgress: (fraction: number) => void;
+}
+
+/** Everything that must be stopped when an export ends or fails. */
+class Resources {
+  private procs = new Set<ChildProcess>();
+  private closers: Array<() => unknown> = [];
+  closed = false;
+
+  add(close: () => unknown) {
+    if (this.closed) void Promise.resolve(close()).catch(() => {});
+    else this.closers.push(close);
   }
-  return e;
-};
 
-const even = (n: number) => 2 * Math.round(n / 2);
-
-/** ffmpeg filter graph + inputs that reproduce ReframedVideo for one export. */
-export const footageGraph = (p: any, srcPath: string, tmp: string) => {
-  const { framing, fps, width: W, height: H } = p;
-  const { width: sw, height: sh, fps: sfps } = framing.source;
-  const tracks = new Map((framing.faceTracks ?? []).map((t: any) => [t.id, t]));
-  const ranges = placedRanges(framing, fps);
-  const inputs: string[] = [];
-  const g: string[] = [];
-  const cat: string[] = [];
-  let cmdId = 0;
-  ranges.forEach((r: any, i: number) => {
-    const c = r.clip;
-    const dur = r.outDuration / fps;
-    // Half a source frame early so -ss lands on the frame itself.
-    const ss = Math.max(0, (r.startFrame - 0.5) / sfps);
-    inputs.push("-ss", ss.toFixed(6), "-t", (dur + 0.5).toFixed(6), "-i", srcPath);
-    const srcFrame = (f: number) => Math.min(r.startFrame + Math.round(f * (sfps / fps)), r.endFrame - 1);
-    // Frame f shows the last source frame at or before f/fps (what the browser draws).
-    const head =
-      (Math.abs(sfps - fps) < 0.01 ? "" : `fps=${fps}:round=up,`) +
-      `trim=end_frame=${r.outDuration},setpts=N/(${fps}*TB)`;
-
-    /** Moving crop -> panel of pw x ph, positioned to the output pixel. */
-    const cropChain = (cropAt: (f: number) => any, pw: number, ph: number) => {
-      const crops = Array.from({ length: r.outDuration }, (_, f) => cropAt(srcFrame(f)));
-      const first = crops[0];
-      const scale = Math.max(pw / (first.w * sw), ph / (first.h * sh));
-      const vw = even(sw * scale), vh = even(sh * scale);
-      const at = (k: any) => ({
-        x: Math.round(Math.min(vw - pw, Math.max(0, k.x * vw - (pw - k.w * vw) / 2))),
-        y: Math.round(Math.min(vh - ph, Math.max(0, k.y * vh - (ph - k.h * vh) / 2))),
-      });
-      const pos = crops.map(at);
-      const xs = pos.map((q) => q.x), ys = pos.map((q) => q.y);
-      // Cut away source the panel never shows before enlarging.
-      const x0 = Math.min(...xs), x1 = Math.max(...xs) + pw, y0 = Math.min(...ys), y1 = Math.max(...ys) + ph;
-      const s = vw / sw;
-      const px = Math.max(0, 2 * Math.floor(x0 / s / 2) - 4), py = Math.max(0, 2 * Math.floor(y0 / s / 2) - 4);
-      const pr = Math.min(sw, 2 * Math.ceil(x1 / s / 2) + 4), pb = Math.min(sh, 2 * Math.ceil(y1 / s / 2) + 4);
-      const preW = even((pr - px) * s), preH = even((pb - py) * s);
-      const ox = px * s, oy = py * s;
-      const cx = (v: number, max: number) => Math.min(max, Math.max(0, Math.round(v)));
-      let chain = `crop=${pr - px}:${pb - py}:${px}:${py},scale=${preW}:${preH}:flags=bilinear`;
-      const moving = new Set(pos.map((q) => `${q.x},${q.y}`)).size > 1;
-      const X = (q: any) => cx(q.x - ox, preW - pw), Y = (q: any) => cx(q.y - oy, preH - ph);
-      if (moving) {
-        const file = path.join(tmp, `c${cmdId}.txt`);
-        const name = `crop@m${cmdId++}`;
-        let last = "";
-        const lines: string[] = [];
-        pos.forEach((q, f) => {
-          const k = `${X(q)},${Y(q)}`;
-          if (k === last) return;
-          last = k;
-          lines.push(`${((f - 0.4) / fps).toFixed(5)} ${name} x ${X(q)}, ${name} y ${Y(q)};`);
-        });
-        lines[0] = lines[0].replace(/^-?[\d.]+/, "0");
-        fs.writeFileSync(file, lines.join("\n"));
-        chain += `,sendcmd=f=${file},${name}=${pw}:${ph}:${X(pos[0])}:${Y(pos[0])}`;
-      } else chain += `,crop=${pw}:${ph}:${X(pos[0])}:${Y(pos[0])}`;
-      return chain;
-    };
-
-    const out = `[v${i}]`;
-    if (!c.manualCrop && c.layout === "fit") {
-      const fh = even(W * (sh / sw));
-      // Blur at 1/8 size, then enlarge: a 40px blur has no detail to lose.
-      const bw = even(W / 8), bh = even(H / 8);
-      const zw = even(W * 1.3), zh = even(H * 1.3);
-      g.push(
-        `[${i}:v]${head},split[a${i}][b${i}]`,
-        `[a${i}]scale=${bw}:${bh}:force_original_aspect_ratio=increase:flags=area,crop=${bw}:${bh},gblur=sigma=5:steps=3,` +
-          `lutyuv=y='16+(val-16)*0.7':u='128+(val-128)*0.7':v='128+(val-128)*0.7',` +
-          `crop=${even(bw / 1.3)}:${even(bh / 1.3)},scale=${W}:${H}:flags=bilinear[bg${i}]`,
-        `[b${i}]scale=${W}:${fh}:flags=bilinear[fg${i}]`,
-        `[bg${i}][fg${i}]overlay=0:${Math.round((H - fh) / 2)}${out}`
-      );
-      void zw; void zh;
-    } else if (c.manualCrop || c.layout === "fill" || !PANELS[c.layout]) {
-      const cropAt = (f: number) =>
-        c.manualCrop ?? interpolateCrop(c.cameraKeyframes ?? [], f) ?? centerCrop(W / H, sw, sh);
-      g.push(`[${i}:v]${head},${cropChain(cropAt, W, H)}${out}`);
-    } else {
-      const panels = PANELS[c.layout];
-      g.push(`[${i}:v]${head},split=${panels.length + 1}${panels.map((_, k) => `[s${i}_${k}]`).join("")}[k${i}]`);
-      g.push(`[k${i}]scale=${W}:${H},lutyuv=y=16:u=128:v=128[p${i}_0]`);
-      panels.forEach(([l, t, w, h, content], k) => {
-        const pw = even(W * w), ph = even(H * h);
-        const pinned = c.panelCrops?.[k] ?? null;
-        if (content && !pinned) {
-          g.push(`[s${i}_${k}]scale=${pw}:${ph}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${pw}:${ph}:-1:-1[t${i}_${k}]`);
-        } else {
-          const track: any = tracks.get(c.trackedFaceIds?.[k]);
-          const cropAt = (f: number) => {
-            if (pinned) return pinned;
-            const face = smoothedFaceRect(track, f, { from: r.startFrame, to: r.endFrame });
-            return face ? cropForFace(face, pw / ph, sw, sh) : centerCrop(pw / ph, sw, sh);
-          };
-          g.push(`[s${i}_${k}]${cropChain(cropAt, pw, ph)}[t${i}_${k}]`);
-        }
-        g.push(`[p${i}_${k}][t${i}_${k}]overlay=${even(W * l)}:${even(H * t)}[p${i}_${k + 1}]`);
-      });
-      g.push(`[p${i}_${panels.length}]null${out}`);
-    }
-    // Audio: exactly the same stretch, starting where frame 0 starts.
-    const lead = r.startFrame / sfps - ss;
-    const vol = framing.sourceVolume ?? 1;
-    g.push(
-      `[${i}:a]atrim=start=${lead.toFixed(6)},asetpts=PTS-STARTPTS,aresample=48000,volume=${vol},` +
-        `apad=whole_dur=${dur.toFixed(6)},atrim=duration=${dur.toFixed(6)}[a_${i}]`
-    );
-    cat.push(`${out}[a_${i}]`);
-  });
-  const n = ranges.length;
-  g.push(`${cat.join("")}concat=n=${n}:v=1:a=1[base][aud]`);
-  return { inputs, graph: g, ranges };
-};
-
-const SHEET_H = parseInt(process.env.SHEET_H || "", 10) || 1920;
-
-const SET = (id: string, p: string, c: any) => {
-  (window as any).remotion_setBundleMode({
-    type: "composition", compositionName: id, serializedResolvedPropsWithSchema: p,
-    compositionDurationInFrames: c.durationInFrames, compositionFps: c.fps, compositionHeight: c.height, compositionWidth: c.width,
-    compositionDefaultCodec: null, compositionDefaultOutName: null, compositionDefaultVideoImageFormat: null,
-    compositionDefaultPixelFormat: null, compositionDefaultProResProfile: null, compositionDefaultSampleRate: null,
-  });
-};
-
-const SEEK = async (f: number, id: string) => {
-  const w = window as any;
-  const breathe = () => new Promise<void>((r) => { const c = new MessageChannel(); c.port1.onmessage = () => r(); c.port2.postMessage(0); });
-  const ready = async () => {
-    do {
-      await breathe();
-      if (w.remotion_cancelledError) throw new Error(w.remotion_cancelledError);
-    } while (w.remotion_renderReady !== true);
-  };
-  await ready();
-  w.remotion_setFrame(f, id, 1);
-  await ready();
-  await document.fonts.ready;
-};
-
-const STEP = async (a: number, b: number, id: string) => {
-  const w = window as any;
-  const breathe = () => new Promise<void>((r) => { const c = new MessageChannel(); c.port1.onmessage = () => r(); c.port2.postMessage(0); });
-  const ready = async () => {
-    do {
-      await breathe();
-      if (w.remotion_cancelledError) throw new Error(w.remotion_cancelledError);
-    } while (w.remotion_renderReady !== true);
-  };
-  await ready();
-  await document.fonts.ready;
-  const frames: number[] = [];
-  let last: string | null = null, top = Infinity, bottom = -Infinity, pad = 24;
-  for (let f = a; f < b; f++) {
-    w.remotion_setFrame(f, id, 1);
-    await ready();
-    const root = document.getElementById("video-container") ?? document.body;
-    const html = root.innerHTML;
-    if (html === last) continue;
-    last = html;
-    frames.push(f);
-    // Shadows, glows and outlines paint outside the boxes: allow for the
-    // largest px length any of them uses, times 3.
-    for (const m of html.matchAll(/(?:text-shadow|box-shadow|filter|-webkit-text-stroke)[^;]*;/g))
-      for (const n of m[0].matchAll(/([\d.]+)px/g)) pad = Math.max(pad, 3 * parseFloat(n[1]));
-    for (const el of root.querySelectorAll("*")) {
-      if (el.tagName === "STYLE") continue;
-      const s = (el as HTMLElement).style;
-      const leaf = [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent?.trim()) ||
-        (s?.backgroundColor && s.backgroundColor !== "transparent") || /^(img|svg|canvas)$/i.test(el.tagName);
-      if (!leaf) continue;
-      const r = el.getBoundingClientRect();
-      if (r.width === 0 || r.height === 0) continue;
-      if (r.top <= 0 && !w.__c) w.__c = (el as HTMLElement).outerHTML.slice(0, 300);
-      top = Math.min(top, r.top); bottom = Math.max(bottom, r.bottom);
-    }
-  }
-  return { frames, top, bottom, pad, c: w.__c };
-};
-
-/** One transparent PNG per distinct picture of the overlay layers. */
-export const renderOverlayPictures = async (o: {
-  composition: any; inputProps: any; serveUrl: string; tmp: string; pages: number;
-  browserExecutable?: string; browser?: any;
-}) => {
-  const { composition, serveUrl, tmp } = o;
-  const total = composition.durationInFrames;
-  const RI: any = RenderInternals;
-  const t0 = performance.now();
-  const browser: any = o.browser ?? (await openBrowser("chrome", { browserExecutable: o.browserExecutable }));
-  const server = await RI.prepareServer({
-    webpackConfigOrServeUrl: serveUrl, port: null, remotionRoot: path.dirname(serveUrl), offthreadVideoThreads: 1,
-    logLevel: "error", indent: false, offthreadVideoCacheSizeInBytes: null, binariesDirectory: null, forceIPv4: false, sampleRate: 48000,
-  });
-  const tBrowser = ms(t0);
-  const stats = { browser: tBrowser, page: 0, step: 0, shot: 0, shots: 0 };
-  const pages: { page: any; client: any }[] = [];
-  const per = Math.ceil(total / o.pages);
-  await Promise.all(
-    Array.from({ length: o.pages }, async (_, w) => {
-      const from = w * per, to = Math.min(total, from + per);
-      let t = performance.now();
-      const page = await browser.newPage({ context: () => null, logLevel: "error", indent: false, pageIndex: w, onBrowserLog: null, onLog: () => {} });
-      await page.setViewport({ width: composition.width, height: composition.height, deviceScaleFactor: 1 });
-      await page.evaluateOnNewDocument("window.__name = (f) => f"); // tsx/esbuild helper
-      const props = JSON.stringify(o.inputProps);
-      await page.evaluateOnNewDocument((input: string, f: number) => {
-        Object.assign(window as any, {
-          remotion_puppeteerTimeout: 30000, remotion_isMainTab: false, remotion_mediaCacheSizeInBytes: null,
-          remotion_initialMemoryAvailable: 1e9, remotion_sampleRate: 48000, remotion_inputProps: input,
-          remotion_initialFrame: f, remotion_attempt: 1, remotion_proxyPort: 0, remotion_audioEnabled: false,
-          remotion_videoEnabled: true, remotion_logLevel: "error",
-          remotion_broadcastChannel: new BroadcastChannel("remotion-video-frame-extraction"),
-          process: { env: { NODE_ENV: "production" } },
-        });
-      }, props, from);
-      await page.goto({ url: `http://localhost:${server.offthreadPort}`, timeout: 30000, options: {} });
-      await page.evaluate(SET, composition.id, props, { durationInFrames: total, fps: composition.fps, height: composition.height, width: composition.width });
-      const client = page._client();
-      await client.send("Target.activateTarget", { targetId: page.target()._targetId });
-      stats.page += ms(t);
-      pages[w] = { page, client };
-    })
-  );
-  // Pass 1 (no painting): step every frame, keep those whose HTML differs from
-  // the frame before. Every layer here is inline-styled React, so same HTML =
-  // same picture. Also collect how tall a strip of the canvas they touch.
-  let t = performance.now();
-  const parts = await Promise.all(
-    pages.map(({ page }, w) =>
-      page.evaluate(STEP, w * per, Math.min(total, (w + 1) * per), composition.id)
-    )
-  );
-  stats.step = ms(t); if (process.env.DBG) console.log(parts.map((q: any) => [q.top, q.bottom, q.pad, q.c]));
-  const frames: number[] = [];
-  let top = Infinity, bottom = -Infinity, pad = 0;
-  for (const q of parts as any[]) {
-    frames.push(...q.frames);
-    top = Math.min(top, q.top); bottom = Math.max(bottom, q.bottom); pad = Math.max(pad, q.pad);
-  }
-  if (bottom <= top) { top = 0; bottom = 16; }
-  const y = Math.max(0, 2 * Math.floor((top - pad) / 2));
-  const h = Math.min(composition.height, 2 * Math.ceil((bottom + pad) / 2)) - y;
-  const perSheet = Math.max(1, Math.floor(SHEET_H / h));
-  // Pass 2: photograph the strips, many per screenshot.
-  t = performance.now();
-  const sheets = Math.ceil(frames.length / perSheet);
-  const sheetH = perSheet * h;
-  let next = 0;
-  const files: string[] = [];
-  await Promise.all(
-    pages.map(async ({ page, client }) => {
-      await page.setViewport({ width: composition.width, height: sheetH, deviceScaleFactor: 1 });
-      const props = JSON.stringify({ ...o.inputProps, sheet: { frames, perSheet, y, h, canvasH: composition.height } });
-      // A page can't switch composition once mounted: load it again.
-      await page.goto({ url: `http://localhost:${server.offthreadPort}`, timeout: 30000, options: {} });
-      await page.evaluate(SET, "OverlaySheet", props, { durationInFrames: Math.max(total, sheets), fps: composition.fps, height: sheetH, width: composition.width });
-      await page.evaluate("document.body.style.background = 'transparent'");
-      await client.send("Emulation.setDefaultBackgroundColorOverride", { color: { r: 0, g: 0, b: 0, a: 0 } });
-      while (next < sheets) {
-        const i = next++;
-        await page.evaluate(SEEK, i, "OverlaySheet");
-        const { value } = await client.send("Page.captureScreenshot", {
-          format: "png", captureBeyondViewport: false, optimizeForSpeed: true, fromSurface: true,
-          clip: { x: 0, y: 0, width: composition.width, height: sheetH, scale: 1 },
-        });
-        files[i] = path.join(tmp, `s${String(i).padStart(5, "0")}.png`);
-        fs.writeFileSync(files[i], Buffer.from(value.data, "base64"));
-      }
-    })
-  );
-  stats.shot = ms(t); stats.shots = sheets;
-  if (process.env.DBG) console.log(await pages[0].page.evaluate(`[...document.body.querySelectorAll("*")].filter(e=>e.tagName!="STYLE").filter(e=>e.tagName!="SCRIPT").slice(0,30).map(e=>e.tagName+"#"+e.id+" "+getComputedStyle(e).backgroundColor+" "+(e.getAttribute("style")||"").slice(0,150)).join("\\n")`));
-  if (!o.browser) await browser.close({ silent: true });
-  await server.closeServer(true);
-  return { frames, perSheet, y, h, sheets, stats: { ...stats, distinct: frames.length, y, h, perSheet } };
-};
-
-export async function fastExport(o: {
-  props: any; sourcePath: string; serveUrl: string; outputLocation: string;
-  browserExecutable?: string; pages?: number; browser?: any;
-}) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openshorts-fast-"));
-  const T: Record<string, any> = {};
-  const t0 = performance.now();
-  try {
-    const inputProps = { ...o.props, overlayOnly: true };
-    const browser: any = o.browser ?? (await openBrowser("chrome", { browserExecutable: o.browserExecutable }));
-    T.open = ms(t0);
-    const composition = await selectComposition({ serveUrl: o.serveUrl, id: "ShortVideo", inputProps, puppeteerInstance: browser });
-    T.select = ms(t0);
-    const { frames, perSheet, y, h, sheets, stats } = await renderOverlayPictures({
-      composition, inputProps, serveUrl: o.serveUrl, tmp, pages: o.pages ?? 2, browser,
+  ffmpeg(args: string[]): ChildProcess {
+    if (this.closed) throw new Error("export already stopped");
+    const proc = RenderInternals.callFf({
+      bin: "ffmpeg",
+      args: ["-hide_banner", "-v", "error", ...args],
+      indent: false,
+      logLevel: "error",
+      binariesDirectory: null,
+      cancelSignal: undefined,
+      options: { buffer: false }, // we read the output as it comes
     });
-    if (!o.browser) void browser.close({ silent: true });
-    T.overlay = ms(t0); T.stats = stats;
-    const fps = composition.fps, total = composition.durationInFrames;
-    const { inputs, graph, ranges } = footageGraph(o.props, o.sourcePath, tmp);
-    graph.push(
-      // Sheets back to one strip per distinct picture, each timed to its frame.
-      `[${ranges.length}:v]${perSheet > 1 ? `untile=1x${perSheet},` : ""}scale=out_color_matrix=bt709:out_range=tv,format=yuva420p,` +
-        `settb=1/${fps},setpts='${ptsExpr(frames)}'[ov]`,
-      `[base]settb=1/${fps}[bs]`,
-      `[bs][ov]overlay=0:${y}:eof_action=repeat:format=yuv420,format=yuv420p[vout]`
-    );
-    fs.writeFileSync(path.join(tmp, "g.txt"), graph.join(";\n"));
-    const args = [
-      "-y", "-v", "error", ...inputs, "-framerate", String(fps), "-start_number", "0", "-i", path.join(tmp, "s%05d.png"),
-      "-filter_complex_script", path.join(tmp, "g.txt"), "-map", "[vout]", "-map", "[aud]",
-      "-r", String(fps), "-frames:v", String(total),
-      "-c:v", "libx264", "-preset", process.env.RENDER_X264_PRESET || "faster", "-crf", process.env.FAST_CRF || "22",
-      "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
-      "-c:a", "aac", "-b:a", "320k", "-movflags", "+faststart", o.outputLocation,
-    ];
-    await new Promise<void>((res, rej) => {
-      const p = spawn(FFMPEG, args, { stdio: ["ignore", "inherit", "inherit"] });
-      p.on("exit", (c) => (c === 0 ? res() : rej(new Error(`ffmpeg exited ${c}`))));
-    });
-    T.total = ms(t0); T.ffmpeg = T.total - T.overlay;
-    return T;
-  } finally {
-    if (!process.env.KEEP) fs.rmSync(tmp, { recursive: true, force: true });
-    else console.log("tmp", tmp);
+    proc.catch(() => {}); // failures are reported by finished()
+    this.procs.add(proc);
+    proc.once("close", () => this.procs.delete(proc));
+    proc.stdin?.on("error", () => {}); // reported through the exit code
+    return proc;
+  }
+
+  async close() {
+    this.closed = true;
+    for (const p of this.procs) p.kill("SIGKILL");
+    await Promise.allSettled(this.closers.map(async (c) => c()));
   }
 }
+
+/** Resolves when ffmpeg succeeds, rejects with its own words when it doesn't. */
+const finished = (proc: ChildProcess): Promise<void> => {
+  let err = "";
+  proc.stderr?.on("data", (d) => (err = (err + d).slice(-2000)));
+  const done = new Promise<void>((resolve, reject) => {
+    proc.once("error", reject);
+    proc.once("close", (code) =>
+      code === 0 ? resolve() : reject(new Error(`ffmpeg exited ${code}: ${err.trim()}`))
+    );
+  });
+  done.catch(() => {}); // may fail before anyone awaits it
+  return done;
+};
+
+/** Cuts a stream into pieces of `size` bytes. Each piece reuses one buffer. */
+async function* pieces(stream: Readable, size: number): AsyncGenerator<Buffer> {
+  const buf = Buffer.allocUnsafe(size);
+  let have = 0;
+  for await (const chunk of stream as AsyncIterable<Buffer>) {
+    let from = 0;
+    while (from < chunk.length) {
+      const n = Math.min(size - have, chunk.length - from);
+      chunk.copy(buf, have, from, from + n);
+      have += n;
+      from += n;
+      if (have === size) {
+        yield buf;
+        have = 0;
+      }
+    }
+  }
+}
+
+/** Reads the source's facts and turns away anything the browser treats specially. */
+export const checkSource = (probe: any): string | null => {
+  const v = probe.streams?.find((s: any) => s.codec_type === "video");
+  const a = probe.streams?.find((s: any) => s.codec_type === "audio");
+  if (!v || !a) return "source without picture or sound";
+  if (v.pix_fmt !== "yuv420p") return `pixel format ${v.pix_fmt}`;
+  if (v.color_range && !["tv", "unknown"].includes(v.color_range)) return "full-range source";
+  for (const k of ["color_space", "color_transfer", "color_primaries"]) {
+    if (v[k] && !["bt709", "unknown"].includes(v[k])) return `${k} ${v[k]}`;
+  }
+  if (v.sample_aspect_ratio && !["1:1", "0:1", "N/A"].includes(v.sample_aspect_ratio)) return "stretched pixels";
+  if (v.side_data_list?.some((s: any) => s.rotation)) return "rotated source";
+  if (v.field_order && !["progressive", "unknown"].includes(v.field_order)) return "interlaced source";
+  const fps = ratio(v.r_frame_rate);
+  // The frame number <-> time sums below need evenly spaced frames.
+  if (!(fps > 0) || Math.abs(ratio(v.avg_frame_rate) - fps) > fps * 1e-3) return "uneven frame rate";
+  if (Math.abs(Number(v.start_time ?? 0)) > 0.25 / fps) return "picture starts late";
+  if (Math.abs(Number(a.start_time ?? 0)) > 0.03) return "sound starts late";
+  if (!(Number(v.nb_frames) > 0)) return "unknown length";
+  return null;
+};
+
+const ratio = (r: string): number => {
+  const [n, d] = String(r).split("/").map(Number);
+  return n / (d || 1);
+};
+
+const readSource = async (file: string): Promise<Source> => {
+  const { stdout } = await RenderInternals.callFf({
+    bin: "ffprobe",
+    args: ["-v", "error", "-show_streams", "-of", "json", file],
+    indent: false,
+    logLevel: "error",
+    binariesDirectory: null,
+    cancelSignal: undefined,
+  });
+  const probe = JSON.parse(stdout);
+  const problem = checkSource(probe);
+  if (problem) throw new Error(problem);
+  const v = probe.streams.find((s: any) => s.codec_type === "video");
+  return {
+    path: file,
+    width: v.width,
+    height: v.height,
+    fps: ratio(v.r_frame_rate),
+    frames: Number(v.nb_frames),
+  };
+};
+
+// ---------------------------------------------------------------- footage
+
+/** Limited-range BT.709 in; the full-range BT.601 the normal export produces out. */
+const TO_JPEG_COLOURS =
+  "in_color_matrix=bt709:in_range=tv:out_color_matrix=bt601:out_range=pc";
+const even = (n: number) => 2 * Math.round(n / 2);
+
+/** Source frames from `first` on, through a filter chain, as raw pictures. */
+const decode = (res: Resources, src: Source, first: number, filters: string, w: number, h: number) => {
+  // Half a frame early so rounding can't skip the frame we want.
+  const from = Math.max(0, (first - 0.5) / src.fps);
+  const proc = res.ffmpeg([
+    "-ss", from.toFixed(6), "-i", src.path, "-map", "0:v:0", "-an",
+    "-vf", filters, "-fps_mode", "passthrough",
+    "-c:v", "rawvideo", "-pix_fmt", "yuvj420p", "-f", "image2pipe", "-",
+  ]);
+  const done = finished(proc);
+  const it = pieces(proc.stdout!, frameBytes(w, h));
+  let at = first - 1;
+  let current: Buffer | null = null;
+  return {
+    /** The picture of source frame `index` (indexes only ever go up). */
+    async frame(index: number): Promise<Buffer> {
+      while (at < index) {
+        const { value, done: ended } = await it.next();
+        if (ended) {
+          await done;
+          throw new Error(`source ended at frame ${at}, needed ${index}`);
+        }
+        current = value;
+        at++;
+      }
+      return current!;
+    },
+    stop: () => void proc.kill("SIGKILL"),
+  };
+};
+
+type Painter = { paint: (out: Buffer, f: number) => Promise<void>; stop: () => void };
+type Box = NonNullable<PlanClip["background"]>;
+
+/** Draws one panel of a clip: a (moving) window onto the enlarged video. */
+const panelPainter = (
+  res: Resources, src: Source, panel: Panel, background: Box | null, sourceFrame: (f: number) => number, W: number, H: number
+): Painter => {
+  const w = even(panel.width), h = even(panel.height);
+  const left = even(panel.left), top = even(panel.top);
+  const still = panel.x.every((v) => v === panel.x[0]) && panel.y.every((v) => v === panel.y[0]);
+  // Enlarge only the part of the source this panel ever shows.
+  const sx = panel.videoW / src.width, sy = panel.videoH / src.height;
+  const x0 = Math.min(...panel.x), x1 = Math.max(...panel.x) + w;
+  const y0 = Math.min(...panel.y), y1 = Math.max(...panel.y) + h;
+  const cx = Math.max(0, 2 * Math.floor(x0 / sx / 2) - 2), cy = Math.max(0, 2 * Math.floor(y0 / sy / 2) - 2);
+  const cw = Math.min(src.width - cx, 2 * Math.ceil((x1 / sx - cx) / 2) + 2);
+  const ch = Math.min(src.height - cy, 2 * Math.ceil((y1 / sy - cy) / 2) + 2);
+  const bw = Math.max(w, even(cw * sx)), bh = Math.max(h, even(ch * sy));
+  const dec = decode(
+    res, src, sourceFrame(0),
+    `crop=${cw}:${ch}:${cx}:${cy},scale=${bw}:${bh}:flags=bilinear:${TO_JPEG_COLOURS}`, bw, bh
+  );
+  const at = (v: number, max: number) => {
+    const c = Math.min(max, Math.max(0, v));
+    // A still shot stays sharpest on whole pixels; a moving one needs the
+    // fractions or a slow pan visibly steps.
+    return still ? Math.round(c) : c;
+  };
+  // The backdrop is made from the panel's own picture: no second decoder.
+  const backdrop = background && blurredBackdrop(W, H, background, bw, bh, top, top + h);
+  return {
+    stop: dec.stop,
+    async paint(out, f) {
+      const pic = await dec.frame(sourceFrame(f));
+      backdrop?.(out, pic);
+      const i = Math.min(f, panel.x.length - 1);
+      pasteWindow(
+        out, W, H, left, top, w, h, pic, bw, bh,
+        at(panel.x[i] - cx * sx, bw - w), at(panel.y[i] - cy * sy, bh - h)
+      );
+    },
+  };
+};
+
+const clipPainters = (res: Resources, src: Source, clip: PlanClip, fps: number, W: number, H: number): Painter[] => {
+  // The browser shows the last source frame at or before each output frame's time.
+  const sourceFrame = (f: number) =>
+    Math.min(src.frames - 1, Math.floor(((clip.trimBefore + f) / fps) * src.fps + 0.01));
+  return clip.panels.map((p) => panelPainter(res, src, p, clip.background, sourceFrame, W, H));
+};
+
+/** The clips' own sound, cut to the sample and joined, as a WAV file. */
+const writeAudio = async (res: Resources, src: Source, plan: Plan, fps: number, file: string) => {
+  const from = Math.min(...plan.clips.map((c) => c.trimBefore)) / fps;
+  const to = Math.max(...plan.clips.map((c) => c.trimBefore + c.frames)) / fps;
+  if (to - from > MAX_SOURCE_SPAN_SEC) throw new Error("source too long");
+  const raw = `${file}.src.wav`;
+  await finished(res.ffmpeg([
+    "-y", "-i", src.path, "-map", "0:a:0", "-vn", "-af",
+    `aresample=${SAMPLE_RATE}:async=1:first_pts=0,atrim=start=${from.toFixed(6)}:end=${to.toFixed(6)},asetpts=PTS-STARTPTS`,
+    "-ac", "2", "-ar", String(SAMPLE_RATE), "-c:a", "pcm_s16le", "-bitexact", raw,
+  ]));
+  const wav = await fs.promises.readFile(raw);
+  const pcm = wav.subarray(wav.indexOf("data") + 8);
+  const samplesAt = (frames: number) => Math.round((frames / fps) * SAMPLE_RATE);
+  const total = plan.clips.reduce((n, c) => n + c.frames, 0);
+  const out = Buffer.alloc(44 + samplesAt(total) * 4);
+  let frame = 0;
+  for (const c of plan.clips) {
+    const start = samplesAt(frame);
+    const src0 = samplesAt(c.trimBefore) - Math.round(from * SAMPLE_RATE);
+    pcm.copy(out, 44 + start * 4, src0 * 4, (src0 + samplesAt(frame + c.frames) - start) * 4);
+    frame += c.frames;
+  }
+  if (plan.volume !== 1) {
+    for (let i = 44; i < out.length; i += 2) {
+      out.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(out.readInt16LE(i) * plan.volume))), i);
+    }
+  }
+  out.write("RIFF", 0);
+  out.writeUInt32LE(out.length - 8, 4);
+  out.write("WAVEfmt ", 8);
+  out.writeUInt32LE(16, 16);
+  out.writeUInt16LE(1, 20); // PCM
+  out.writeUInt16LE(2, 22); // stereo
+  out.writeUInt32LE(SAMPLE_RATE, 24);
+  out.writeUInt32LE(SAMPLE_RATE * 4, 28);
+  out.writeUInt16LE(4, 32);
+  out.writeUInt16LE(16, 34);
+  out.write("data", 36);
+  out.writeUInt32LE(out.length - 44, 40);
+  await fs.promises.writeFile(file, out);
+};
+
+// ------------------------------------------------------------------- text
+
+// The functions below run inside the browser page.
+declare const window: any;
+declare const document: any;
+declare const BroadcastChannel: any;
+
+const mount = (id: string, props: string, frames: number, fps: number, width: number, height: number) => {
+  window.remotion_setBundleMode({
+    type: "composition",
+    compositionName: id,
+    serializedResolvedPropsWithSchema: props,
+    compositionDurationInFrames: frames,
+    compositionFps: fps,
+    compositionHeight: height,
+    compositionWidth: width,
+    compositionDefaultCodec: null,
+    compositionDefaultOutName: null,
+    compositionDefaultVideoImageFormat: null,
+    compositionDefaultPixelFormat: null,
+    compositionDefaultProResProfile: null,
+    compositionDefaultSampleRate: null,
+  });
+};
+
+/** Shows frame `f` of the composition and waits until it is fully drawn. */
+const show = async (f: number, id: string) => {
+  const ready = async () => {
+    do {
+      await new Promise<void>((r) => {
+        const c = new MessageChannel();
+        c.port1.onmessage = () => r();
+        c.port2.postMessage(0);
+      });
+      if (window.remotion_cancelledError) throw new Error(window.remotion_cancelledError);
+    } while (window.remotion_renderReady !== true);
+  };
+  await ready();
+  window.remotion_setFrame(f, id, 1);
+  await ready();
+  await document.fonts.ready;
+};
+
+/**
+ * Looks at the sheet on screen: at which output frames is the text different from
+ * the frame before, and which strip of the canvas does it touch? All text is
+ * inline-styled HTML, so equal HTML = equal picture.
+ */
+const inspect = () => {
+  const frames: number[] = [];
+  let top = 1e9;
+  let bottom = -1e9;
+  let blends = false;
+  for (const tile of document.querySelectorAll("[data-frame]")) {
+    const html: string = tile.innerHTML;
+    if (html === window.lastHtml) continue;
+    window.lastHtml = html;
+    frames.push(Number(tile.dataset.frame));
+    blends ||= /mix-blend-mode|backdrop-filter|<canvas|<video/.test(html);
+    // Shadows, glows and outlines paint outside the letters' boxes.
+    let pad = 24;
+    for (const m of html.matchAll(/(?:shadow|filter|stroke)[^;]*;/g)) {
+      for (const n of m[0].matchAll(/([\d.]+)px/g)) pad = Math.max(pad, 3 * parseFloat(n[1]));
+    }
+    const origin = tile.getBoundingClientRect().top;
+    for (const el of tile.querySelectorAll("*")) {
+      if (el.tagName === "STYLE") continue;
+      const css = window.getComputedStyle(el);
+      const paints =
+        [...el.childNodes].some((n: any) => n.nodeType === 3 && n.textContent.trim()) ||
+        !/^(transparent|rgba\(.*, 0\))$/.test(css.backgroundColor) ||
+        css.backgroundImage !== "none" ||
+        css.borderStyle !== "none" ||
+        /^(img|svg)$/i.test(el.tagName);
+      if (!paints) continue;
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) continue;
+      top = Math.min(top, r.top - origin - pad);
+      bottom = Math.max(bottom, r.bottom - origin + pad);
+    }
+  }
+  return { frames, top, bottom, blends };
+};
+
+interface TextPictures {
+  /** Output frames at which the text changes. */
+  frames: number[];
+  top: number;
+  height: number;
+  /** Picture number i (they are asked for in order). */
+  picture: (i: number) => Promise<TextPicture>;
+}
+
+/** Finds the distinct pictures of the text and photographs them, many at a time. */
+const drawText = async (
+  res: Resources, browser: any, o: FastExportOptions, props: any, total: number, onLook: (fraction: number) => void
+): Promise<TextPictures> => {
+  const { width, height, fps } = o.props;
+  const server = await RenderInternals.prepareServer({
+    webpackConfigOrServeUrl: o.serveUrl,
+    port: null,
+    remotionRoot: path.dirname(o.serveUrl),
+    offthreadVideoThreads: 1,
+    logLevel: "error",
+    indent: false,
+    offthreadVideoCacheSizeInBytes: null,
+    binariesDirectory: null,
+    forceIPv4: false,
+    sampleRate: SAMPLE_RATE,
+  });
+  res.add(() => server.closeServer(true));
+
+  const open = async (page: any, sheet: { frames?: number[]; perSheet: number; top: number; height: number }) => {
+    await page.goto({ url: `http://localhost:${server.offthreadPort}`, timeout: 30000, options: {} });
+    await page.evaluate(mount, "OverlaySheet", JSON.stringify({ ...props, sheet }), total, fps, width, height);
+  };
+  // Pass 1, no screenshots: when does the text change, and where is it? Many
+  // frames at a time, because each new sheet costs a browser repaint.
+  const LOOK = 30;
+  const pages = await Promise.all(
+    Array.from({ length: o.pages }, async (_, i) => {
+      const page = await browser.newPage({
+        context: () => null, logLevel: "error", indent: false, pageIndex: i, onBrowserLog: null, onLog: () => {},
+      });
+      await page.setViewport({ width, height, deviceScaleFactor: 1 });
+      // tsx (npm run dev) wraps functions in a helper the page doesn't have.
+      await page.evaluateOnNewDocument("window.__name = (f) => f");
+      await page.evaluateOnNewDocument(
+        (input: string) => {
+          Object.assign(window, {
+            remotion_puppeteerTimeout: 30000,
+            remotion_isMainTab: false,
+            remotion_mediaCacheSizeInBytes: null,
+            remotion_initialMemoryAvailable: 1e9,
+            remotion_sampleRate: 48000,
+            remotion_inputProps: input,
+            remotion_initialFrame: 0,
+            remotion_attempt: 1,
+            remotion_proxyPort: 0,
+            remotion_audioEnabled: false,
+            remotion_videoEnabled: true,
+            remotion_logLevel: "error",
+            remotion_broadcastChannel: new BroadcastChannel("remotion-video-frame-extraction"),
+            process: { env: { NODE_ENV: "production" } },
+          });
+        },
+        JSON.stringify(props)
+      );
+      await open(page, { perSheet: LOOK, top: 0, height });
+      const client = page._client();
+      await client.send("Target.activateTarget", { targetId: page.target()._targetId });
+      return { page, client };
+    })
+  );
+
+  const looks = Math.ceil(total / LOOK);
+  const share = Math.ceil(looks / pages.length);
+  let looked = 0;
+  const found = (
+    await Promise.all(
+      pages.map(async ({ page }, w) => {
+        const parts: Array<ReturnType<typeof inspect>> = [];
+        for (let i = w * share; i < Math.min(looks, (w + 1) * share); i++) {
+          await page.evaluate(show, i, "OverlaySheet");
+          parts.push(await page.evaluate(inspect));
+          onLook(++looked / looks);
+        }
+        return parts;
+      })
+    )
+  ).flat();
+  if (found.some((q) => q.blends)) throw new Error("text that blends with the footage");
+  const frames = found.flatMap((q) => q.frames);
+  const top = Math.min(height - 2, Math.max(0, 2 * Math.floor(Math.min(...found.map((q) => q.top)) / 2)));
+  const bottom = Math.min(height, 2 * Math.ceil(Math.max(...found.map((q) => q.bottom)) / 2));
+  const strip = Math.max(2, bottom - top);
+
+  // Pass 2: photograph the strips, as many as fit the canvas per screenshot.
+  const perSheet = Math.max(1, Math.floor(height / strip));
+  const sheets = Math.ceil(frames.length / perSheet);
+  const sheetH = perSheet * strip;
+  const shots: Array<{ promise: Promise<Buffer>; resolve: (b: Buffer) => void }> = Array.from({ length: sheets }, () => {
+    let resolve!: (b: Buffer) => void;
+    return { promise: new Promise<Buffer>((r) => (resolve = r)), resolve };
+  });
+  // Unpacks the PNGs in order as they arrive.
+  const unpack = res.ffmpeg([
+    "-f", "image2pipe", "-framerate", "1", "-c:v", "png", "-i", "-",
+    "-c:v", "rawvideo", "-pix_fmt", "rgba", "-fps_mode", "passthrough", "-f", "image2pipe", "-",
+  ]);
+  const unpacked = finished(unpack);
+  let next = 0;
+  // How far ahead of the footage the photos may run, to bound memory.
+  let used = 0;
+  let wake: Array<() => void> = [];
+  const AHEAD = 24;
+  const shoot = async ({ page, client }: { page: any; client: any }) => {
+    await open(page, { frames, perSheet, top, height: strip });
+    await page.evaluate("document.body.style.background = 'transparent'");
+    await client.send("Emulation.setDefaultBackgroundColorOverride", { color: { r: 0, g: 0, b: 0, a: 0 } });
+    while (next < sheets) {
+      const i = next++;
+      while (i > used + AHEAD) await new Promise<void>((r) => wake.push(r));
+      await page.evaluate(show, i, "OverlaySheet");
+      const { value } = await client.send("Page.captureScreenshot", {
+        format: "png",
+        captureBeyondViewport: false,
+        optimizeForSpeed: true,
+        fromSurface: true,
+        clip: { x: 0, y: 0, width, height: sheetH, scale: 1 },
+      });
+      shots[i].resolve(Buffer.from(value.data, "base64"));
+    }
+  };
+  const shooting = Promise.all(pages.map(shoot));
+  const feeding = (async () => {
+    for (const s of shots) {
+      const png = await s.promise;
+      if (!unpack.stdin!.write(png)) await new Promise((r) => unpack.stdin!.once("drain", r));
+    }
+    unpack.stdin!.end();
+  })();
+  const failed = Promise.all([shooting, feeding, unpacked]).then(() => new Promise<never>(() => {}));
+  failed.catch(() => {});
+
+  const it = pieces(unpack.stdout!, width * sheetH * 4);
+  let sheet = -1;
+  let rgba: Buffer;
+  return {
+    frames,
+    top,
+    height: strip,
+    async picture(i) {
+      const want = Math.floor(i / perSheet);
+      while (sheet < want) {
+        const r = await Promise.race([it.next(), failed]);
+        if (r.done) throw new Error("text pictures ended early");
+        rgba = r.value;
+        used = ++sheet;
+        wake.forEach((w) => w());
+        wake = [];
+      }
+      const y = (i % perSheet) * strip;
+      const pic = textPicture(rgba.subarray(y * width * 4, (y + strip) * width * 4), width, strip);
+      // Ink on the edge of the strip means the strip was cut too tight.
+      if ((pic.inkOnTop && top > 0) || (pic.inkOnBottom && top + strip < height)) {
+        throw new Error("text reaches outside its measured strip");
+      }
+      return pic;
+    },
+  };
+};
+
+// ----------------------------------------------------------------- export
+
+/** Writes the finished MP4, or throws; then nothing usable is left behind. */
+export async function fastExport(o: FastExportOptions): Promise<void> {
+  const res = new Resources();
+  const audioFile = `${o.outputLocation}.fast.wav`;
+  let lastMove = Date.now();
+  let watchdog: NodeJS.Timeout | undefined;
+  const stalled = new Promise<never>((_, reject) => {
+    watchdog = setInterval(() => {
+      if (Date.now() - lastMove > STALL_MS) reject(new Error("no progress for a minute"));
+    }, 1000);
+  });
+  const move = (fraction: number) => {
+    lastMove = Date.now();
+    o.onProgress(fraction);
+  };
+  try {
+    await Promise.race([run(res, o, audioFile, move), stalled]);
+  } catch (err) {
+    await res.close();
+    fs.rmSync(o.outputLocation, { force: true });
+    throw err;
+  } finally {
+    clearInterval(watchdog);
+    await res.close();
+    fs.rmSync(audioFile, { force: true });
+    fs.rmSync(`${audioFile}.src.wav`, { force: true });
+  }
+}
+
+const run = async (res: Resources, o: FastExportOptions, audioFile: string, move: (fraction: number) => void) => {
+  const t0 = Date.now();
+  const { width: W, height: H, fps } = o.props;
+  const src = await readSource(o.sourcePath);
+  const wanted = o.props.framing.source;
+  if (Math.abs(src.width / src.height / (wanted.width / wanted.height) - 1) > 0.005) {
+    throw new Error("source has another shape than the project says");
+  }
+  if (Math.abs(src.fps / wanted.fps - 1) > 1e-3) throw new Error("source has another frame rate than the project says");
+
+  const browser: any = await openBrowser("chrome", {
+    browserExecutable: o.browserExecutable,
+    chromiumOptions: o.gl ? { gl: o.gl } : undefined,
+  });
+  res.add(() => browser.close({ silent: true }));
+  const composition = await selectComposition({
+    serveUrl: o.serveUrl,
+    id: "OverlaySheet",
+    inputProps: o.props,
+    puppeteerInstance: browser,
+  });
+  const { plan, ...props } = composition.props as { plan: Plan };
+  if (plan.unsupported) throw new Error(plan.unsupported);
+  const total = composition.durationInFrames;
+  for (const p of plan.clips.flatMap((c) => c.panels)) {
+    if (p.width < 2 || p.height < 2) throw new Error("tiny panel");
+  }
+
+  // Finding the text pictures is roughly the first tenth of the work.
+  const audio = writeAudio(res, src, plan, fps, audioFile);
+  audio.catch(() => {});
+  const text = await drawText(res, browser, o, props, total, (x) => move(x * 0.1));
+  await audio;
+  const t1 = Date.now();
+
+  const encoder = res.ffmpeg([
+    "-y", "-f", "image2pipe", "-frame_size", String(frameBytes(W, H)), "-c:v", "rawvideo",
+    "-pixel_format", "yuvj420p", "-video_size", `${W}x${H}`, "-framerate", String(fps), "-i", "-",
+    "-i", audioFile, "-map", "0:v", "-map", "1:a",
+    // Same encoder settings and colour labels as the normal export.
+    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", o.x264Preset, "-crf", String(o.crf),
+    "-colorspace", "bt470bg", "-color_range", "pc", "-video_track_timescale", "90000",
+    "-c:a", "libfdk_aac", "-b:a", "320k", "-cutoff", "18000",
+    "-movflags", "+faststart", "-f", "mp4", o.outputLocation,
+  ]);
+  const encoded = finished(encoder);
+  const write = (b: Buffer) =>
+    new Promise<void>((resolve, reject) => encoder.stdin!.write(b, (e) => (e ? reject(e) : resolve())));
+
+  // Two buffers: one is being filled while the other is on its way to ffmpeg.
+  const canvases = [0, 1].map(() => Buffer.alloc(frameBytes(W, H)));
+  let writing: Promise<void> = Promise.resolve();
+  let frame = 0;
+  let shown = -1;
+  let picture: TextPicture | null = null;
+  // Start the next clip's decoders while this one plays: each takes a moment.
+  let upcoming: Painter[] | null = clipPainters(res, src, plan.clips[0], fps, W, H);
+  for (let c = 0; c < plan.clips.length; c++) {
+    const painters = upcoming!;
+    upcoming = c + 1 < plan.clips.length ? clipPainters(res, src, plan.clips[c + 1], fps, W, H) : null;
+    for (let f = 0; f < plan.clips[c].frames; f++, frame++) {
+      const out = canvases[frame % 2];
+      fillBlack(out, W, H);
+      for (const p of painters) await p.paint(out, f);
+      if (plan.dim[frame]) darken(out, W, H, plan.dim[frame]);
+      while (shown + 1 < text.frames.length && text.frames[shown + 1] <= frame) {
+        picture = await text.picture(++shown);
+      }
+      if (picture) addText(out, W, H, picture, text.top);
+      // If ffmpeg died, say why instead of "broken pipe".
+      await writing.catch(async (e) => {
+        await encoded;
+        throw e;
+      });
+      writing = write(out);
+      writing.catch(() => {});
+      move(0.1 + ((frame + 1) / total) * 0.9);
+    }
+    painters.forEach((p) => p.stop());
+  }
+  await writing.catch(() => {});
+  encoder.stdin!.end();
+  await encoded;
+  console.log(
+    `${LOG} ${total} frames, ${text.frames.length} distinct text pictures (${text.height}px strip): ` +
+      `prepare ${((t1 - t0) / 1000).toFixed(1)}s, draw+encode ${((Date.now() - t1) / 1000).toFixed(1)}s`
+  );
+};
