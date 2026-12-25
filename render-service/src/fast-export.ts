@@ -425,13 +425,12 @@ const show = async (f: number, id: string) => {
 
 /**
  * Looks at the sheet on screen: at which output frames is the text different from
- * the frame before, and which strip of the canvas does it touch? All text is
+ * the frame before, and which strips of the canvas does it touch? All text is
  * inline-styled HTML, so equal HTML = equal picture.
  */
 const inspect = () => {
   const frames: number[] = [];
-  let top = 1e9;
-  let bottom = -1e9;
+  const spans = new Set<string>(); // as text, because most repeat
   let blends = false;
   for (const tile of document.querySelectorAll("[data-frame]")) {
     const html: string = tile.innerHTML;
@@ -457,19 +456,34 @@ const inspect = () => {
       if (!paints) continue;
       const r = el.getBoundingClientRect();
       if (!r.width || !r.height) continue;
-      top = Math.min(top, r.top - origin - pad);
-      bottom = Math.max(bottom, r.bottom - origin + pad);
+      spans.add(`${Math.floor(r.top - origin - pad)} ${Math.ceil(r.bottom - origin + pad)}`);
     }
   }
-  return { frames, top, bottom, blends };
+  return { frames, spans: [...spans], blends };
 };
 
+/** Joins spans of rows that (nearly) touch, on even rows inside the canvas. */
+export const mergeSpans = (spans: Array<[number, number]>, height: number): Array<{ top: number; height: number }> => {
+  const bands: Array<[number, number]> = [];
+  for (const [from, to] of spans.sort((a, b) => a[0] - b[0])) {
+    const top = Math.max(0, 2 * Math.floor(from / 2)), bottom = Math.min(height, 2 * Math.ceil(to / 2));
+    const last = bands[bands.length - 1];
+    if (bottom <= top) continue;
+    if (last && top <= last[1] + 40) last[1] = Math.max(last[1], bottom);
+    else bands.push([top, bottom]);
+  }
+  return bands.map(([top, bottom]) => ({ top, height: bottom - top }));
+};
+
+interface TextBand {
+  top: number;
+  picture: TextPicture;
+}
 interface TextPictures {
   /** Output frames at which the text changes. */
   frames: number[];
-  top: number;
-  /** Picture number i (they are asked for in order). */
-  picture: (i: number) => Promise<TextPicture>;
+  /** Picture number i, in pieces (they are asked for in order). */
+  picture: (i: number) => Promise<TextBand[]>;
 }
 
 type DrawText = (from: number, to: number) => Promise<TextPictures>;
@@ -532,14 +546,14 @@ const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, pr
   };
 
   const draw = async ({ page, client }: Awaited<ReturnType<typeof openTab>>, from: number, to: number): Promise<TextPictures> => {
-    const sheet = (frames: number[], perSheet: number, top: number, h: number) =>
+    const sheet = (frames: number[], perSheet: number, bands: Array<{ top: number; height: number }>) =>
       page.evaluate(
-        mount, "OverlaySheet", JSON.stringify({ ...props, sheet: { frames, perSheet, top, height: h } }), total, fps, width, height
+        mount, "OverlaySheet", JSON.stringify({ ...props, sheet: { frames, perSheet, bands } }), total, fps, width, height
       );
     // Pass 1, no screenshots: when does the text change, and where is it? Many
     // frames at a time, because each new sheet costs a browser repaint.
     const all = Array.from({ length: to - from }, (_, i) => from + i);
-    await sheet(all, LOOK, 0, height);
+    await sheet(all, LOOK, [{ top: 0, height }]);
     await page.evaluate("window.lastHtml = null");
     const found: Array<ReturnType<typeof inspect>> = [];
     for (let i = 0; i * LOOK < all.length; i++) {
@@ -548,15 +562,15 @@ const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, pr
     }
     if (found.some((q) => q.blends)) throw new Error("text that blends with the footage");
     const frames = found.flatMap((q) => q.frames);
-    const top = Math.min(height - 2, Math.max(0, 2 * Math.floor(Math.min(...found.map((q) => q.top)) / 2)));
-    const bottom = Math.min(height, 2 * Math.ceil(Math.max(...found.map((q) => q.bottom)) / 2));
-    const strip = Math.max(2, bottom - top);
+    const bands = mergeSpans(found.flatMap((q) => q.spans.map((t) => t.split(" ").map(Number) as [number, number])), height);
+    if (!bands.length) return { frames: [], picture: async () => [] };
+    const strip = bands.reduce((n, b) => n + b.height, 0);
 
     // Pass 2: photograph the strips, as many as fit the canvas per screenshot.
     const perSheet = Math.max(1, Math.floor(height / strip));
     const sheetH = perSheet * strip;
     const pngs: Buffer[] = [];
-    await sheet(frames, perSheet, top, strip);
+    await sheet(frames, perSheet, bands);
     for (let i = 0; i * perSheet < frames.length; i++) {
       await page.evaluate(show, i, "OverlaySheet");
       const { value } = await client.send("Page.captureScreenshot", {
@@ -575,7 +589,6 @@ const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, pr
     let current: Buffer;
     return {
       frames,
-      top,
       async picture(i) {
         if (!rgba) {
           const unpack = res.ffmpeg([
@@ -594,13 +607,16 @@ const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, pr
           }
           current = r.value;
         }
-        const y = (i % perSheet) * strip;
-        const pic = textPicture(current.subarray(y * width * 4, (y + strip) * width * 4), width, strip);
-        // Ink on the edge of the strip means the strip was cut too tight.
-        if ((pic.inkOnTop && top > 0) || (pic.inkOnBottom && top + strip < height)) {
-          throw new Error("text reaches outside its measured strip");
-        }
-        return pic;
+        let y = (i % perSheet) * strip;
+        return bands.map(({ top, height: h }) => {
+          const picture = textPicture(current.subarray(y * width * 4, (y + h) * width * 4), width, h);
+          y += h;
+          // Ink on the edge of the strip means the strip was cut too tight.
+          if ((picture.inkOnTop && top > 0) || (picture.inkOnBottom && top + h < height)) {
+            throw new Error("text reaches outside its measured strip");
+          }
+          return { top, picture };
+        });
       },
     };
   };
@@ -745,7 +761,7 @@ const renderSlice = async (
   let writing: Promise<void> = Promise.resolve();
   let frame = from;
   let shown = -1;
-  let picture: TextPicture | null = null;
+  let picture: TextBand[] = [];
   for (const [i, { first, last }] of pieces.entries()) {
     const upcoming = painters(i + 1);
     for (let f = first; f < last; f++, frame++) {
@@ -757,11 +773,12 @@ const renderSlice = async (
         text = await nextText;
         nextText = frame + TEXT_FRAMES < to ? drawFrom(frame + TEXT_FRAMES) : null;
         shown = -1;
+        picture = [];
       }
       while (shown + 1 < text.frames.length && text.frames[shown + 1] <= frame) {
         picture = await text.picture(++shown);
       }
-      if (picture) addText(out, W, H, picture, text.top);
+      for (const p of picture) addText(out, W, H, p.picture, p.top);
       // If ffmpeg died, say why instead of "broken pipe".
       await writing.catch(async (e) => {
         await encoded;

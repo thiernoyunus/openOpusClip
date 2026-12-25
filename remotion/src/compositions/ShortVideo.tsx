@@ -119,9 +119,8 @@ export interface OverlaySheetProps extends ShortVideoProps {
     /** Output frames whose text to draw; absent = every frame. */
     frames?: number[];
     perSheet: number;
-    /** The strip of the canvas to show. */
-    top: number;
-    height: number;
+    /** The strips of the canvas to show, stacked. */
+    bands: Array<{ top: number; height: number }>;
   };
 }
 
@@ -137,30 +136,24 @@ export const OverlaySheet: React.FC<Record<string, unknown>> = (rawProps) => {
   const first = useCurrentFrame() * (sheet?.perSheet ?? 0);
   const { durationInFrames } = useVideoConfig();
   if (!sheet) return null;
+  const tileHeight = sheet.bands.reduce((n, b) => n + b.height, 0);
   const frames =
     sheet.frames ?? Array.from({ length: durationInFrames }, (_, i) => i);
   return (
     <>
       {frames.slice(first, first + sheet.perSheet).map((f, i) => (
-        <div
-          key={f}
-          data-frame={f}
-          style={{
-            position: "absolute",
-            left: 0,
-            top: i * sheet.height,
-            width,
-            height: sheet.height,
-            overflow: "hidden",
-          }}
-        >
-          <div style={{ position: "absolute", left: 0, top: -sheet.top, width, height }}>
-            <Freeze frame={f}>
-              <AbsoluteFill>
-                <TextLayers framing={framing} subtitles={subtitles} hook={hook} />
-              </AbsoluteFill>
-            </Freeze>
-          </div>
+        <div key={f} data-frame={f} style={{ position: "absolute", left: 0, top: i * tileHeight, width }}>
+          {sheet.bands.map((b) => (
+            <div key={b.top} style={{ position: "relative", width, height: b.height, overflow: "hidden" }}>
+              <div style={{ position: "absolute", left: 0, top: -b.top, width, height }}>
+                <Freeze frame={f}>
+                  <AbsoluteFill>
+                    <TextLayers framing={framing} subtitles={subtitles} hook={hook} />
+                  </AbsoluteFill>
+                </Freeze>
+              </div>
+            </div>
+          ))}
         </div>
       ))}
     </>
