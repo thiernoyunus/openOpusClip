@@ -16,6 +16,7 @@ import ProjectThumb from './components/ProjectThumb';
 import { getClipList, setClipList, addToClipList } from './lib/clipState';
 import { GEMINI_MODEL_STORAGE_KEY, getStoredGeminiModel } from './lib/geminiModels';
 import { encrypt, decrypt } from './lib/secretBox';
+import { postVideoJob } from './lib/postVideoJob';
 import { AI_SETTINGS_EVENT, aiHeaders, getAiProvider, hasAiKey } from './lib/aiSettings';
 import { getApiUrl } from './config';
 import { captureError, track, trackPageview } from './analytics';
@@ -809,6 +810,7 @@ function App() {
 
   const startProcessJob = async (data, { makeActive = true } = {}) => {
     let body;
+    let fields;
     const authHeaders = { ...aiHeaders(), 'X-Gemini-Key': apiKey, 'X-Gemini-Model': geminiModel };
     const headers = { ...authHeaders };
     // Soniox is bring-your-own key: only sent when that engine is selected.
@@ -834,22 +836,18 @@ function App() {
       headers['Content-Type'] = 'application/json';
       body = JSON.stringify({ url: data.payload, acknowledged: !!data.acknowledged, whisper_model: data.whisperModel, transcription_engine: data.transcriptionEngine, ...clip });
     } else {
-      const formData = new FormData();
-      formData.append('file', data.payload);
-      formData.append('acknowledged', data.acknowledged ? 'true' : 'false');
-      formData.append('whisper_model', data.whisperModel);
-      formData.append('transcription_engine', data.transcriptionEngine || 'whisper');
-      Object.entries(clip).forEach(([k, v]) => formData.append(k, String(v)));
-      body = formData;
+      fields = {
+        acknowledged: !!data.acknowledged,
+        whisper_model: data.whisperModel,
+        transcription_engine: data.transcriptionEngine || 'whisper',
+        ...clip,
+      };
     }
 
-    const res = await fetch(getApiUrl('/api/process'), {
-      method: 'POST',
-      // For file uploads the browser sets Content-Type (multipart boundary), so
-      // only forward the auth headers — including X-Soniox-Key when present.
-      headers: data.type === 'url' ? headers : { ...authHeaders, ...(headers['X-Soniox-Key'] ? { 'X-Soniox-Key': headers['X-Soniox-Key'] } : {}) },
-      body
-    });
+    const processUrl = getApiUrl('/api/process');
+    const res = data.type === 'url'
+      ? await fetch(processUrl, { method: 'POST', headers, body })
+      : await postVideoJob(processUrl, data.payload, fields, headers);
 
     if (!res.ok) throw new Error(await res.text());
     const resData = await res.json();
