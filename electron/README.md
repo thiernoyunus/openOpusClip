@@ -113,8 +113,14 @@ list replaces the one in `electron-builder.js` rather than merging with it, so
 npx electron-builder --mac dmg zip --arm64
 ```
 
-`npm run package` still makes a plain `.app` (arm64, no installer) for quick
-local testing.
+To try a change in the packaged app, use the quick build. It makes only the
+`.app` (arm64): no upload to Apple, no DMG, no ZIP. Never release it.
+
+```bash
+cd electron && npm run package:test
+```
+
+`npm run package` makes the same `.app` but notarizes it, which waits on Apple.
 
 ## Windows
 

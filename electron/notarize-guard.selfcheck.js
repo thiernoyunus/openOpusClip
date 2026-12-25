@@ -68,6 +68,10 @@ const run = async (context) => {
     null,
     'OPENSHORTS_SKIP_NOTARIZE did not bypass the guard'
   );
+  // Passing the guard is not enough: with credentials present electron-builder
+  // notarizes unless told `false`, which costs the wait the opt-out is for.
+  assert.strictEqual(optedOut.mac.notarize, false, 'the opt-out would still notarize');
+  assert.ok(!('notarize' in config.mac), 'a normal build must keep notarizing');
   delete process.env.OPENSHORTS_SKIP_NOTARIZE;
   console.log('  ok  OPENSHORTS_SKIP_NOTARIZE opt-out works');
 
