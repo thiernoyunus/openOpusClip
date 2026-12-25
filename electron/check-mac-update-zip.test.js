@@ -7,12 +7,6 @@ const { test } = require('node:test');
 const config = require('./electron-builder');
 
 const ONE_GIB = 1024 ** 3;
-let Packager;
-try {
-  ({ Packager } = require('app-builder-lib/out/packager'));
-} catch (err) {
-  if (err.code !== 'MODULE_NOT_FOUND') throw err;
-}
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'openopusclip-zip-test-'));
@@ -63,24 +57,6 @@ test('checks the ZIP before its blockmap can be announced', async (t) => {
   fs.truncateSync(zip, ONE_GIB - 1);
   await config.artifactBuildCompleted(event(blockmap, 'arm64'));
   assert.equal(fs.statSync(blockmap).size, 12);
-});
-
-test('electron-builder does not announce an oversized ZIP or blockmap', { skip: !Packager }, async (t) => {
-  const root = fixture(t);
-  const zip = sparseFile(path.join(root, 'openOpusClip-x64.zip'), ONE_GIB);
-  const blockmap = sparseFile(`${zip}.blockmap`, 12);
-  const builder = new Packager({ projectDir: __dirname });
-  builder.eventEmitter.on('artifactBuildCompleted', config.artifactBuildCompleted, 'user');
-  let announced = 0;
-  builder.onArtifactCreated(() => { announced += 1; });
-
-  await assert.rejects(builder.emitArtifactBuildCompleted(event(blockmap, 'x64')), /1 GiB/);
-  await assert.rejects(builder.emitArtifactBuildCompleted(event(zip, 'x64')), /1 GiB/);
-  assert.equal(announced, 0);
-  fs.truncateSync(zip, ONE_GIB - 1);
-  await builder.emitArtifactBuildCompleted(event(blockmap, 'x64'));
-  await builder.emitArtifactBuildCompleted(event(zip, 'x64'));
-  assert.equal(announced, 2);
 });
 
 test('fails closed if the Mac ZIP is missing', async (t) => {

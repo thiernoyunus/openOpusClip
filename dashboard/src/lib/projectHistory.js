@@ -131,7 +131,7 @@ const STAGES = [
 ];
 const STAGE_RE = /OPENSHORTS_STAGE:([a-z]+):(start|done)/i;
 const MODEL_RE = /OPENSHORTS_MODEL_DOWNLOAD:(start|done)/i;
-const DISK_FULL_RE = /^💾\s*(.+)$/u;
+const DISK_FULL_RE = /^💾\s*((?:Not enough free disk space|OpenShorts ran out of disk space|Saving this video needs).*)$/u;
 
 function scanLogs(logs) {
   const started = new Set();
@@ -223,8 +223,7 @@ export function stagesFromLogs(logs, status) {
   return rows;
 }
 
-// A plain-language reason when the job failed for a known cause (today: not
-// enough disk space for a model download), else null.
+// A plain-language reason when the job failed for a known cause, else null.
 // Only the error that actually stopped the job: walking back from the end,
 // a later failure with another code, or a switch to a backup engine after a
 // disk-space warning, means the warning isn't why the job stopped.
