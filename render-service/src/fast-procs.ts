@@ -10,6 +10,9 @@ export class Resources {
   private closers: Array<() => unknown> = [];
   closed = false;
 
+  /** `patience`: how long close() waits for things to end, in ms. */
+  constructor(private patience = 15_000) {}
+
   add(close: () => unknown) {
     if (this.closed) void Promise.resolve(close()).catch(() => {});
     else this.closers.push(close);
@@ -41,7 +44,11 @@ export class Resources {
     // ("exit", because "close" never comes while there is unread output.)
     const gone = [...this.procs].map((p) => new Promise((r) => p.once("exit", r)));
     for (const p of this.procs) p.kill("SIGKILL");
-    await Promise.allSettled([...gone, ...this.closers.map(async (c) => c())]);
+    const all = Promise.allSettled([...gone, ...this.closers.map(async (c) => c())]);
+    // Something that refuses to end must not keep the export waiting forever.
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([all, new Promise((r) => (timer = setTimeout(r, this.patience)))]);
+    clearTimeout(timer);
   }
 }
 

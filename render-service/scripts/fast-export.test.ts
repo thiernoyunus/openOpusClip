@@ -1,7 +1,8 @@
 // Run with: npm test
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkSource, whyNotFast } from "../src/fast-export.js";
+import { checkResult, checkSource, whyNotFast } from "../src/fast-export.js";
+import { Resources } from "../src/fast-procs.js";
 import { cutOut } from "../src/fast-slice.js";
 import { addText, blurredBackdrop, darken, fillBlack, frameBytes, pasteWindow, textPicture } from "../src/pixels.js";
 
@@ -135,4 +136,21 @@ test("the blurred backdrop keeps a flat colour flat", () => {
   blurredBackdrop(w, h, { left: -400, top: -400, width: 960, height: 960 }, w, h, 0, 0)(out, pic);
   assert.ok(Math.abs(out[80 * w + 80] - 70) <= 1, String(out[80 * w + 80]));
   assert.ok(Math.abs(out[w * h + 40 * 80 + 40] - 128) <= 1);
+});
+
+test("a finished file with missing frames or sound is not accepted", () => {
+  const video = { codec_type: "video", nb_frames: "600" }, audio = { codec_type: "audio", duration: "20.02" };
+  assert.equal(checkResult({ streams: [video, audio] }, 600, 30), null);
+  assert.match(checkResult({ streams: [{ ...video, nb_frames: "599" }, audio] }, 600, 30)!, /599 frames/);
+  assert.match(checkResult({ streams: [video, { ...audio, duration: "12" }] }, 600, 30)!, /sound/);
+  assert.match(checkResult({ streams: [video] }, 600, 30)!, /without/);
+});
+
+test("something that never stops does not hold up the export", async () => {
+  const res = new Resources(50);
+  let closed = false;
+  res.add(() => new Promise(() => {}));
+  res.add(() => (closed = true));
+  await res.close();
+  assert.ok(closed);
 });
