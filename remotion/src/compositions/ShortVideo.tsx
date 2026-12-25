@@ -14,12 +14,9 @@ import { TransitionOverlay } from "./TransitionOverlay";
 import { TransitionZoom } from "./TransitionZoom";
 import { remapCaptions } from "../lib/edl";
 
-/** Layers 4-6: everything drawn on top of the (darkened) picture. */
-const TextLayers: React.FC<Pick<ShortVideoProps, "framing" | "subtitles" | "hook">> = ({
-  framing,
-  subtitles,
-  hook,
-}) => {
+type TextProps = Pick<ShortVideoProps, "framing" | "subtitles" | "hook">;
+
+const CaptionLayer: React.FC<TextProps> = ({ framing, subtitles }) => {
   const { fps } = useVideoConfig();
 
   // Caption words are stored in ms relative to captionsOriginFrame. Remap them
@@ -30,22 +27,19 @@ const TextLayers: React.FC<Pick<ShortVideoProps, "framing" | "subtitles" | "hook
     () => (subtitles && framing ? remapCaptions(subtitles.captions, framing, fps) : null),
     [subtitles, framing, fps]
   );
-  const effectiveSubtitles =
-    subtitles && remapped ? { ...subtitles, captions: remapped } : subtitles;
-
-  return (
-    <>
-      {/* Layer 4: Animated subtitles */}
-      {effectiveSubtitles && <Subtitles config={effectiveSubtitles} />}
-
-      {/* Layer 5: Free-positioned text overlays */}
-      {framing && <TextOverlays framing={framing} />}
-
-      {/* Layer 6: Hook text overlay */}
-      {hook && <HookOverlay config={hook} />}
-    </>
-  );
+  if (!subtitles) return null;
+  return <Subtitles config={remapped ? { ...subtitles, captions: remapped } : subtitles} />;
 };
+
+/** Layers 4-6: everything drawn on top of the (darkened) picture, bottom first. */
+const TEXT_LAYERS: Array<React.FC<TextProps>> = [
+  // Layer 4: Animated subtitles
+  CaptionLayer,
+  // Layer 5: Free-positioned text overlays
+  ({ framing }) => (framing ? <TextOverlays framing={framing} /> : null),
+  // Layer 6: Hook text overlay
+  ({ hook }) => (hook ? <HookOverlay config={hook} /> : null),
+];
 
 /**
  * Main composition that layers all post-processing on top of the base video.
@@ -99,7 +93,9 @@ export const ShortVideo: React.FC<Record<string, unknown>> = (rawProps) => {
       {/* Layer 3: Transitions (fade in/out, smooth cuts) — darkens picture */}
       {framing && <TransitionOverlay framing={framing} />}
 
-      <TextLayers framing={framing} subtitles={subtitles} hook={hook} />
+      {TEXT_LAYERS.map((Layer, i) => (
+        <Layer key={i} framing={framing} subtitles={subtitles} hook={hook} />
+      ))}
 
       {/* Layer 7: Background music (legacy single-track field). normalizeFraming
           migrates this into `audio[]` on load, so in practice this is null
@@ -119,8 +115,11 @@ export interface OverlaySheetProps extends ShortVideoProps {
     /** Output frames whose text to draw; absent = every frame. */
     frames?: number[];
     perSheet: number;
-    /** The strips of the canvas to show, stacked. */
-    bands: Array<{ top: number; height: number }>;
+    /** The strip of the canvas to show. */
+    top: number;
+    height: number;
+    /** Index in TEXT_LAYERS; absent = all of them, each in its own element. */
+    layer?: number;
   };
 }
 
@@ -136,24 +135,34 @@ export const OverlaySheet: React.FC<Record<string, unknown>> = (rawProps) => {
   const first = useCurrentFrame() * (sheet?.perSheet ?? 0);
   const { durationInFrames } = useVideoConfig();
   if (!sheet) return null;
-  const tileHeight = sheet.bands.reduce((n, b) => n + b.height, 0);
   const frames =
     sheet.frames ?? Array.from({ length: durationInFrames }, (_, i) => i);
   return (
     <>
       {frames.slice(first, first + sheet.perSheet).map((f, i) => (
-        <div key={f} data-frame={f} style={{ position: "absolute", left: 0, top: i * tileHeight, width }}>
-          {sheet.bands.map((b) => (
-            <div key={b.top} style={{ position: "relative", width, height: b.height, overflow: "hidden" }}>
-              <div style={{ position: "absolute", left: 0, top: -b.top, width, height }}>
-                <Freeze frame={f}>
-                  <AbsoluteFill>
-                    <TextLayers framing={framing} subtitles={subtitles} hook={hook} />
+        <div
+          key={f}
+          data-frame={f}
+          style={{
+            position: "absolute",
+            left: 0,
+            top: i * sheet.height,
+            width,
+            height: sheet.height,
+            overflow: "hidden",
+          }}
+        >
+          <div style={{ position: "absolute", left: 0, top: -sheet.top, width, height }}>
+            <Freeze frame={f}>
+              {TEXT_LAYERS.map((Layer, l) =>
+                sheet.layer === undefined || sheet.layer === l ? (
+                  <AbsoluteFill key={l} data-layer={l}>
+                    <Layer framing={framing} subtitles={subtitles} hook={hook} />
                   </AbsoluteFill>
-                </Freeze>
-              </div>
-            </div>
-          ))}
+                ) : null
+              )}
+            </Freeze>
+          </div>
         </div>
       ))}
     </>

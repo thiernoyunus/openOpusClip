@@ -1,7 +1,7 @@
 // Run with: npm test
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkSource, mergeSpans, whyNotFast } from "../src/fast-export.js";
+import { checkSource, whyNotFast } from "../src/fast-export.js";
 import { addText, blurredBackdrop, darken, fillBlack, frameBytes, pasteWindow, textPicture } from "../src/pixels.js";
 
 const props = (over: object = {}, framing: object = {}) => ({
@@ -55,14 +55,6 @@ test("unusual sources are refused", () => {
     assert.ok(checkSource(probe(v)), JSON.stringify(v));
   }
   assert.ok(checkSource(probe({}, null)));
-});
-
-test("text strips are joined, kept even and inside the canvas", () => {
-  assert.deepEqual(mergeSpans([[1501, 1621], [-9, 101], [1550, 1700], [120, 151]], 1920), [
-    { top: 0, height: 152 },
-    { top: 1500, height: 200 },
-  ]);
-  assert.deepEqual(mergeSpans([[2000, 2100]], 1920), []);
 });
 
 const W = 16, H = 16;
