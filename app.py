@@ -710,6 +710,7 @@ async def lifespan(app: FastAPI):
             kill_job_process(running_id)
         _stop_whisper_worker()
         watchdog_task.cancel()
+        await _close_zernio_client()
 
 app = FastAPI(lifespan=lifespan)
 
@@ -3322,6 +3323,7 @@ async def upload_clip_asset(job_id: str, clip_index: int, file: UploadFile = Fil
 
 import httpx
 import ssl
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 
 # --- Zernio social integration (https://docs.zernio.com) ---
 ZERNIO_API = "https://zernio.com/api/v1"
@@ -3350,15 +3352,55 @@ def _reject_if_beyond_media_window(scheduled_date: Optional[str]):
         )
 
 
+# One client shared by all Zernio reads, so they skip the connection setup. Tied to the event
+# loop that made it: its sockets can't be used (or closed) from another one.
+_zernio_client: Optional[httpx.AsyncClient] = None
+_zernio_client_loop = None
+
+
+def _zernio_read_client() -> httpx.AsyncClient:
+    global _zernio_client, _zernio_client_loop
+    loop = asyncio.get_running_loop()
+    if _zernio_client is None or _zernio_client_loop is not loop:
+        _zernio_client = httpx.AsyncClient(
+            timeout=60.0,
+            limits=httpx.Limits(max_keepalive_connections=20, keepalive_expiry=60.0),
+            # Accept no cookies: requests with different API keys share this client.
+            cookies=CookieJar(DefaultCookiePolicy(allowed_domains=[])),
+        )
+        _zernio_client_loop = loop
+    return _zernio_client
+
+
+async def _close_zernio_client():
+    global _zernio_client, _zernio_client_loop
+    client, loop = _zernio_client, _zernio_client_loop
+    _zernio_client = _zernio_client_loop = None
+    if client is not None and loop is asyncio.get_running_loop():
+        await client.aclose()
+
+
 async def _zernio_request(method: str, path: str, api_key: str, params: dict = None, json_body: dict = None):
     """Forward a request to Zernio and return its JSON, mapping errors to HTTP errors."""
-    async with httpx.AsyncClient(timeout=60.0) as client:
-        resp = await client.request(
+    def send(client):
+        return client.request(
             method, f"{ZERNIO_API}{path}",
             headers=_zernio_headers(api_key),
             params={k: v for k, v in (params or {}).items() if v is not None},
             json=json_body,
         )
+
+    resp = None
+    if method == "GET":
+        try:
+            resp = await send(_zernio_read_client())
+        except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError):
+            pass  # most likely an idle connection dropped by the other side: retry once below
+    # Writes always get a fresh connection and are never retried, so a dropped idle
+    # connection can't leave us unsure whether a post was published.
+    if resp is None:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await send(client)
     if resp.status_code >= 400:
         print(f"❌ Zernio {method} {path} -> {resp.status_code}: {resp.text[:500]}")
         raise HTTPException(status_code=resp.status_code, detail=f"Zernio API error: {resp.text}")
