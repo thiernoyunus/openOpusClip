@@ -1,0 +1,59 @@
+import assert from 'node:assert/strict';
+import { afterEach, beforeEach, test } from 'node:test';
+import { postVideoJob } from './postVideoJob.js';
+
+const file = new File(['video'], 'clip.mp4');
+const realFetch = globalThis.fetch;
+let sent;
+
+const answer = (...statuses) => {
+  globalThis.fetch = async (_url, { headers, body }) => {
+    sent.push({ headers, body: Object.fromEntries(body) });
+    return new Response('{}', { status: statuses.shift() });
+  };
+};
+const run = () => postVideoJob('/api/process', file, { acknowledged: true }, { 'X-Gemini-Key': 'k' });
+
+beforeEach(() => { sent = []; });
+afterEach(() => {
+  globalThis.fetch = realFetch;
+  delete globalThis.openOpusFiles;
+});
+
+test('a browser uploads the file', async () => {
+  answer(200);
+  await run();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].body.file.name, 'clip.mp4');
+  assert.equal(sent[0].body.acknowledged, 'true');
+  assert.equal(sent[0].headers['X-Gemini-Key'], 'k');
+});
+
+test('the desktop app sends the token and no file', async () => {
+  globalThis.openOpusFiles = { handOver: async (f) => (f === file ? 'token' : null) };
+  answer(200);
+  await run();
+  assert.deepEqual(sent.map((s) => s.body), [{ local_file: 'token', acknowledged: 'true' }]);
+});
+
+test('a refused or failed hand-over uploads the file', async () => {
+  for (const handOver of [async () => null, async () => { throw new Error('no'); }]) {
+    globalThis.openOpusFiles = { handOver };
+    sent = [];
+    answer(200);
+    await run();
+    assert.equal(sent.length, 1);
+    assert.ok(sent[0].body.file);
+  }
+});
+
+test('a lost copy uploads the file, other errors are shown as they are', async () => {
+  globalThis.openOpusFiles = { handOver: async () => 'token' };
+  answer(410, 200);
+  assert.equal((await run()).status, 200);
+  assert.ok(sent[1].body.file);
+  sent = [];
+  answer(400);
+  assert.equal((await run()).status, 400);
+  assert.equal(sent.length, 1);
+});

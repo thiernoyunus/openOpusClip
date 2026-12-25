@@ -18,6 +18,7 @@ import {
 import ProjectThumb from './components/ProjectThumb';
 import { getApiUrl } from './config';
 import { getStoredGeminiModel } from './lib/geminiModels';
+import { postVideoJob } from './lib/postVideoJob';
 import { aiHeaders, hasAiKey } from './lib/aiSettings';
 import { DEFAULT_ENGINE, transcriptionValue, parseTranscriptionValue } from './lib/transcriptionModels';
 import TranscriptionPicker from './components/TranscriptionPicker';
@@ -245,42 +246,23 @@ export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGem
         headers['X-Soniox-Key'] = sonioxKey;
       }
 
-      let body;
-      if (mode === 'url') {
-        headers['Content-Type'] = 'application/json';
-        body = JSON.stringify({
-          url,
-          mode: 'trailer',
-          trailer_pace: pace,
-          smart_placement: smartPlacement,
-          acknowledged: true,
-          whisper_model: whisperModel,
-          transcription_engine: transcriptionEngine,
-          aspect_ratio: aspectRatio,
-        });
-      } else {
-        const formData = new FormData();
-        formData.append('file', file);
-        formData.append('mode', 'trailer');
-        formData.append('trailer_pace', pace);
-        formData.append('smart_placement', smartPlacement ? 'true' : 'false');
-        formData.append('acknowledged', 'true');
-        formData.append('whisper_model', whisperModel);
-        formData.append('transcription_engine', transcriptionEngine || 'whisper');
-        formData.append('aspect_ratio', aspectRatio);
-        body = formData;
-      }
-
-      const res = await fetch(getApiUrl('/api/process'), {
-        method: 'POST',
-        // For file uploads the browser sets Content-Type (multipart boundary),
-        // so only forward the auth headers — including X-Soniox-Key when present.
-        headers:
-          mode === 'url'
-            ? headers
-            : { ...authHeaders, ...(headers['X-Soniox-Key'] ? { 'X-Soniox-Key': headers['X-Soniox-Key'] } : {}) },
-        body,
-      });
+      const fields = {
+        mode: 'trailer',
+        trailer_pace: pace,
+        smart_placement: smartPlacement,
+        acknowledged: true,
+        whisper_model: whisperModel,
+        transcription_engine: transcriptionEngine || 'whisper',
+        aspect_ratio: aspectRatio,
+      };
+      const processUrl = getApiUrl('/api/process');
+      const res = mode === 'url'
+        ? await fetch(processUrl, {
+            method: 'POST',
+            headers: { ...headers, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url, ...fields }),
+          })
+        : await postVideoJob(processUrl, file, fields, headers);
 
       if (!res.ok) throw new Error(await res.text());
       const resData = await res.json();

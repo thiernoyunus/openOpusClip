@@ -5,6 +5,7 @@ import threading
 import json
 import shutil
 import glob
+import hmac
 import re
 import signal
 import time
@@ -16,8 +17,9 @@ from dotenv import load_dotenv
 from typing import Dict, Optional, List
 from urllib.parse import quote, unquote, urlparse
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, Header, BackgroundTasks
+from fastapi import FastAPI, UploadFile, File, Form, Body, HTTPException, Request, Header, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from s3_uploader import upload_job_artifacts, delete_job_files, upload_job_file
@@ -48,6 +50,10 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 # servers with plenty of RAM/cores; each job is a full main.py subprocess.
 MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "1"))
 MAX_FILE_SIZE_MB = 2048  # 2GB limit
+# Set by the desktop app at every launch; empty (= no path hand-over) elsewhere.
+# Popped so the job processes we start don't inherit it.
+LOCAL_FILE_SECRET = os.environ.pop("OPENSHORTS_LOCAL_FILE_SECRET", "")
+local_files: Dict[str, str] = {}  # one-time token -> our copy in UPLOAD_DIR
 # Output projects are kept until the user deletes them by default. Set
 # JOB_RETENTION_SECONDS > 0 to auto-purge finished projects older than that many
 # seconds (0 / unset = permanent). Raw uploads are transient inputs and still get
@@ -1057,10 +1063,10 @@ def _keep_source_for_retry(job_id: str) -> None:
         print(f"⚠️ Could not keep the upload for retry ({job_id}): {e}")
 
 
-@app.post("/api/process")
 async def process_endpoint(
     request: Request,
     file: Optional[UploadFile] = File(None),
+    local_file: Optional[str] = Form(None),
     url: Optional[str] = Form(None),
     acknowledged: Optional[str] = Form(None),
     whisper_model: Optional[str] = Form("base"),
@@ -1149,7 +1155,7 @@ async def process_endpoint(
         # junk/legacy value can't make the job exit before the engine runs.
         whisper_model = "base"
 
-    if not url and not file:
+    if not url and not file and not local_file:
         raise HTTPException(status_code=400, detail="Must provide URL or File")
 
     if not ack_flag:
@@ -1157,6 +1163,13 @@ async def process_endpoint(
 
     if url and DISABLE_YOUTUBE_URL:
         raise HTTPException(status_code=403, detail="YouTube URL ingest is disabled on this deployment. Please upload a file you own.")
+
+    local_path = None
+    if local_file and not url:
+        local_path = local_files.pop(local_file, None)
+        if not local_path or not os.path.isfile(local_path):
+            # The dashboard answers a 410 by uploading the file normally.
+            raise HTTPException(status_code=410, detail="The file is no longer available. Please add it again.")
 
     # Capture attestation context for legal record (IP + timestamp + UA)
     client_ip = request.client.host if request.client else "unknown"
@@ -1172,7 +1185,8 @@ async def process_endpoint(
         "source": "url" if url else "file",
     }
 
-    job_id = str(uuid.uuid4())
+    # A handed-over file is already named after its token, so the job takes it as its id.
+    job_id = local_file if local_path else str(uuid.uuid4())
     job_output_dir = os.path.join(OUTPUT_DIR, job_id)
     os.makedirs(job_output_dir, exist_ok=True)
 
@@ -1183,6 +1197,9 @@ async def process_endpoint(
 
     if url:
         cmd.extend(["-u", url])
+    elif local_path:
+        input_path = local_path
+        cmd.extend(["-i", input_path])
     else:
         # Save uploaded file with size limit check
         input_path = os.path.join(UPLOAD_DIR, f"{job_id}_{file.filename}")
@@ -1280,41 +1297,71 @@ async def process_endpoint(
 
     return {"job_id": job_id, "status": "queued"}
 
-# --- PROTOTYPE (network hunt): resumable raw upload + local path hand-over ---
-@app.put("/api/uploads/{upload_id}")
-async def proto_raw_upload(upload_id: str, request: Request, offset: int = 0):
-    """Body is the raw bytes from `offset` on. One write, straight to the final file."""
-    if not _safe_job_id(upload_id):
-        raise HTTPException(status_code=400, detail="bad id")
-    path = os.path.join(UPLOAD_DIR, f"{upload_id}.part")
-    have = os.path.getsize(path) if os.path.exists(path) else 0
-    if offset != have:
-        raise HTTPException(status_code=409, detail=str(have))
-    with open(path, "ab") as f:
-        try:
-            async for chunk in request.stream():
-                f.write(chunk)
-        except Exception:
-            pass  # dropped connection: keep what arrived
-    return {"received": os.path.getsize(path)}
+class _CheckBeforeBody(APIRoute):
+    """Refuse a hopeless request before a multi-gigabyte body is saved to disk.
 
-@app.get("/api/uploads/{upload_id}")
-async def proto_upload_state(upload_id: str):
-    path = os.path.join(UPLOAD_DIR, f"{upload_id}.part")
-    return {"received": os.path.getsize(path) if os.path.exists(path) else 0}
+    FastAPI reads the whole upload before calling the endpoint, so anything the
+    headers alone can rule out (no key, too large) is checked here.
+    """
+    def get_route_handler(self):
+        handler = super().get_route_handler()
 
-@app.post("/api/proto/local")
-async def proto_local(request: Request):
-    """Desktop only: Electron hands over the path; needs a per-launch secret."""
-    body = await request.json()
-    if request.headers.get("X-Local-Secret") != os.environ.get("OPENSHORTS_LOCAL_SECRET", "x"):
-        raise HTTPException(status_code=403)
-    src = body["path"]; dest = os.path.join(UPLOAD_DIR, f"{uuid.uuid4()}_{os.path.basename(src)}")
-    try:
-        os.link(src, dest)
-    except OSError:
+        async def check_then_handle(request: Request):
+            _request_ai(request)
+            length = request.headers.get("content-length", "")
+            # 1 MB of slack for the other form fields around the file.
+            if length.isdigit() and int(length) > (MAX_FILE_SIZE_MB + 1) * 1024 * 1024:
+                raise HTTPException(status_code=413, detail=f"File too large. Max size {MAX_FILE_SIZE_MB}MB")
+            return await handler(request)
+        return check_then_handle
+
+
+app.router.add_api_route("/api/process", process_endpoint, methods=["POST"], route_class_override=_CheckBeforeBody)
+
+
+def _copy_local_file(src: str, dest: str) -> None:
+    """Copy a user's file, instantly where the disk supports it.
+
+    Never a hard link: original.mp4 stays in the project for good, so it would
+    change or break whenever the user saved over their own file.
+    """
+    if sys.platform == "darwin":
+        # -c clones on APFS (no data copied) and falls back to a normal copy.
+        subprocess.run(["/bin/cp", "-c", src, dest], check=True, capture_output=True)
+        os.chflags(dest, 0)  # a Finder-locked source must not make our copy undeletable
+        os.utime(dest)  # the upload sweep goes by age, and a clone keeps the old date
+    else:
         shutil.copyfile(src, dest)
-    return {"path": dest}
+
+
+@app.post("/api/local-file")
+def hand_over_local_file(request: Request, path: str = Body(..., embed=True)):
+    """Desktop app only: take a picked video by path instead of uploading it.
+
+    Reading a path off the wire is only safe from our own Electron process, so
+    this needs the secret it generated at launch (never given to the page).
+    Without that secret (Docker, browser) the endpoint is off. The reply is a
+    one-time token for /api/process, not the path.
+    """
+    if not LOCAL_FILE_SECRET:
+        raise HTTPException(status_code=404)
+    sent = request.headers.get("X-Local-File-Secret", "")
+    if not hmac.compare_digest(sent.encode(), LOCAL_FILE_SECRET.encode()):
+        raise HTTPException(status_code=403)
+    token = str(uuid.uuid4())
+    dest = os.path.join(UPLOAD_DIR, f"{token}_{os.path.basename(path)}")
+    try:
+        if not os.path.isabs(path) or not os.path.isfile(path):
+            raise HTTPException(status_code=400, detail="Not a file")
+        if os.path.getsize(path) > MAX_FILE_SIZE_MB * 1024 * 1024:
+            raise HTTPException(status_code=413, detail=f"File too large. Max size {MAX_FILE_SIZE_MB}MB")
+        _copy_local_file(path, dest)
+    except (OSError, ValueError, subprocess.CalledProcessError) as e:
+        if os.path.exists(dest):
+            os.remove(dest)
+        raise HTTPException(status_code=400, detail=f"Could not copy the file ({type(e).__name__})")
+    local_files[token] = dest
+    return {"token": token}
 
 @app.get("/api/status/all")
 async def get_all_status():

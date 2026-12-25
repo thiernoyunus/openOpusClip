@@ -24,6 +24,7 @@ const path = require('path');
 const fs = require('fs');
 const http = require('http');
 const { spawn } = require('child_process');
+const crypto = require('crypto');
 const { autoUpdater } = require('electron-updater');
 const { createTelemetry } = require('./telemetry');
 const { categorizeUpdaterError } = require('./updater-categories');
@@ -67,6 +68,23 @@ ipcMain.handle('open-opus-telemetry:get-context', () => telemetry.getContext());
 ipcMain.handle('open-opus-telemetry:capture-feedback', (_event, feedback) => {
   if (!feedback || typeof feedback !== 'object') return false;
   return telemetry.capture('survey sent', feedback);
+});
+
+// Lets the backend tell this process apart from a web page when it is asked to
+// read a file by path. New every launch, shared only through the backend's env.
+const LOCAL_FILE_SECRET = crypto.randomBytes(32).toString('hex');
+
+ipcMain.handle('open-opus-files:hand-over', async (_event, filePath) => {
+  try {
+    const res = await fetch(BACKEND_URL + '/api/local-file', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Local-File-Secret': LOCAL_FILE_SECRET },
+      body: JSON.stringify({ path: filePath }),
+    });
+    return res.ok ? (await res.json()).token : null;
+  } catch {
+    return null; // the page uploads the file normally
+  }
 });
 
 ipcMain.handle('open-opus-youtube:get-status', () => ({
@@ -461,7 +479,7 @@ function spawnStack() {
   console.log('Starting backend on ' + BACKEND_URL);
   const backend = spawn(plan.backend.command, plan.backend.args, {
     cwd: plan.backend.cwd,
-    env: plan.backend.env,
+    env: { ...plan.backend.env, OPENSHORTS_LOCAL_FILE_SECRET: LOCAL_FILE_SECRET },
     stdio: ['ignore', 'pipe', 'pipe'],
     ...groupOpts,
   });
