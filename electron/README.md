@@ -125,7 +125,7 @@ opencv) and Windows ffmpeg binaries. None of that can be assembled or
 smoke-tested from macOS, so it runs where it will actually be used.
 
 **To get a build:** Actions → **Desktop (Windows)** → *Run workflow*. It takes
-around 40–60 minutes and leaves a downloadable `openOpusClip-windows-x64`
+around 10 minutes and leaves a downloadable `openOpusClip-windows-x64`
 artifact containing the `.exe` and `latest.yml`. Nothing is published.
 
 **To ship one:** tick *publish* when running the workflow, or push a `v*` tag.

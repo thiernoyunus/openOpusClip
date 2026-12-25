@@ -107,6 +107,12 @@ jobs:
         working-directory: electron
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 7-Zip level. electron-builder defaults to 9, which spent about six
+          # minutes squeezing this payload; level 3 takes about a third of that
+          # for an installer roughly 11% bigger. Keep it the same from release
+          # to release: changing it makes the next in-app update download the
+          # whole installer instead of only the changed parts.
+          ELECTRON_BUILDER_COMPRESSION_LEVEL: '3'
         run: |
           $publish = if ('${{ inputs.publish }}' -eq 'true' -or '${{ github.ref_type }}' -eq 'tag') { 'always' } else { 'never' }
           Write-Host "publish mode: $publish"
