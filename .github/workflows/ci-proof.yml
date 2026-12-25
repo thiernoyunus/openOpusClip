@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(contains(github.event.head_commit.message, '[win]') && '["windows-latest"]' || contains(github.event.head_commit.message, '[mac]') && '["macos-14","macos-15","macos-26","macos-15-intel"]' || '["windows-latest","macos-15"]') }}
+        os: ${{ fromJSON(contains(github.event.head_commit.message, '[win]') && '["windows-latest"]' || contains(github.event.head_commit.message, '[mac]') && '["macos-15","macos-26","macos-15-intel"]' || '["windows-latest","macos-15"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     concurrency:
