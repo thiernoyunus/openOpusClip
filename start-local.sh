@@ -26,7 +26,7 @@ mkdir -p "$ROOT_DIR/output"
 echo "Starting backend on http://localhost:8000"
 (
   cd "$ROOT_DIR"
-  RENDER_SERVICE_URL=http://localhost:3100 exec "$ROOT_DIR/.venv/bin/python" -m uvicorn app:app --host 127.0.0.1 --port 8000
+  RENDER_SERVICE_URL=http://127.0.0.1:3100 exec "$ROOT_DIR/.venv/bin/python" -m uvicorn app:app --host 127.0.0.1 --port 8000
 ) &
 PIDS+=("$!")
 
@@ -37,7 +37,7 @@ echo "Starting renderer on http://localhost:3100"
   cd "$ROOT_DIR/render-service"
   OUTPUT_DIR="${OPENSHORTS_OUTPUT_DIR:-$ROOT_DIR/output}" \
   REMOTION_BUNDLE_PATH="$ROOT_DIR/remotion" \
-  PORT=3100 \
+  PORT=3100 HOST=127.0.0.1 \
   exec npm run dev
 ) &
 PIDS+=("$!")

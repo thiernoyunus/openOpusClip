@@ -69,9 +69,9 @@ interface Panel {
 
 /**
  * Panel grid per layout, as canvas fractions. Mirrors panelsForLayout() in
- * remotion/src/compositions/ReframedVideo.tsx — keep the two in step.
+ * remotion/src/compositions/ReframedVideo.tsx; the self-check compares the two.
  */
-const panelsForLayout = (layout: string | undefined): Panel[] => {
+export const panelsForLayout = (layout: string | undefined): Panel[] => {
   switch (layout) {
     case "split":
       return [
@@ -355,29 +355,15 @@ export async function ensureSourceProxy(opts: {
         "copy",
       ];
       try {
-        try {
-          if (os.platform() !== "darwin") throw new Error("no videotoolbox");
-          await runFfmpeg([
-            ...common,
-            "-c:v",
-            "h264_videotoolbox",
-            "-b:v",
-            "12M",
-            tmpPath,
-          ]);
-        } catch {
-          // No hardware encoder (or it refused this input) — software is
-          // slower but always present in the bundled ffmpeg.
-          await runFfmpeg([
-            ...common,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "20",
-            tmpPath,
-          ]);
+        const encode = (...video: string[]) => runFfmpeg([...common, ...video, tmpPath]);
+        // Slower than the Mac's hardware encoder, but always present in the
+        // bundled ffmpeg and never refuses an input.
+        const encodeInSoftware = () =>
+          encode("-c:v", "libx264", "-preset", "veryfast", "-crf", "20");
+        if (os.platform() === "darwin") {
+          await encode("-c:v", "h264_videotoolbox", "-b:v", "12M").catch(encodeInSoftware);
+        } else {
+          await encodeInSoftware();
         }
         fs.renameSync(tmpPath, proxyPath);
       } finally {
