@@ -417,7 +417,8 @@ export async function fastExport(o: FastExportOptions): Promise<void> {
   } finally {
     clearInterval(watchdog);
     await res.close();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    // Leftovers in the temp folder must not turn a finished export into a failed one.
+    await fs.promises.rm(tmp, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
   }
 }
 
