@@ -50,6 +50,8 @@ export interface Plan {
 
 /** Photographs of one text layer over a stretch of the clip. */
 export interface TextLayer {
+  /** Index in TEXT_LAYERS (remotion/src/compositions/ShortVideo.tsx). */
+  layer: number;
   /** Output frames at which this layer changes, one picture each. */
   frames: number[];
   /** The strip of the canvas they show. */
@@ -75,12 +77,14 @@ export interface SliceJob {
 }
 
 /** Slice -> export: a drawn frame, or a request for the text of frames [from, to). */
-export type FromSlice = { type: "frame" } | { type: "text"; from: number; to: number };
+export type FromSlice = { type: "frame" } | { type: "text"; id: number; from: number; to: number; margin: number };
 /** Export -> slice: the text asked for, or stop everything now. */
-export type ToSlice = { type: "text"; from: number; layers: TextLayer[] } | { type: "stop" };
+export type ToSlice = { type: "text"; id: number; layers: TextLayer[] } | { type: "stop" };
 
 /** Text is asked for in stretches of this many frames, one stretch ahead. */
 const TEXT_FRAMES = 120;
+/** Extra rows above and below when text turns out taller than measured. */
+const WIDER = 240;
 
 // ---------------------------------------------------------------- footage
 
@@ -174,40 +178,48 @@ const clipPainters = (res: Resources, src: Source, clip: PlanClip, first: number
 // ------------------------------------------------------------------- text
 
 /** Lays one text layer over the frames of its stretch, which come in order. */
-const layerPainter = (res: Resources, layer: TextLayer, W: number, H: number) => {
-  const { frames, top, height, perSheet, sheets } = layer;
+const layerPainter = (res: Resources, first: TextLayer, W: number, H: number, wider: () => Promise<TextLayer>) => {
+  let { frames, top, height, perSheet, sheets } = first;
   let rgba: AsyncGenerator<Buffer> | undefined;
   let failed: Promise<void> | undefined;
   let sheet = -1;
   let current: Buffer;
   let shown = -1;
   let picture: TextPicture | undefined;
+  const load = async (): Promise<TextPicture> => {
+    if (!rgba) {
+      const unpack = res.ffmpeg([
+        "-threads", "1", "-f", "image2pipe", "-framerate", "1", "-c:v", "png", "-i", "-",
+        "-c:v", "rawvideo", "-pix_fmt", "rgba", "-fps_mode", "passthrough", "-f", "image2pipe", "-",
+      ]);
+      failed = finished(unpack);
+      unpack.stdin!.end(Buffer.concat(sheets));
+      rgba = pieces(unpack.stdout!, W * perSheet * height * 4);
+    }
+    for (; sheet < Math.floor(shown / perSheet); sheet++) {
+      const r = await rgba.next();
+      if (r.done) {
+        await failed;
+        throw new Error("text pictures ended early");
+      }
+      current = r.value;
+    }
+    const y = (shown % perSheet) * height;
+    return textPicture(current.subarray(y * W * 4, (y + height) * W * 4), W, height);
+  };
   return async (out: Buffer, frame: number): Promise<void> => {
     const before = shown;
     while (shown + 1 < frames.length && frames[shown + 1] <= frame) shown++;
     if (shown !== before) {
-      if (!rgba) {
-        const unpack = res.ffmpeg([
-          "-threads", "1", "-f", "image2pipe", "-framerate", "1", "-c:v", "png", "-i", "-",
-          "-c:v", "rawvideo", "-pix_fmt", "rgba", "-fps_mode", "passthrough", "-f", "image2pipe", "-",
-        ]);
-        failed = finished(unpack);
-        unpack.stdin!.end(Buffer.concat(sheets));
-        rgba = pieces(unpack.stdout!, W * perSheet * height * 4);
-      }
-      for (; sheet < Math.floor(shown / perSheet); sheet++) {
-        const r = await rgba.next();
-        if (r.done) {
-          await failed;
-          throw new Error("text pictures ended early");
-        }
-        current = r.value;
-      }
-      const y = (shown % perSheet) * height;
-      picture = textPicture(current.subarray(y * W * 4, (y + height) * W * 4), W, height);
+      picture = await load();
       // Ink on the edge of the strip means the strip was cut too tight.
-      if ((picture.inkOnTop && top > 0) || (picture.inkOnBottom && top + height < H)) {
-        throw new Error("text reaches outside its measured strip");
+      const cutOff = (p: TextPicture) => (p.inkOnTop && top > 0) || (p.inkOnBottom && top + height < H);
+      if (cutOff(picture)) {
+        ({ frames, top, height, perSheet, sheets } = await wider());
+        rgba = undefined;
+        sheet = -1;
+        picture = await load();
+        if (cutOff(picture)) throw new Error("text reaches outside its measured strip");
       }
     }
     if (picture) addText(out, W, H, picture, top);
@@ -219,7 +231,7 @@ const layerPainter = (res: Resources, layer: TextLayer, W: number, H: number) =>
 /** Draws output frames [from, to) into a video file of their own. */
 const renderSlice = async (
   res: Resources, { src, plan, from, to, file, width: W, height: H, fps, threads, encoderArgs }: SliceJob,
-  askText: (from: number, to: number) => Promise<TextLayer[]>, tick: () => void
+  askText: (from: number, to: number, margin: number) => Promise<TextLayer[]>, tick: () => void
 ) => {
   // The clips (or parts of them) that play in this slice.
   let at = 0;
@@ -232,8 +244,15 @@ const renderSlice = async (
     i < parts.length ? clipPainters(res, src, parts[i].clip, parts[i].first, fps, W, H) : [];
   // Start each clip's decoders while the one before plays: they take a moment.
   let current = painters(0);
-  const askFrom = async (f: number) =>
-    (await askText(f, Math.min(to, f + TEXT_FRAMES))).map((layer) => layerPainter(res, layer, W, H));
+  const askFrom = async (f: number) => {
+    const until = Math.min(to, f + TEXT_FRAMES);
+    return (await askText(f, until, 0)).map((layer) =>
+      layerPainter(res, layer, W, H, async () => {
+        const again = await askText(f, until, WIDER);
+        return again.find((l) => l.layer === layer.layer)!;
+      })
+    );
+  };
   let text = await askFrom(from);
   let nextText = from + TEXT_FRAMES < to ? askFrom(from + TEXT_FRAMES) : null;
 
@@ -289,16 +308,18 @@ if (parentPort) {
   const res = new Resources();
   const waiting = new Map<number, (layers: TextLayer[]) => void>();
   port.on("message", (m: ToSlice) => {
-    if (m.type === "text") waiting.get(m.from)?.(m.layers);
+    if (m.type === "text") waiting.get(m.id)?.(m.layers);
     else void res.close().then(() => process.exit());
   });
-  const askText = (from: number, to: number) =>
+  let asked = 0;
+  const askText = (from: number, to: number, margin: number) =>
     new Promise<TextLayer[]>((resolve) => {
-      waiting.set(from, (layers) => {
-        waiting.delete(from);
+      const id = asked++;
+      waiting.set(id, (layers) => {
+        waiting.delete(id);
         resolve(layers);
       });
-      send({ type: "text", from, to });
+      send({ type: "text", id, from, to, margin });
     });
   try {
     await renderSlice(res, workerData as SliceJob, askText, () => send({ type: "frame" }));

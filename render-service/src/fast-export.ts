@@ -45,6 +45,13 @@ const KNOWN_FRAMING = new Set([
   "version", "source", "faceTracks", "clips", "segments", "clipInFrame", "clipOutFrame",
   "captionsOriginFrame", "cuts", "subtitles", "textOverlays", "music", "transitions",
   "broll", "overlays", "audio", "sourceVolume",
+  // Bookkeeping that doesn't change the picture.
+  "outputWidth", "outputHeight", "captionsInitialized", "editedAt",
+]);
+/** The same for one clip (or, in older projects, one segment). */
+const KNOWN_CLIP = new Set([
+  "id", "sourceStart", "sourceEnd", "startFrame", "endFrame", "layout", "trackedFaceIds",
+  "cameraKeyframes", "manualCrop", "panelCrops", "captionPlacement",
 ]);
 const KNOWN_TRANSITIONS = new Set(["fadeIn", "fadeOut", "cutCrossfade", "cutStyle"]);
 const KNOWN_LAYOUTS = new Set(["fill", "fit", "split", "three", "four", "screenshare", "gameplay"]);
@@ -55,8 +62,10 @@ export const whyNotFast = (p: any): string | null => {
   const f = p?.framing;
   if (process.env.RENDER_FAST_EXPORT === "0") return "switched off";
   if (!f || !p.sourceVideoUrl) return "no framing";
+  const clips = [...(f.clips ?? []), ...(f.segments ?? [])];
   const unknown =
     Object.keys(f).find((k) => !KNOWN_FRAMING.has(k)) ??
+    clips.flatMap((c) => Object.keys(c)).find((k) => !KNOWN_CLIP.has(k)) ??
     Object.keys(f.transitions ?? {}).find((k) => !KNOWN_TRANSITIONS.has(k));
   if (unknown) return `unknown setting ${unknown}`;
   if (p.effects?.segments?.length) return "video effects";
@@ -65,7 +74,7 @@ export const whyNotFast = (p: any): string | null => {
   if (f.transitions?.cutCrossfade && f.transitions.cutStyle === "zoom") return "zoom cuts";
   if (Math.abs(p.width / p.height - 9 / 16) >= 0.01) return "not 9:16";
   if (p.width % 2 || p.height % 2) return "odd canvas size";
-  const layout = [...(f.clips ?? []), ...(f.segments ?? [])].find((c) => !KNOWN_LAYOUTS.has(c.layout));
+  const layout = clips.find((c) => !KNOWN_LAYOUTS.has(c.layout));
   if (layout) return `layout ${layout.layout}`;
   // Its colours depend on the footage underneath.
   if (p.subtitles?.style?.template === "blend-difference") return "blend caption style";
@@ -97,6 +106,8 @@ export const checkSource = (probe: any): string | null => {
   for (const k of ["color_space", "color_transfer", "color_primaries"]) {
     if (v[k] && !["bt709", "unknown"].includes(v[k])) return `${k} ${v[k]}`;
   }
+  // Without a label the browser guesses the colours from the size.
+  if ((v.color_space ?? "unknown") === "unknown" && v.height < 720) return "small source without colour label";
   if (v.sample_aspect_ratio && !["1:1", "0:1", "N/A"].includes(v.sample_aspect_ratio)) return "stretched pixels";
   if (v.side_data_list?.some((s: any) => s.rotation)) return "rotated source";
   if (v.field_order && !["progressive", "unknown"].includes(v.field_order)) return "interlaced source";
@@ -257,14 +268,17 @@ const inspect = () => {
       if (!paints) continue;
       const r = part.getBoundingClientRect();
       if (!r.width || !r.height) continue;
-      layer.top = Math.min(layer.top, r.top - origin - pad);
-      layer.bottom = Math.max(layer.bottom, r.bottom - origin + pad);
+      // Tall glyphs (emoji above all) stick out of their line; r is after scaling.
+      const reach = pad + 0.5 * parseFloat(css.fontSize) * (r.height / (part.offsetHeight || r.height));
+      layer.top = Math.min(layer.top, r.top - origin - reach);
+      layer.bottom = Math.max(layer.bottom, r.bottom - origin + reach);
     }
   }
   return { layers, blends };
 };
 
-type DrawText = (from: number, to: number) => Promise<TextLayer[]>;
+/** `margin`: how much more of the canvas to photograph than where the text was found, in px. */
+type DrawText = (from: number, to: number, margin: number) => Promise<TextLayer[]>;
 
 /**
  * Starts the browser side. What it returns finds the distinct pictures of the
@@ -323,7 +337,7 @@ const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, pr
     return { page, client };
   };
 
-  const draw = async ({ page, client }: Awaited<ReturnType<typeof openTab>>, from: number, to: number): Promise<TextLayer[]> => {
+  const draw = async ({ page, client }: Awaited<ReturnType<typeof openTab>>, from: number, to: number, margin: number): Promise<TextLayer[]> => {
     const mountSheet = (sheet: { frames: number[]; perSheet: number; top: number; height: number; layer?: number }) =>
       page.evaluate(mount, "OverlaySheet", JSON.stringify({ ...props, sheet }), total, fps, width, height);
     // Pass 1, no screenshots: when does the text change, and where is it? Many
@@ -343,10 +357,11 @@ const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, pr
     for (let layer = 0; layer < found[0].layers.length; layer++) {
       const parts = found.map((q) => q.layers[layer]);
       const frames = parts.flatMap((q) => q.frames);
-      const top = Math.max(0, 2 * Math.floor(Math.min(...parts.map((q) => q.top)) / 2));
-      const bottom = Math.min(height, 2 * Math.ceil(Math.max(...parts.map((q) => q.bottom)) / 2));
+      let top = Math.max(0, 2 * Math.floor(Math.min(...parts.map((q) => q.top)) / 2));
+      let bottom = Math.min(height, 2 * Math.ceil(Math.max(...parts.map((q) => q.bottom)) / 2));
+      if (bottom <= top) continue; // nothing to see
+      [top, bottom] = [Math.max(0, top - margin), Math.min(height, bottom + margin)];
       const strip = bottom - top;
-      if (strip <= 0) continue; // nothing to see
       const perSheet = Math.floor(height / strip);
       const sheets: Uint8Array[] = [];
       await mountSheet({ frames, perSheet, top, height: strip, layer });
@@ -361,15 +376,15 @@ const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, pr
         });
         sheets.push(Buffer.from(value.data, "base64"));
       }
-      layers.push({ frames, top, height: strip, perSheet, sheets });
+      layers.push({ layer, frames, top, height: strip, perSheet, sheets });
     }
     return layers;
   };
 
   const tab = await openTab();
   let last: Promise<unknown> = Promise.resolve();
-  return (from, to) => {
-    const drawing = last.then(() => draw(tab, from, to));
+  return (from, to, margin) => {
+    const drawing = last.then(() => draw(tab, from, to, margin));
     last = drawing;
     drawing.catch(() => {}); // seen by whoever needs these pictures
     return drawing;
@@ -490,7 +505,7 @@ const runSlice = (res: Resources, job: SliceJob, drawText: DrawText, tick: () =>
   return new Promise<void>((resolve, reject) => {
     worker.on("message", (m: FromSlice) => {
       if (m.type === "frame") tick();
-      else drawText(m.from, m.to).then((layers) => send({ type: "text", from: m.from, layers }), reject);
+      else drawText(m.from, m.to, m.margin).then((layers) => send({ type: "text", id: m.id, layers }), reject);
     });
     worker.once("error", reject);
     worker.once("exit", (code) => (code === 0 ? resolve() : reject(new Error(`slice stopped with code ${code}`))));

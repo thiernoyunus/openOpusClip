@@ -17,6 +17,17 @@ const props = (over: object = {}, framing: object = {}) => ({
 test("only exports the fast path can reproduce are let through", () => {
   assert.equal(whyNotFast(props()), null);
   assert.equal(whyNotFast(props({}, { broll: [], overlays: [], audio: [], music: null })), null);
+  // What a real project saves (main.py and the editor).
+  assert.equal(
+    whyNotFast(
+      props({}, {
+        outputWidth: 1080, outputHeight: 1920, clipInFrame: 90, clipOutFrame: 990, captionsOriginFrame: 90, cuts: [],
+        captionsInitialized: true, editedAt: "2026-01-01", subtitles: {}, sourceVolume: 0.5, clips: undefined,
+        segments: [{ id: "seg-0", startFrame: 90, endFrame: 293, layout: "fill", trackedFaceIds: [0], cameraKeyframes: [], manualCrop: null }],
+      })
+    ),
+    null
+  );
   const refused = [
     props({ framing: null }),
     props({ sourceVideoUrl: null }),
@@ -28,6 +39,7 @@ test("only exports the fast path can reproduce are let through", () => {
     props({}, { audio: [{}] }),
     props({}, { music: { url: "x" } }),
     props({}, { clips: [{ layout: "somethingNew" }] }),
+    props({}, { clips: [{ layout: "fill", somethingNew: 1 }] }),
     props({}, { somethingNew: 1 }),
     props({}, { transitions: { somethingNew: true } }),
     props({}, { transitions: { cutCrossfade: true, cutStyle: "zoom" } }),
@@ -41,7 +53,7 @@ test("only exports the fast path can reproduce are let through", () => {
 test("unusual sources are refused", () => {
   const probe = (v: object = {}, a: object | null = {}) => ({
     streams: [
-      { codec_type: "video", pix_fmt: "yuv420p", r_frame_rate: "30/1", avg_frame_rate: "30/1", start_time: "0", nb_frames: "300", ...v },
+      { codec_type: "video", height: 1080, pix_fmt: "yuv420p", r_frame_rate: "30/1", avg_frame_rate: "30/1", start_time: "0", nb_frames: "300", ...v },
       ...(a ? [{ codec_type: "audio", start_time: "0", ...a }] : []),
     ],
   });
@@ -50,7 +62,7 @@ test("unusual sources are refused", () => {
   for (const v of [
     { avg_frame_rate: "28/1" }, { pix_fmt: "yuv420p10le" }, { color_transfer: "smpte2084" }, { color_range: "pc" },
     { sample_aspect_ratio: "4:3" }, { side_data_list: [{ rotation: -90 }] }, { field_order: "tt" }, { start_time: "0.5" },
-    { nb_frames: undefined },
+    { nb_frames: undefined }, { height: 480 },
   ]) {
     assert.ok(checkSource(probe(v)), JSON.stringify(v));
   }
