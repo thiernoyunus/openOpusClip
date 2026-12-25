@@ -1170,6 +1170,8 @@ def download_youtube_video(url, output_dir="."):
         'concurrent_fragment_downloads': concurrent_fragments,
         'nocheckcertificate': True,
         'cachedir': ytdlp_cache_dir,
+        # A link to one video opened from a playlist (watch?v=...&list=...) means that video.
+        'noplaylist': True,
         'js_runtimes': js_runtimes,
         'remote_components': remote_components,
         'extractor_args': extractor_args,
