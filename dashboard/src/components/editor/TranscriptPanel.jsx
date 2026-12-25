@@ -118,6 +118,86 @@ const PauseChip = React.memo(function PauseChip({ pause, selected, isCut, inSel,
     );
 });
 
+const sameRow = (a, b) => {
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length && keys.every((k) => a[k] === b[k]);
+};
+
+/**
+ * One clip's part of the transcript. An edit rebuilds the row list, so rows are
+ * compared by content: only clips that look different re-render, which keeps
+ * hour-long transcripts quick.
+ */
+const ClipRows = React.memo(function ClipRows({
+    rows, activeIndex, selLo, selHi, selectedPauseIndex, extending, renderEditor,
+    onOpenExtend, onWordClick, onEdit, onEmojiClick, onPauseClick,
+}) {
+    return rows.map((row) => {
+        if (row.type === 'extend') {
+            return (
+                <button
+                    key={row.key}
+                    type="button"
+                    disabled={extending}
+                    onClick={() => onOpenExtend({ afterClipId: row.afterClipId, sec: row.sec })}
+                    title="Add a section of the original video here"
+                    className="w-full h-7 my-1.5 rounded-full bg-white/[0.04] hover:bg-[#3dd68c]/10 border border-transparent hover:border-[#3dd68c]/30 text-zinc-500 hover:text-[#3dd68c] flex items-center justify-center transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                    <Plus size={13} />
+                </button>
+            );
+        }
+        if (row.type === 'divider') {
+            return (
+                <div key={`d-${row.id}`} className="flex items-center gap-2 my-2 select-none">
+                    <span className="text-[10px] font-medium text-zinc-400 bg-surface2 border border-edge px-1.5 py-0.5 rounded">
+                        Clip {(row.ms / 1000).toFixed(1)}s · {LAYOUT_LABEL[row.layout] || row.layout}
+                    </span>
+                    <div className="flex-1 h-px bg-edge" />
+                </div>
+            );
+        }
+        if (row.type === 'pause') {
+            return (
+                <PauseChip
+                    key={`p-${row.index}`}
+                    pause={row}
+                    selected={selectedPauseIndex === row.index}
+                    isCut={row.isCut}
+                    // Between two selected words (it follows the word at row.pos).
+                    inSel={selLo !== null && row.pos >= selLo && row.pos < selHi}
+                    onPauseClick={onPauseClick}
+                />
+            );
+        }
+        const editor = renderEditor?.(row);
+        if (editor !== undefined) return editor;
+        return (
+            <Word
+                key={`w-${row.index}`}
+                index={row.index}
+                word={row.word}
+                isActive={row.index === activeIndex}
+                suppressHighlight={selectedPauseIndex !== null}
+                isCut={row.isCut}
+                captionHidden={!!row.word.captionHidden}
+                inSel={selLo !== null && row.pos >= selLo && row.pos <= selHi}
+                selStart={selLo === row.pos}
+                selEnd={selHi === row.pos}
+                showEmoji={row.showEmoji}
+                inSpan={!!(row.word.emoji && row.word.emojiSpan)}
+                onWordClick={onWordClick}
+                onEdit={onEdit}
+                onEmojiClick={onEmojiClick}
+            />
+        );
+    });
+}, (prev, next) => Object.keys(next).every((k) => (
+    k === 'rows'
+        ? prev.rows.length === next.rows.length && prev.rows.every((row, i) => sameRow(row, next.rows[i]))
+        : prev[k] === next[k]
+)));
+
 /**
  * Opus-style transcript column with text-based editing: word-level captions,
  * click a word to seek, the word under the playhead highlights during
@@ -282,6 +362,7 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
         return map;
     }, [captions, clipInfo]);
 
+    const canExtend = !!onOpenExtend;
     const rows = useMemo(() => {
         const out = [];
         let pos = 0; // ordinal among word-rows, in DISPLAY (playback) order
@@ -293,19 +374,20 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
                 // selRange/handleCut below) instead of assuming caption array
                 // index is monotonic in display order, which it no longer is
                 // once a clip has been reordered or Extend-inserted elsewhere.
-                out.push({ type: 'word', word: captions[index], index, clipId: info.id, pos: pos++ });
+                out.push({ type: 'word', word: captions[index], index, clipId: info.id, pos });
                 const pause = pauseByWord.get(index);
-                if (pause) out.push({ type: 'pause', ...pause });
+                if (pause) out.push({ type: 'pause', ...pause, pos });
+                pos++;
             });
             // Opus-style "+" bar after every clip: opens the extend picker
             // anchored at this clip's end in the original video, inserting the
             // added section right here (between this clip and the next one).
-            if (onOpenExtend) {
+            if (canExtend) {
                 out.push({ type: 'extend', key: `x-${info.id}`, afterClipId: info.id, sec: info.origEndSec });
             }
         });
         return out;
-    }, [captions, pauses, clipInfo, bucketsById, onOpenExtend]);
+    }, [captions, pauses, clipInfo, bucketsById, canExtend]);
 
     // Flat, display-ordered list of just the word rows — lets selection/cut
     // translate a display-position range back to {caption index, clipId}
@@ -626,6 +708,30 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
         return tail;
     }, [wordRows, isCutByWord]);
 
+    // The rows as drawn, one group per clip (each starts with its divider).
+    const clipGroups = useMemo(() => {
+        const groups = [];
+        rows.forEach((row) => {
+            if (row.type === 'divider') groups.push({ id: row.id, rows: [], firstPos: Infinity, lastPos: -1 });
+            const group = groups[groups.length - 1];
+            if (row.type === 'word') {
+                const { emoji, emojiSpan } = row.word;
+                group.firstPos = Math.min(group.firstPos, row.pos);
+                group.lastPos = row.pos;
+                group.rows.push({
+                    ...row,
+                    isCut: isCutByWord[row.index],
+                    showEmoji: !!emoji && (!emojiSpan || spanTail.get(emojiSpan) === row.index),
+                });
+            } else if (row.type === 'pause') {
+                group.rows.push({ ...row, isCut: cutPauseKeys.has(row.index) });
+            } else {
+                group.rows.push(row);
+            }
+        });
+        return groups;
+    }, [rows, isCutByWord, cutPauseKeys, spanTail]);
+
     const handleToggleCaption = () => {
         if (selCaptionIndices.length === 0) return;
         onSetCaptionHidden?.(selCaptionIndices, !allHidden);
@@ -797,14 +903,20 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
         [playerRef, framing, pauseToSource]
     );
 
+    // Same as wordClickRef: keeps onPauseClick stable across edits.
+    const pauseClickRef = useRef(null);
+    useLayoutEffect(() => {
+        pauseClickRef.current = { cutPauseKeys, seekToPause };
+    }, [cutPauseKeys, seekToPause]);
     const onPauseClick = useCallback(
         (pause) => {
             setSel(null);
             setSelectedPause(pause);
             setPausePos(measurePause(pause.index));
-            if (!cutPauseKeys.has(pause.index)) seekToPause(pause);
+            const latest = pauseClickRef.current;
+            if (!latest.cutPauseKeys.has(pause.index)) latest.seekToPause(pause);
         },
-        [cutPauseKeys, seekToPause, measurePause]
+        [measurePause]
     );
 
     const handleCutPause = () => {
@@ -842,7 +954,10 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
 
     // Filler words actually in the clip (still in the video), per word with
     // a count, for the Speech cleanup checklist.
-    const fillersFound = useMemo(() => findFillers(captions, isCutByWord), [captions, isCutByWord]);
+    const fillersFound = useMemo(
+        () => (cleanupOpen ? findFillers(captions, isCutByWord) : []),
+        [cleanupOpen, captions, isCutByWord]
+    );
     const fillerSummary = useMemo(() => summarizeFillers(fillersFound), [fillersFound]);
     const chosenFillers = useMemo(
         () => new Set(fillerSummary.filter((f) => isFillerChosen(f.key)).map((f) => f.key)),
@@ -880,6 +995,86 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
     }, [removeFillers, removePauses, pauseMinMs, captions, framing, dispatch, chosenFillers, isCutByWord]);
 
     const selCount = selRange ? selRange.hi - selRange.lo + 1 : 0;
+
+    // The text box shown in place of a word being edited (undefined for every
+    // other word, null for words folded into a phrase's box).
+    const renderEditor = (row) => {
+        if (phraseEdit?.indices.includes(row.index)) {
+            return (
+                // The phrase's first word holds the edit box; its
+                // other words are folded into it.
+                row.index === phraseEdit.indices[0] ? (
+                    <span key={`w-${row.index}`} className="block my-1">
+                        <textarea
+                            data-transcript-editor=""
+                            data-posthog-sensitive="true"
+                            dir="auto"
+                            autoFocus
+                            onFocus={(e) => e.target.select()}
+                            value={phraseEdit.draft}
+                            rows={Math.min(6, Math.max(2, Math.ceil(phraseEdit.draft.length / 38)))}
+                            onChange={(e) => {
+                                const value = e.target.value;
+                                setPhraseEdit((pe) => (pe ? { ...pe, draft: value } : pe));
+                            }}
+                            onBlur={commitPhraseEdit}
+                            onKeyDown={(e) => {
+                                if (e.key === 'Enter' && !e.shiftKey) {
+                                    e.preventDefault();
+                                    commitPhraseEdit();
+                                }
+                                if (e.key === 'Escape') setPhraseEdit(null);
+                            }}
+                            className="block w-full resize-none bg-surface2 border border-white/30 rounded px-2 py-1 text-sm leading-6 text-fg focus:outline-none select-text"
+                        />
+                        <span className="block text-[10px] leading-4 text-muted mt-0.5">Enter to save, Esc to cancel</span>
+                    </span>
+                ) : null
+            );
+        }
+        if (editingIndex === row.index) {
+            return (
+                <React.Fragment key={`w-${row.index}`}>
+                    <input
+                        data-transcript-editor=""
+                        data-posthog-sensitive="true"
+                        dir="auto"
+                        autoFocus
+                        value={draft}
+                        onChange={(e) => setDraft(e.target.value)}
+                        onBlur={() => {
+                            if (emojiInteractingRef.current) return;
+                            commitEdit();
+                        }}
+                        onKeyDown={(e) => {
+                            if (e.key === 'Enter') commitEdit();
+                            if (e.key === 'Escape') {
+                                setEditingIndex(null);
+                                setEmojiOpen(false);
+                            }
+                        }}
+                        className="inline-block bg-surface2 border border-white/30 rounded px-1 text-sm leading-7 text-fg focus:outline-none"
+                        // ch-based width is approximate for Arabic; min/max keeps it usable.
+                        style={{ minWidth: '5ch', maxWidth: '22ch', width: `${Math.min(18, Math.max(5, [...draft].length + 2))}ch` }}
+                    />
+                    <button
+                        type="button"
+                        data-emoji-picker-trigger=""
+                        onMouseDown={(e) => {
+                            emojiInteractingRef.current = true;
+                            e.preventDefault();
+                        }}
+                        onClick={() => setEmojiOpen(true)}
+                        title="Add emoji"
+                        className="inline-flex items-center justify-center align-baseline ml-1 size-6 rounded-md border border-white/15 bg-[#1c1c1f] text-zinc-300 hover:text-white hover:bg-white/10"
+                    >
+                        <Smile size={14} />
+                    </button>
+                </React.Fragment>
+            );
+        }
+        return undefined;
+    };
 
     return (
         <div className="w-[380px] shrink-0 border-r border-white/[0.05] bg-[#0b0b0d] flex flex-col min-h-0">
@@ -1067,123 +1262,32 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
                 {captions.length === 0 ? (
                     <p className="text-xs text-muted mt-2">No transcript available for this clip.</p>
                 ) : (
-                    rows.map((row) =>
-                        row.type === 'extend' ? (
-                            <button
-                                key={row.key}
-                                type="button"
-                                disabled={extending}
-                                onClick={() => onOpenExtend({ afterClipId: row.afterClipId, sec: row.sec })}
-                                title="Add a section of the original video here"
-                                className="w-full h-7 my-1.5 rounded-full bg-white/[0.04] hover:bg-[#3dd68c]/10 border border-transparent hover:border-[#3dd68c]/30 text-zinc-500 hover:text-[#3dd68c] flex items-center justify-center transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-                            >
-                                <Plus size={13} />
-                            </button>
-                        ) : row.type === 'divider' ? (
-                            <div key={`d-${row.id}`} className="flex items-center gap-2 my-2 select-none">
-                                <span className="text-[10px] font-medium text-zinc-400 bg-surface2 border border-edge px-1.5 py-0.5 rounded">
-                                    Clip {(row.ms / 1000).toFixed(1)}s · {LAYOUT_LABEL[row.layout] || row.layout}
-                                </span>
-                                <div className="flex-1 h-px bg-edge" />
-                            </div>
-                        ) : row.type === 'pause' ? (
-                            <PauseChip
-                                key={`p-${row.index}`}
-                                pause={row}
-                                selected={selectedPause?.index === row.index}
-                                isCut={cutPauseKeys.has(row.index)}
-                                // Between two selected words (it follows word row.index).
-                                inSel={!!(selRange && posByIndex.get(row.index) >= selRange.lo && posByIndex.get(row.index) < selRange.hi)}
-                                onPauseClick={onPauseClick}
-                            />
-                        ) : phraseEdit?.indices.includes(row.index) ? (
-                            // The phrase's first word holds the edit box; its
-                            // other words are folded into it.
-                            row.index === phraseEdit.indices[0] ? (
-                                <span key={`w-${row.index}`} className="block my-1">
-                                    <textarea
-                                        data-transcript-editor=""
-                                        data-posthog-sensitive="true"
-                                        dir="auto"
-                                        autoFocus
-                                        onFocus={(e) => e.target.select()}
-                                        value={phraseEdit.draft}
-                                        rows={Math.min(6, Math.max(2, Math.ceil(phraseEdit.draft.length / 38)))}
-                                        onChange={(e) => {
-                                            const value = e.target.value;
-                                            setPhraseEdit((pe) => (pe ? { ...pe, draft: value } : pe));
-                                        }}
-                                        onBlur={commitPhraseEdit}
-                                        onKeyDown={(e) => {
-                                            if (e.key === 'Enter' && !e.shiftKey) {
-                                                e.preventDefault();
-                                                commitPhraseEdit();
-                                            }
-                                            if (e.key === 'Escape') setPhraseEdit(null);
-                                        }}
-                                        className="block w-full resize-none bg-surface2 border border-white/30 rounded px-2 py-1 text-sm leading-6 text-fg focus:outline-none select-text"
-                                    />
-                                    <span className="block text-[10px] leading-4 text-muted mt-0.5">Enter to save, Esc to cancel</span>
-                                </span>
-                            ) : null
-                        ) : editingIndex === row.index ? (
-                            <React.Fragment key={`w-${row.index}`}>
-                                <input
-                                    data-transcript-editor=""
-                                    data-posthog-sensitive="true"
-                                    dir="auto"
-                                    autoFocus
-                                    value={draft}
-                                    onChange={(e) => setDraft(e.target.value)}
-                                    onBlur={() => {
-                                        if (emojiInteractingRef.current) return;
-                                        commitEdit();
-                                    }}
-                                    onKeyDown={(e) => {
-                                        if (e.key === 'Enter') commitEdit();
-                                        if (e.key === 'Escape') {
-                                            setEditingIndex(null);
-                                            setEmojiOpen(false);
-                                        }
-                                    }}
-                                    className="inline-block bg-surface2 border border-white/30 rounded px-1 text-sm leading-7 text-fg focus:outline-none"
-                                    // ch-based width is approximate for Arabic; min/max keeps it usable.
-                                    style={{ minWidth: '5ch', maxWidth: '22ch', width: `${Math.min(18, Math.max(5, [...draft].length + 2))}ch` }}
-                                />
-                                <button
-                                    type="button"
-                                    data-emoji-picker-trigger=""
-                                    onMouseDown={(e) => {
-                                        emojiInteractingRef.current = true;
-                                        e.preventDefault();
-                                    }}
-                                    onClick={() => setEmojiOpen(true)}
-                                    title="Add emoji"
-                                    className="inline-flex items-center justify-center align-baseline ml-1 size-6 rounded-md border border-white/15 bg-[#1c1c1f] text-zinc-300 hover:text-white hover:bg-white/10"
-                                >
-                                    <Smile size={14} />
-                                </button>
-                            </React.Fragment>
-                        ) : (
-                            <Word
-                                key={`w-${row.index}`}
-                                index={row.index}
-                                word={row.word}
-                                isActive={row.index === activeIndex}
-                                suppressHighlight={!!selectedPause}
-                                isCut={isCutByWord[row.index]}
-                                captionHidden={!!row.word.captionHidden}
-                                inSel={!!(selRange && row.pos >= selRange.lo && row.pos <= selRange.hi)}
-                                selStart={selRange?.lo === row.pos}
-                                selEnd={selRange?.hi === row.pos}
-                                showEmoji={!!row.word.emoji && (!row.word.emojiSpan || spanTail.get(row.word.emojiSpan) === row.index)}
-                                inSpan={!!(row.word.emoji && row.word.emojiSpan)}
+                    clipGroups.map((group) => {
+                        const { firstPos, lastPos } = group;
+                        const inGroup = (index) => {
+                            const pos = posByIndex.get(index);
+                            return pos >= firstPos && pos <= lastPos;
+                        };
+                        const selected = selRange && selRange.lo <= lastPos && selRange.hi >= firstPos;
+                        const editing = inGroup(editingIndex) || phraseEdit?.indices.some(inGroup);
+                        return (
+                            <ClipRows
+                                key={group.id}
+                                rows={group.rows}
+                                activeIndex={inGroup(activeIndex) ? activeIndex : -1}
+                                selLo={selected ? selRange.lo : null}
+                                selHi={selected ? selRange.hi : null}
+                                selectedPauseIndex={selectedPause?.index ?? null}
+                                extending={extending}
+                                renderEditor={editing ? renderEditor : undefined}
+                                onOpenExtend={onOpenExtend}
                                 onWordClick={onWordClick}
                                 onEdit={onEdit}
                                 onEmojiClick={onEmojiClick}
+                                onPauseClick={onPauseClick}
                             />
-                        )
-                    )
+                        );
+                    })
                 )}
             </div>
 
