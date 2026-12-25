@@ -513,8 +513,12 @@ def burn(video, cues, out_path, style="netflix", size=1.0, position="bottom", sh
         fd = fonts_dir.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
         sub += f":fontsdir='{fd}'"
     if target:
-        vf = (f"[0:v]split[a][b];[a]scale={w}:{h}:force_original_aspect_ratio=increase,"
-              f"crop={w}:{h},boxblur=24:2[bg];[b]scale={w}:{h}:force_original_aspect_ratio=decrease[fg];"
+        # Blur the fill at a third of the size, then enlarge it: same look, much
+        # faster. Every ASPECTS size divides by 3 into even numbers, so the
+        # pixel shape stays exact (a quarter would skew 4:5).
+        bw, bh = w // 3, h // 3
+        vf = (f"[0:v]split[a][b];[a]scale={bw}:{bh}:force_original_aspect_ratio=increase,"
+              f"crop={bw}:{bh},boxblur=8:2,scale={w}:{h}[bg];[b]scale={w}:{h}:force_original_aspect_ratio=decrease[fg];"
               f"[bg][fg]overlay=(W-w)/2:(H-h)/2,{sub}[v]")
     else:
         vf = f"[0:v]scale={w}:{h},{sub}[v]"
