@@ -108,7 +108,7 @@ ASPECT_PRESETS = {
 }
 
 GEMINI_PROMPT_TEMPLATE = """
-You are a senior short-form video editor. Read the ENTIRE transcript and word-level timestamps to choose the 3–15 MOST VIRAL moments for TikTok/IG Reels/YouTube Shorts. Each clip must be between {min_len} and {max_len} seconds long.
+You are a senior short-form video editor. Read the ENTIRE transcript and {timestamps} to choose the 3–15 MOST VIRAL moments for TikTok/IG Reels/YouTube Shorts. Each clip must be between {min_len} and {max_len} seconds long.
 {user_focus}
 ⚠️ FFMPEG TIME CONTRACT — STRICT REQUIREMENTS:
 - Return timestamps in ABSOLUTE SECONDS from the start of the video (usable in: ffmpeg -ss <start> -to <end> -i <input> ...).
@@ -121,11 +121,7 @@ You are a senior short-form video editor. Read the ENTIRE transcript and word-le
 
 VIDEO_DURATION_SECONDS: {video_duration}
 
-TRANSCRIPT_TEXT (raw):
-{transcript_text}
-
-WORDS_JSON (array of [word, start, end] where start/end are seconds):
-{words_json}
+{transcript_block}
 
 STRICT EXCLUSIONS:
 - No generic intros/outros or purely sponsorship segments unless they contain the hook.
@@ -2161,6 +2157,186 @@ def _save_raw_reply(debug_dir, attempt, text):
         print(f"   (Could not save the raw reply: {e})")
 
 
+# Sentence-ending marks across scripts: Latin, CJK/fullwidth, Arabic, Urdu, Hindi.
+CLIP_LINE_END = ('.', '?', '!', '…', '。', '？', '！', '؟', '۔', '।')
+CLIP_LINE_CLOSERS = '"\'”’»)]」』）'
+CLIP_LINE_MAX_WORDS = 12
+CLIP_LINE_PAUSE = 0.6
+# Chinese/Japanese characters and their punctuation are written without spaces.
+_NO_SPACE_SCRIPT = re.compile(r'[\u3000-\u30ff\u3400-\u9fff\uff00-\uffef]')
+
+
+def _timed(item):
+    return item.get('start') is not None and item.get('end') is not None
+
+
+def _join_words(tokens):
+    text = ''
+    for tok in tokens:
+        if text and not (_NO_SPACE_SCRIPT.match(text[-1]) and _NO_SPACE_SCRIPT.match(tok[0])):
+            text += ' '
+        text += tok
+    return text
+
+
+def _build_clip_lines(transcript_result):
+    """The transcript as `[start-end] text` lines for the clip prompt.
+
+    A line ends at sentence punctuation, before a pause over 0.6 s or a speaker
+    change, or after 12 words. Speaker labels are added when known. Words that
+    lack timings stay in the text of the line around them. Returns '' when no
+    word has timings. (The trailer has its own _build_sentence_transcript.)
+    """
+    segments = transcript_result.get('segments') or []
+    if not any(_timed(w) for seg in segments for w in seg.get('words') or []):
+        return ''
+    lines, cur = [], []
+
+    def flush():
+        timed = [w for w in cur if _timed(w)]
+        if not timed:
+            return  # untimed words wait for the next line
+        speaker = next((w['speaker'] for w in timed if w.get('speaker') is not None), None)
+        label = f"S{speaker}: " if speaker is not None else ''
+        text = _join_words([w['word'] for w in cur])
+        lines.append(f"[{float(timed[0]['start']):.2f}-{float(timed[-1]['end']):.2f}] {label}{text}")
+        cur.clear()
+
+    for seg in segments:
+        # A segment without words is kept whole, as if it were one long word.
+        for w in seg.get('words') or [{**seg, 'word': seg.get('text')}]:
+            token = ' '.join(str(w.get('word') or '').split())
+            if not token:
+                continue
+            last = next((p for p in reversed(cur) if _timed(p)), None)
+            if last and _timed(w):
+                speakers = (last.get('speaker'), w.get('speaker'))
+                if (float(w['start']) - float(last['end']) > CLIP_LINE_PAUSE
+                        or (None not in speakers and speakers[0] != speakers[1])):
+                    flush()
+            cur.append({**w, 'word': token})
+            if token.rstrip(CLIP_LINE_CLOSERS).endswith(CLIP_LINE_END) or len(cur) >= CLIP_LINE_MAX_WORDS:
+                flush()
+    flush()
+    if cur and lines:  # untimed words at the very end
+        lines[-1] += ' ' + _join_words([w['word'] for w in cur])
+    return '\n'.join(lines)
+
+
+def build_viral_prompt(transcript_result, video_duration, min_clip_length=15,
+                       max_clip_length=60, moment_prompt=""):
+    """The full clip-picking prompt.
+
+    The transcript goes in as short timed lines. OPENSHORTS_WORD_PROMPT=1, or a
+    transcript without word timings, uses the older form: the raw text plus a
+    [word, start, end] list (about four times as many tokens).
+    """
+    user_focus = ""
+    if moment_prompt and moment_prompt.strip():
+        user_focus = (
+            "\n🎯 USER FOCUS — PRIORITISE moments that match this request "
+            "(they must still be genuinely engaging/clippable):\n"
+            f"\"{moment_prompt.strip()}\"\n"
+        )
+
+    lines = '' if os.environ.get('OPENSHORTS_WORD_PROMPT') == '1' else _build_clip_lines(transcript_result)
+    if lines:
+        timestamps = "line timestamps"
+        transcript_block = (
+            "TRANSCRIPT (one line per phrase: [start-end] text, where start/end are "
+            "seconds; a label like \"S1:\" names the speaker when known):\n" + lines)
+    else:
+        timestamps = "word-level timestamps"
+        words = [[w.get('word', ''), round(w['start'], 2), round(w['end'], 2)]
+                 for seg in transcript_result['segments']
+                 for w in seg.get('words', []) if _timed(w)]
+        transcript_block = (
+            "TRANSCRIPT_TEXT (raw):\n"
+            + json.dumps(transcript_result['text'], ensure_ascii=False)
+            + "\n\nWORDS_JSON (array of [word, start, end] where start/end are seconds):\n"
+            + json.dumps(words, separators=(',', ':'), ensure_ascii=False))
+
+    return GEMINI_PROMPT_TEMPLATE.format(
+        video_duration=video_duration,
+        timestamps=timestamps,
+        transcript_block=transcript_block,
+        min_len=min_clip_length,
+        max_len=max_clip_length,
+        user_focus=user_focus,
+    )
+
+
+SNAP_PAD = 0.3    # silence kept before the first and after the last word
+SNAP_TOL = 0.02   # a time this close to a word's edge counts as on the edge
+
+
+def _snap_range(start, end, words, duration, max_len):
+    """Move one [start, end] off the middle of words. `words` is a list of
+    (start, end) sorted by start. The result never exceeds max_len, or the
+    clip's own length if the model already went over."""
+    limit = max(max_len, end - start)
+
+    # Each option is (edge, edge with padding); the first is the outward snap,
+    # the second gives up the half-covered word and is only for clips at the limit.
+    def start_option(i):
+        word_start = words[i][0]
+        before = max((w[1] for w in words[:i]), default=0.0)
+        return word_start, min(word_start, max(before, word_start - SNAP_PAD, 0.0))
+
+    def end_option(i):
+        word_end = min(words[i][1], duration)
+        after = words[i + 1][0] if i + 1 < len(words) else duration
+        return word_end, max(word_end, min(after, word_end + SNAP_PAD, duration))
+
+    starts, ends = [(start, start)], [(end, end)]
+    i = next((i for i, w in enumerate(words) if w[1] > start + SNAP_TOL), None)
+    if i is not None:
+        if words[i][0] <= start:
+            starts = [start_option(k) for k in (i, i + 1) if k < len(words)]
+        else:  # already in silence
+            before = max((w[1] for w in words[:i]), default=0.0)
+            edge = min(max(start, before), words[i][0])
+            starts = [(edge, min(edge, start_option(i)[1]))]
+    j = next((j for j in range(len(words) - 1, -1, -1) if words[j][0] < end - SNAP_TOL), None)
+    if j is not None:
+        if words[j][1] >= end:
+            ends = [end_option(k) for k in (j, j - 1) if k >= 0]
+        else:
+            after = words[j + 1][0] if j + 1 < len(words) else duration
+            edge = max(min(end, after), words[j][1])
+            ends = [(edge, max(edge, end_option(j)[1]))]
+
+    fits = [(s, e) for s in starts for e in ends if 0 < e[0] - s[0] <= limit + 1e-6]
+    if not fits:
+        return start, end
+    s, e = max(fits, key=lambda pair: pair[1][0] - pair[0][0])
+    spare = max(0.0, limit - (e[0] - s[0]))
+    lead = min(s[0] - s[1], spare)
+    tail = min(e[1] - e[0], spare - lead)
+    return s[0] - lead, e[0] + tail
+
+
+def snap_clips_to_words(clips, transcript_result, video_duration, max_clip_length):
+    """Adjust the model's clip times in place so no clip starts or ends inside
+    a word. Never removes a clip; entries without usable times are untouched."""
+    words = sorted(
+        (round(float(w['start']), 3), round(float(w['end']), 3))
+        for seg in transcript_result.get('segments') or []
+        for w in seg.get('words') or [] if _timed(w))
+    duration = float(video_duration or 0) or float('inf')
+    for clip in clips or []:
+        try:
+            start = min(max(float(clip['start']), 0.0), duration)
+            end = min(max(float(clip['end']), 0.0), duration)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not start < end:
+            continue
+        if words:
+            start, end = _snap_range(start, end, words, duration, float(max_clip_length))
+        clip['start'], clip['end'] = round(start, 3), round(end, 3)
+
+
 def get_viral_clips(transcript_result, video_duration, max_retries=3,
                     min_clip_length=15, max_clip_length=60, moment_prompt="",
                     debug_dir=None):
@@ -2193,34 +2369,8 @@ def get_viral_clips(transcript_result, video_duration, max_retries=3,
     client = llm.make_client(ai)
     print(f"🤖  Initializing {ai.label} with model: {model_name}")
 
-    # Extract words as compact [word, start, end] arrays (rounded to 2dp) —
-    # ~40-50% fewer prompt tokens than verbose {w,s,e} dicts, same information.
-    words = []
-    for segment in transcript_result['segments']:
-        for word in segment.get('words', []):
-            s, e = word.get('start'), word.get('end')
-            # Skip words with missing timestamps — [word, null, null] breaks the
-            # prompt's [word, start, end] contract and can confuse clip boundaries.
-            if s is None or e is None:
-                continue
-            words.append([word.get('word', ''), round(s, 2), round(e, 2)])
-
-    user_focus = ""
-    if moment_prompt and moment_prompt.strip():
-        user_focus = (
-            "\n🎯 USER FOCUS — PRIORITISE moments that match this request "
-            "(they must still be genuinely engaging/clippable):\n"
-            f"\"{moment_prompt.strip()}\"\n"
-        )
-
-    prompt = GEMINI_PROMPT_TEMPLATE.format(
-        video_duration=video_duration,
-        transcript_text=json.dumps(transcript_result['text'], ensure_ascii=False),
-        words_json=json.dumps(words, separators=(',', ':'), ensure_ascii=False),
-        min_len=min_clip_length,
-        max_len=max_clip_length,
-        user_focus=user_focus,
-    )
+    prompt = build_viral_prompt(transcript_result, video_duration,
+                                min_clip_length, max_clip_length, moment_prompt)
 
     last_error = None
     last_failure_code = 'provider_request_error'
@@ -2275,6 +2425,8 @@ def get_viral_clips(transcript_result, video_duration, max_retries=3,
                 raise
             if cost_analysis:
                 result_json['cost_analysis'] = cost_analysis
+            snap_clips_to_words(result_json.get('shorts'), transcript_result,
+                                video_duration, max_clip_length)
 
             return result_json
         except json.JSONDecodeError as e:
