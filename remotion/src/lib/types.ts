@@ -1,5 +1,3 @@
-import { z } from "zod";
-
 // --- Word-level caption ---
 export interface CaptionWord {
   text: string;
@@ -38,8 +36,8 @@ export interface CaptionWord {
    */
   captionHidden?: boolean;
   /**
-   * BCP-47/ISO language code for this word (Soniox per-token language). Optional
-   * and informational — RTL detection is text-based, so nothing depends on it.
+   * BCP-47/ISO language code for this word (Soniox per-token language). Optional;
+   * caption grouping uses it to keep a phrase in another language together.
    */
   language?: string;
   /**
@@ -62,8 +60,8 @@ export interface CaptionWord {
   lineBreak?: boolean;
   /**
    * RENDER-INTERNAL (transient): the owning clip's caption placement, attached by
-   * remapCaptions so the renderer can position this word's block per-clip. NOT
-   * persisted and NOT in the zod schema — never set on stored caption data.
+   * remapCaptions so the renderer can position this word's block per-clip. Never
+   * set on stored caption data.
    */
   placement?: CaptionPlacement;
 }
@@ -110,8 +108,6 @@ export type SubtitleEmojiAnimation =
   | "slide-diagonal-top-left"
   | "slide-diagonal-top-right"
   | "bounce-in-wiggle"
-  | "pop"
-  | "bounce"
   | "float";
 
 export type SubtitleShadow = "none" | "small" | "medium" | "large";
@@ -154,8 +150,7 @@ export type SubtitleEntrance =
   | "slide-left-in-typewriter"
   | "blink-fade"
   | "border-reveal"
-  | "zoom-in"
-  | "slide-up-zoom";
+  | "zoom-in";
 
 export type SubtitleWordAnimation =
   | "none"
@@ -251,35 +246,6 @@ export interface SubtitleConfig {
    * smart-placed) caption keep its width when promoted to "all clips". Absent → ~0.88.
    */
   maxWidthPct?: number;
-}
-
-// --- Hook config ---
-export type HookPosition = "top" | "center" | "bottom";
-export type HookSize = "S" | "M" | "L";
-export type HookEntrance = "spring" | "fade" | "slide-up" | "none";
-
-export interface HookConfig {
-  text: string;
-  position: HookPosition;
-  size: HookSize;
-  entranceAnimation: HookEntrance;
-  displayDurationSec: number;
-}
-
-// --- Effects config ---
-export interface EffectSegment {
-  startSec: number;
-  endSec: number;
-  zoom: number;
-  zoomCenterX: number;
-  zoomCenterY: number;
-  brightness: number;
-  contrast: number;
-  saturate: number;
-}
-
-export interface EffectsConfig {
-  segments: EffectSegment[];
 }
 
 // --- Framing config (non-destructive reframing) ---
@@ -506,332 +472,7 @@ export interface ShortVideoProps {
   width: number;
   height: number;
   subtitles: SubtitleConfig | null;
-  hook: HookConfig | null;
-  effects: EffectsConfig | null;
   /** 16:9 original clip; when set together with `framing`, it replaces videoUrl as the base layer */
   sourceVideoUrl?: string | null;
   framing?: FramingConfig | null;
 }
-
-// --- Zod schemas for validation (used by render service) ---
-export const captionWordSchema = z.object({
-  text: z.string(),
-  startMs: z.number(),
-  endMs: z.number(),
-  emoji: z.string().optional(),
-  emojiAnimated: z.boolean().optional(),
-  // Listed so the render worker keeps phrase emojis grouped (Zod strips
-  // unknown keys).
-  emojiSpan: z.string().optional(),
-  highlight: z.boolean().optional(),
-  accentColor: z.string().optional(),
-  language: z.string().optional(),
-  // Must be listed here or Zod strips it when the render worker parses props,
-  // and remapCaptions would never see it — hidden captions would reappear in
-  // the exported video.
-  captionHidden: z.boolean().optional(),
-});
-
-export const subtitleStyleSchema = z.object({
-  fontFamily: z.string(),
-  fontSize: z.number(),
-  fontColor: z.string(),
-  highlightColor: z.string(),
-  borderColor: z.string(),
-  borderWidth: z.number(),
-  bgColor: z.string(),
-  bgOpacity: z.number().min(0).max(1),
-  animation: z.enum(["none", "word-highlight", "pop", "karaoke"]),
-  template: z.string().optional(),
-  fontWeight: z.number().optional(),
-  uppercase: z.boolean().optional(),
-  shadow: z.enum(["none", "small", "medium", "large"]).optional(),
-  shadowColor: z.string().optional(),
-  maxWords: z.number().int().min(1).max(8).optional(),
-  letterSpacing: z.number().optional(),
-  wordSpacing: z.number().optional(),
-  captionAnimation: z
-    .enum([
-      "none",
-      "show-in",
-      "pop-in",
-      "pop-out",
-      "bounce-in",
-      "zoom-out",
-      "fade",
-      "fade-in",
-      "fade-out",
-      "rotate-wiggle",
-      "rotate-wiggle-small",
-      "rotate-wiggle-mini",
-      "rotate-wiggle-scale",
-      "pop-in-zoom",
-      "scale-bounce",
-      "rotate-left",
-      "rotate-right",
-      "rotate-slow-right",
-      "rotate-slow-left",
-      "scale-slow-in",
-      "slide-up",
-      "slide-up-zoom-out",
-      "slide-up-out",
-      "scale-rotate-right",
-      "typewriter",
-      "typewriter-simple",
-      "letter-fade-in",
-      "screw-in",
-      "letter-spacing-in",
-      "letter-spacing-bounce-in",
-      "letter-spacing-large-in",
-      "slide-right-bounce",
-      "slide-right-dust",
-      "slide-up-wiggle",
-      "slide-up-in",
-      "slide-left-in-typewriter",
-      "blink-fade",
-      "border-reveal",
-      "zoom-in",
-      "slide-up-zoom",
-    ])
-    .optional(),
-  wordAnimation: z
-    .enum([
-      "none",
-      "fade-in",
-      "show-in",
-      "show-in-fast",
-      "zoom-in",
-      "opacity-30",
-      "slide-up",
-      "slide-up-fast",
-      "fade-in-fast",
-      "white-flash-reveal",
-      "slide-right-dust",
-    ])
-    .optional(),
-  punctuation: z.boolean().optional(),
-  effectParams: z.record(z.string(), z.number()).optional(),
-  verticalStack: z.boolean().optional(),
-  glow: z.boolean().optional(),
-  glowColor: z.string().optional(),
-  glowIntensity: z.number().min(0).max(100).optional(),
-  emojiPlacement: z.enum(["none", "above-word", "below-word", "inline"]).optional(),
-  emojiAnimation: z
-    .enum([
-      "none",
-      "scale",
-      "slide-up",
-      "slide-up-down",
-      "slide-down",
-      "slide-right",
-      "slide-left",
-      "slide-bottom-right",
-      "slide-top-right",
-      "pop-in",
-      "bounce-in",
-      "rotate",
-      "fade-in",
-      "slide-diagonal-bottom-left",
-      "slide-diagonal-bottom-right",
-      "slide-diagonal-top-left",
-      "slide-diagonal-top-right",
-      "bounce-in-wiggle",
-      "pop",
-      "bounce",
-      "float",
-    ])
-    .optional(),
-  emojiSize: z.number().min(0.5).max(4).optional(),
-  emojiGap: z.number().min(0).max(1).optional(),
-});
-
-export const subtitleConfigSchema = z.object({
-  captions: z.array(captionWordSchema),
-  position: z.enum(["top", "middle", "bottom"]),
-  style: subtitleStyleSchema,
-  // Free-drag placement (normalized, center-anchored). Optional → existing
-  // configs without x/y still validate and fall back to `position`.
-  x: z.number().min(0).max(1).optional(),
-  y: z.number().min(0).max(1).optional(),
-  maxWidthPct: z.number().min(0.1).max(1).optional(),
-});
-
-export const hookConfigSchema = z.object({
-  text: z.string(),
-  position: z.enum(["top", "center", "bottom"]),
-  size: z.enum(["S", "M", "L"]),
-  entranceAnimation: z.enum(["spring", "fade", "slide-up", "none"]),
-  displayDurationSec: z.number().positive(),
-});
-
-export const effectSegmentSchema = z.object({
-  startSec: z.number().min(0),
-  endSec: z.number().positive(),
-  zoom: z.number().min(0.5).max(3),
-  zoomCenterX: z.number().min(0).max(1),
-  zoomCenterY: z.number().min(0).max(1),
-  brightness: z.number().min(0).max(3),
-  contrast: z.number().min(0).max(3),
-  saturate: z.number().min(0).max(3),
-});
-
-export const effectsConfigSchema = z.object({
-  segments: z.array(effectSegmentSchema),
-});
-
-export const cropRectSchema = z.object({
-  x: z.number().min(0).max(1),
-  y: z.number().min(0).max(1),
-  w: z.number().min(0).max(1),
-  h: z.number().min(0).max(1),
-});
-
-export const cameraKeyframeSchema = cropRectSchema.extend({
-  frame: z.number().int().min(0),
-});
-
-export const faceTrackSchema = z.object({
-  id: z.number().int().min(0),
-  samples: z.array(cameraKeyframeSchema),
-});
-
-// Per-clip caption placement override (zod-validated → survives render input).
-export const captionPlacementSchema = z.object({
-  position: z.enum(["top", "middle", "bottom"]).optional(),
-  x: z.number().min(0).max(1).optional(),
-  y: z.number().min(0).max(1).optional(),
-  maxWidthPct: z.number().min(0.1).max(1).optional(),
-});
-
-export const framingSegmentSchema = z.object({
-  id: z.string(),
-  startFrame: z.number().int().min(0),
-  endFrame: z.number().int().positive(),
-  layout: z.enum(["fill", "fit", "split", "three", "four", "screenshare", "gameplay"]),
-  trackedFaceIds: z.array(z.number().int()),
-  cameraKeyframes: z.array(cameraKeyframeSchema),
-  manualCrop: cropRectSchema.nullable(),
-  panelCrops: z.array(cropRectSchema.nullable()).nullable().optional(),
-  captionPlacement: captionPlacementSchema.optional(),
-});
-
-export const timelineClipSchema = z.object({
-  id: z.string(),
-  sourceStart: z.number().int().min(0),
-  sourceEnd: z.number().int().positive(),
-  layout: z.enum(["fill", "fit", "split", "three", "four", "screenshare", "gameplay"]),
-  trackedFaceIds: z.array(z.number().int()),
-  cameraKeyframes: z.array(cameraKeyframeSchema),
-  manualCrop: cropRectSchema.nullable(),
-  panelCrops: z.array(cropRectSchema.nullable()).nullable().optional(),
-  captionPlacement: captionPlacementSchema.optional(),
-});
-
-export const sourceCutSchema = z.object({
-  startFrame: z.number().int().min(0),
-  endFrame: z.number().int().positive(),
-});
-
-export const textOverlaySchema = z.object({
-  id: z.string(),
-  text: z.string(),
-  startFrame: z.number().int().min(0),
-  endFrame: z.number().int().positive(),
-  x: z.number(),
-  y: z.number(),
-  size: z.enum(["S", "M", "L"]),
-  color: z.string(),
-  bg: z.boolean(),
-});
-
-export const musicConfigSchema = z.object({
-  url: z.string(),
-  volume: z.number().min(0).max(1),
-  originalVolume: z.number().min(0).max(1),
-});
-
-export const transitionsConfigSchema = z.object({
-  fadeIn: z.boolean(),
-  fadeOut: z.boolean(),
-  cutCrossfade: z.boolean(),
-  cutStyle: z.enum(["dip", "zoom"]).optional(),
-});
-
-export const brollItemSchema = z.object({
-  id: z.string(),
-  url: z.string(),
-  startFrame: z.number().int().min(0),
-  endFrame: z.number().int().positive(),
-});
-
-export const overlayItemSchema = z.object({
-  id: z.string(),
-  kind: z.enum(["video", "image"]),
-  url: z.string(),
-  startFrame: z.number().int().min(0),
-  endFrame: z.number().int().positive(),
-  anchor: z.enum(["source", "output"]).optional(),
-  x: z.number().min(0).max(1).optional(),
-  y: z.number().min(0).max(1).optional(),
-  w: z.number().min(0).max(1).optional(),
-  h: z.number().min(0).max(1).optional(),
-  volume: z.number().min(0).max(1).optional(),
-  z: z.number().optional(),
-});
-
-export const audioItemSchema = z.object({
-  id: z.string(),
-  role: z.enum(["sfx", "music"]),
-  url: z.string(),
-  startFrame: z.number().int().min(0),
-  endFrame: z.number().int().positive(),
-  trimBefore: z.number().int().min(0).optional(),
-  volume: z.number().min(0).max(1).optional(),
-  loop: z.boolean().optional(),
-  fadeInSec: z.number().min(0).optional(),
-  fadeOutSec: z.number().min(0).optional(),
-});
-
-export const framingConfigSchema = z.object({
-  version: z.number().int(),
-  source: z.object({
-    file: z.string(),
-    fps: z.number().positive(),
-    width: z.number().int().positive(),
-    height: z.number().int().positive(),
-    durationFrames: z.number().int().positive(),
-  }),
-  // v3 main track. MUST be in the schema: the render path enforces this schema
-  // via Remotion selectComposition, and zod strips unknown keys — an unlisted
-  // `clips` would be dropped and v3 renders would come out empty.
-  clips: z.array(timelineClipSchema).optional(),
-  // v1/v2 legacy layout segments — optional so v3 files (which omit it) validate
-  segments: z.array(framingSegmentSchema).optional(),
-  faceTracks: z.array(faceTrackSchema),
-  // v2 EDL + feature payloads — optional so v1 files still validate
-  clipInFrame: z.number().int().min(0).optional(),
-  clipOutFrame: z.number().int().positive().optional(),
-  captionsOriginFrame: z.number().int().min(0).optional(),
-  cuts: z.array(sourceCutSchema).optional(),
-  subtitles: subtitleConfigSchema.nullable().optional(),
-  textOverlays: z.array(textOverlaySchema).optional(),
-  music: musicConfigSchema.nullable().optional(),
-  transitions: transitionsConfigSchema.optional(),
-  broll: z.array(brollItemSchema).optional(),
-  overlays: z.array(overlayItemSchema).optional(),
-  audio: z.array(audioItemSchema).optional(),
-  sourceVolume: z.number().min(0).max(1).optional(),
-});
-
-export const shortVideoPropsSchema = z.object({
-  videoUrl: z.string(),
-  durationInFrames: z.number().int().positive(),
-  fps: z.number().positive(),
-  width: z.number().int().positive(),
-  height: z.number().int().positive(),
-  subtitles: subtitleConfigSchema.nullable(),
-  hook: hookConfigSchema.nullable(),
-  effects: effectsConfigSchema.nullable(),
-  sourceVideoUrl: z.string().nullable().optional(),
-  framing: framingConfigSchema.nullable().optional(),
-});

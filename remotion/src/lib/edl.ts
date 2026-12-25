@@ -109,7 +109,6 @@ export const toOutputFrames = (
 ): number => Math.max(1, Math.round((srcFrames / srcFps) * fps));
 
 export interface PlacedClip {
-  clipIndex: number; // index in the clip array == playback order
   clip: TimelineClip; // carries the framing props (layout, faces, keyframes, crop)
   sourceStart: number;
   sourceEnd: number; // exclusive
@@ -124,14 +123,13 @@ export const placedClips = (
 ): PlacedClip[] => {
   const out: PlacedClip[] = [];
   let cursor = 0;
-  framingToClips(framing).forEach((clip, i) => {
+  framingToClips(framing).forEach((clip) => {
     const dur = toOutputFrames(
       clip.sourceEnd - clip.sourceStart,
       framing.source.fps,
       fps
     );
     out.push({
-      clipIndex: i,
       clip,
       sourceStart: clip.sourceStart,
       sourceEnd: clip.sourceEnd,
@@ -143,29 +141,12 @@ export const placedClips = (
   return out;
 };
 
-/**
- * Kept ranges annotated with their output-timeline position — the shape the
- * composition (Sequence from/duration) and transitions consume. Thin alias over
- * placedClips so those consumers need (almost) no change; `.clip` is added so
- * the framing props travel with each placed range.
- */
-export interface PlacedRange extends SourceRange {
-  outStart: number; // output frames
-  outDuration: number; // output frames
-  clip: TimelineClip;
-}
-
-export const placedRanges = (
-  framing: FramingConfig,
-  fps: number
-): PlacedRange[] =>
-  placedClips(framing, fps).map((p) => ({
-    startFrame: p.sourceStart,
-    endFrame: p.sourceEnd,
-    outStart: p.outStart,
-    outDuration: p.outDuration,
-    clip: p.clip,
-  }));
+/** Output frame of a source frame, clamped into the placed clip `p`. */
+const toOutFrame = (p: PlacedClip, srcFrame: number, srcFps: number, fps: number): number =>
+  p.outStart +
+  Math.round(
+    ((Math.max(p.sourceStart, Math.min(srcFrame, p.sourceEnd)) - p.sourceStart) / srcFps) * fps
+  );
 
 /** Total output duration in composition frames. */
 export const outputDurationFrames = (
@@ -207,10 +188,7 @@ export const sourceToOutputAll = (
   const hits: number[] = [];
   for (const p of placedClips(framing, fps)) {
     if (srcFrame >= p.sourceStart && srcFrame < p.sourceEnd) {
-      hits.push(
-        p.outStart +
-          Math.round(((srcFrame - p.sourceStart) / framing.source.fps) * fps)
-      );
+      hits.push(toOutFrame(p, srcFrame, framing.source.fps, fps));
     }
   }
   return hits;
@@ -234,14 +212,10 @@ export const wordSourceToOutput = (
   const mid = (startSrc + endSrc) / 2;
   for (const p of placedClips(framing, fps)) {
     if (mid < p.sourceStart || mid >= p.sourceEnd) continue;
-    const toOut = (s: number) =>
-      p.outStart +
-      Math.round(
-        ((Math.max(p.sourceStart, Math.min(s, p.sourceEnd)) - p.sourceStart) /
-          srcFps) *
-          fps
-      );
-    return { outStart: toOut(startSrc), outEnd: toOut(endSrc) };
+    return {
+      outStart: toOutFrame(p, startSrc, srcFps, fps),
+      outEnd: toOutFrame(p, endSrc, srcFps, fps),
+    };
   }
   return null;
 };
@@ -272,10 +246,8 @@ export const sourceRangeToOutputWindows = (
     const a = Math.max(sStart, p.sourceStart);
     const b = Math.min(sEnd, p.sourceEnd);
     if (b <= a) continue;
-    const off = (s: number) =>
-      p.outStart + Math.round(((s - p.sourceStart) / srcFps) * fps);
-    const outStart = off(a);
-    wins.push({ outStart, outEnd: Math.max(off(b), outStart + 1), srcStart: a, srcEnd: b });
+    const outStart = toOutFrame(p, a, srcFps, fps);
+    wins.push({ outStart, outEnd: Math.max(toOutFrame(p, b, srcFps, fps), outStart + 1), srcStart: a, srcEnd: b });
   }
   return wins;
 };
@@ -345,17 +317,10 @@ export const remapCaptions = (
   });
   const out: CaptionWord[] = [];
   placedClips(framing, fps).forEach((p, occurrence) => {
-    const toOut = (s: number) =>
-      p.outStart +
-      Math.round(
-        ((Math.max(p.sourceStart, Math.min(s, p.sourceEnd)) - p.sourceStart) /
-          srcFps) *
-          fps
-      );
     for (const ws of wordSrc) {
       if (ws.midSrc < p.sourceStart || ws.midSrc >= p.sourceEnd) continue;
-      const startOut = toOut(ws.startSrc);
-      const endOut = toOut(ws.endSrc);
+      const startOut = toOutFrame(p, ws.startSrc, srcFps, fps);
+      const endOut = toOutFrame(p, ws.endSrc, srcFps, fps);
       out.push({
         // Spread keeps per-word metadata (emoji, highlight, …); only timing is rewritten.
         ...ws.w,

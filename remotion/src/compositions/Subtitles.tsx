@@ -9,7 +9,7 @@ import {
   delayRender,
   continueRender,
 } from "remotion";
-import type { SubtitleConfig, SubtitleStyle } from "../lib/types";
+import type { SubtitleConfig, SubtitleEmojiAnimation, SubtitleStyle } from "../lib/types";
 import { groupCaptionsIntoBlocks, getActiveWordIndex } from "../lib/captions";
 import { dominantDir } from "../lib/rtl";
 import { getFontStack, captionFontFaces, BUNDLED_CAPTION_FONTS } from "../lib/fonts";
@@ -96,6 +96,21 @@ function emojiRowStyle(
   };
 }
 
+/** Where each sliding emoji motion starts, as [x, y] signs (-1 = left / above). */
+const EMOJI_SLIDE: Partial<Record<SubtitleEmojiAnimation, [number, number]>> = {
+  "slide-right": [-1, 0],
+  "slide-left": [1, 0],
+  "slide-up": [0, 1],
+  "slide-up-down": [0, 1],
+  "slide-down": [0, -1],
+  "slide-bottom-right": [-1, -1],
+  "slide-diagonal-bottom-right": [-1, -1],
+  "slide-diagonal-bottom-left": [1, -1],
+  "slide-top-right": [-1, 1],
+  "slide-diagonal-top-right": [-1, 1],
+  "slide-diagonal-top-left": [1, 1],
+};
+
 function emojiItemStyle(
   style: SubtitleStyle,
   placement: "above-word" | "below-word",
@@ -115,52 +130,31 @@ function emojiItemStyle(
     easing: Easing.out(Easing.cubic),
   });
   const isAbove = placement === "above-word";
-  const normalized = animation === "pop" ? "pop-in" : animation === "bounce" ? "bounce-in" : animation;
   const popScale =
-    normalized === "pop-in" || normalized === "scale" || normalized === "bounce-in" || normalized === "bounce-in-wiggle"
+    animation === "pop-in" || animation === "scale" || animation === "bounce-in" || animation === "bounce-in-wiggle"
       ? 0.45 + p * 0.65
       : 1;
   // Bounce/float away from the caption line: up when above, down when below.
   const dir = isAbove ? -1 : 1;
   const bounceY =
-    normalized === "bounce-in" || normalized === "bounce-in-wiggle"
+    animation === "bounce-in" || animation === "bounce-in-wiggle"
       ? dir * Math.sin(p * Math.PI) * style.fontSize * 0.18
       : 0;
-  const floatY = normalized === "float" ? dir * Math.sin(frame / 6) * style.fontSize * 0.06 : 0;
+  const floatY = animation === "float" ? dir * Math.sin(frame / 6) * style.fontSize * 0.06 : 0;
   const slideDistance = style.fontSize * 0.65 * (1 - p);
-  const slideX =
-    normalized === "slide-right"
-      ? -slideDistance
-      : normalized === "slide-left"
-        ? slideDistance
-        : normalized === "slide-bottom-right" || normalized === "slide-diagonal-bottom-right"
-          ? -slideDistance
-          : normalized === "slide-top-right" || normalized === "slide-diagonal-top-right"
-            ? -slideDistance
-            : normalized === "slide-diagonal-bottom-left" || normalized === "slide-diagonal-top-left"
-              ? slideDistance
-              : 0;
-  const slideY =
-    normalized === "slide-up"
-      ? style.fontSize * 0.65 * (1 - p)
-      : normalized === "slide-up-down"
-        ? // rises from below, overshoots past the rest point, then settles
-          style.fontSize * (0.65 * (1 - p) - Math.sin(p * Math.PI) * 0.25)
-      : normalized === "slide-down"
-        ? -style.fontSize * 0.65 * (1 - p)
-        : normalized === "slide-bottom-right" || normalized === "slide-diagonal-bottom-right" || normalized === "slide-diagonal-bottom-left"
-          ? -slideDistance
-          : normalized === "slide-top-right" || normalized === "slide-diagonal-top-right" || normalized === "slide-diagonal-top-left"
-            ? slideDistance
-            : 0;
-  const wiggle = normalized === "bounce-in-wiggle" ? Math.sin(p * Math.PI * 4) * 10 * (1 - p) : 0;
-  const rotate = normalized === "rotate" ? 360 * p : wiggle;
+  const [slideFromX, slideFromY] = EMOJI_SLIDE[animation] ?? [0, 0];
+  const slideX = slideFromX * slideDistance;
+  // slide-up-down overshoots past the rest point, then settles.
+  const overshoot = animation === "slide-up-down" ? Math.sin(p * Math.PI) * 0.25 * style.fontSize : 0;
+  const slideY = slideFromY * slideDistance - overshoot;
+  const wiggle = animation === "bounce-in-wiggle" ? Math.sin(p * Math.PI * 4) * 10 * (1 - p) : 0;
+  const rotate = animation === "rotate" ? 360 * p : wiggle;
 
   return {
     display: "inline-block",
     fontSize: Math.round(style.fontSize * 0.82 * size),
     lineHeight: 1,
-    opacity: normalized === "none" ? 1 : p,
+    opacity: animation === "none" ? 1 : p,
     transform: `translate(${slideX.toFixed(1)}px, ${(slideY + bounceY + floatY).toFixed(1)}px) rotate(${rotate.toFixed(1)}deg) scale(${popScale.toFixed(3)})`,
     // Scale grows away from the caption line (bottom edge when above, top when below).
     transformOrigin: isAbove ? "center bottom" : "center top",
@@ -255,8 +249,7 @@ function captionMotion(
   // "-out" presets are EXITS: stay fully visible until the block's tail, then
   // animate out. ep is 0 for most of the block and ramps 0->1 over the last
   // ~0.42s. (Treating them as entrances previously left the caption invisible.)
-  const exitFrames = Math.min(durationFrames, Math.max(1, Math.round(0.42 * fps)));
-  const ep = easeProgress(frame - (durationFrames - exitFrames), exitFrames);
+  const ep = easeProgress(frame - (durationFrames - intro), intro);
   const dir = rtl ? -1 : 1; // flip horizontal slides for RTL
   const transformParts: string[] = [];
   let opacity: number | undefined = 1;
@@ -270,6 +263,7 @@ function captionMotion(
       break;
     case "fade":
     case "fade-in":
+    case "letter-fade-in":
       opacity = p;
       break;
     case "fade-out":
@@ -304,11 +298,6 @@ function captionMotion(
     case "slide-up-out":
       opacity = 1 - ep;
       transformParts.push(`translateY(${(-ep * 70).toFixed(1)}px)`);
-      break;
-    case "slide-up-zoom":
-      opacity = p;
-      transformParts.push(`translateY(${((1 - p) * 70).toFixed(1)}px)`);
-      transformParts.push(`scale(${(1.18 - p * 0.18).toFixed(3)})`);
       break;
     case "slide-up-zoom-out":
       opacity = 1 - ep;
@@ -351,13 +340,7 @@ function captionMotion(
     case "typewriter":
     case "typewriter-simple":
     case "slide-left-in-typewriter":
-      // Block-level no-op: typewriter "types out" the line WORD BY WORD synced to
-      // speech (each word appears at its own timestamp) — handled per-word in the
-      // render loop (typewriterWordMotion), not by a block-wide clipPath wipe.
-      opacity = 1;
-      break;
-    case "letter-fade-in":
-      opacity = p;
+      // Typed out word by word, see typewriterGate.
       break;
     case "letter-spacing-in":
     case "letter-spacing-bounce-in":
@@ -403,10 +386,7 @@ function captionMotion(
   return { opacity, transformParts, innerStyle };
 }
 
-// Returns the per-word motion as composable CSS (NO `display`) so it can be
-// merged onto the template's OWN element via cloneElement — keeping that element
-// the flex item, which preserves template layout (e.g. Podcast flexBasis:100%)
-// and the #39 RTL design. Returns null for "none" (no motion to apply).
+// Per-word motion as CSS for applyWordMotion's wrapper; null when there is none.
 function wordMotionStyle(
   animation: NonNullable<SubtitleStyle["wordAnimation"]>,
   frame: number,
@@ -421,9 +401,8 @@ function wordMotionStyle(
   const fast = animation.includes("fast");
   const dur = Math.max(1, Math.round((fast ? 0.12 : 0.22) * fps));
   const p = easeProgress(frame - wordStartFrame, dur);
-  const visible = isPast || isActive || p > 0;
   const dir = rtl ? -1 : 1; // flip horizontal slides so RTL slides in from the right
-  const style: React.CSSProperties = { opacity: visible ? 1 : 0 };
+  const style: React.CSSProperties = {};
 
   switch (animation) {
     case "fade-in":
@@ -544,7 +523,7 @@ const TAIL_MS = 320;
 const FADE_FRAMES = 8;
 
 /** Injects bundled caption @font-face rules and blocks render until they load. */
-const FontLoader: React.FC = () => {
+export const FontLoader: React.FC = () => {
   const [handle] = useState(() => delayRender("caption-fonts"));
 
   const load = useCallback(async () => {
@@ -615,7 +594,6 @@ export const Subtitles: React.FC<SubtitlesProps> = ({ config }) => {
 
   return (
     <AbsoluteFill>
-      <FontLoader />
       {blocks.map((block, i) => {
         const startFrame = Math.round((block.startMs / 1000) * fps);
         const nextStartMs = blocks[i + 1]?.startMs ?? Infinity;
@@ -664,9 +642,7 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
   const { style, position } = config;
 
   const template = getCaptionTemplate(resolveTemplateId(style));
-  // The user's font choice wins; the template's font is only the fallback
-  // (picking a style already sets style.fontFamily to its signature font).
-  const fontStack = getFontStack(style.fontFamily ?? template.font);
+  const fontStack = getFontStack(style.fontFamily);
   const uppercase = style.uppercase ?? template.uppercase ?? false;
 
   const currentTimeMs = block.startMs + (frame / fps) * 1000;
@@ -779,7 +755,7 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
     // once per line in the emoji row below, so the word renders plain here.
     return firstOfSpan[i] && emojiPlacement === "inline" ? `${text} ${word.emoji}` : text;
   });
-  const spacing = captionWordSpacing(template, wordTexts, style, uppercase);
+  const spacing = captionWordSpacing(template, wordTexts, style);
   // The spoken word (and any highlighted keyword) is drawn bigger; nudge the
   // words beside it aside by just that much while it is big.
   const pushing = !columnStack && (template.activeScale ?? 1) > 1;
@@ -878,11 +854,6 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
             accentColor: word.accentColor,
           });
 
-          // Compose the per-word animation onto the template's OWN element (no
-          // wrapper box) so it stays the flex item — preserving template layout
-          // (Podcast flexBasis:100%) and the #39 RTL design. dir="auto" handles
-          // per-word script direction; container `direction` (dominantDir) sets
-          // word order for RTL blocks.
           const motion = wordMotionStyle(
             wordAnimation,
             frame,

@@ -118,11 +118,11 @@ export default function CaptionPreview({ templateId, animate = false }) {
     const wordPush = useWordPush(SAMPLE_WORDS.length, growth, template.growFrom);
 
     const style = { ...BASE_STYLE, ...template.defaultStyle, template: template.id };
-    const fontStack = getFontStack(style.fontFamily ?? template.font);
+    const fontStack = getFontStack(style.fontFamily);
     const uppercase = style.uppercase ?? template.uppercase ?? false;
     const containerStyle = { ...captionOutlineStyle(template, style), ...(template.containerStyle?.(style) ?? {}) };
 
-    const spacing = captionWordSpacing(template, SAMPLE_WORDS, style, uppercase);
+    const spacing = captionWordSpacing(template, SAMPLE_WORDS, style);
 
 
     // Emphasis word = the longest (drives size-contrast templates like Podcast).

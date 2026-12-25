@@ -128,8 +128,6 @@ const EditorCanvas = forwardRef(function EditorCanvas(
             width: outW,
             height: outH,
             subtitles,
-            hook: null,
-            effects: null,
         }),
         [sourceUrl, framing, subtitles, durationInFrames, outW, outH]
     );

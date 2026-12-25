@@ -1,7 +1,7 @@
 import React from "react";
 import { AbsoluteFill, useCurrentFrame, useVideoConfig } from "remotion";
 import type { FramingConfig } from "../lib/types";
-import { placedRanges, outputDurationFrames } from "../lib/edl";
+import { placedClips, outputDurationFrames } from "../lib/edl";
 
 const FADE = 15; // frames for fade in/out
 const DIP = 5; // frames each side of a cut boundary for the smooth-cut dip
@@ -32,7 +32,7 @@ export const TransitionOverlay: React.FC<{ framing: FramingConfig }> = ({
   // Dip-to-black only when smooth cuts are on AND the style is dip (default).
   // The 'zoom' cut style is handled by TransitionZoom instead.
   if (t.cutCrossfade && t.cutStyle !== "zoom") {
-    const ranges = placedRanges(framing, fps);
+    const ranges = placedClips(framing, fps);
     for (let i = 1; i < ranges.length; i++) {
       const boundary = ranges[i].outStart;
       const dist = Math.abs(frame - boundary);

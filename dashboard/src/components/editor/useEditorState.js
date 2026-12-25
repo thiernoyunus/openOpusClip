@@ -1,5 +1,6 @@
 import { useReducer } from 'react';
-import { cropForFace, smoothedFaceRect, panelsForLayout } from '@remotion-src/compositions/ReframedVideo';
+import { cropForFace, smoothedFaceRect } from '@remotion-src/lib/reframe';
+import { panelsForLayout } from '@remotion-src/compositions/ReframedVideo';
 import { framingToClips, outputDurationFrames } from '@remotion-src/lib/edl';
 import { restoreRangeToClips } from './clipRestore';
 

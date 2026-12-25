@@ -2,9 +2,7 @@ import React from "react";
 import { AbsoluteFill, useVideoConfig } from "remotion";
 import { Video, Audio } from "@remotion/media";
 import type { ShortVideoProps } from "../lib/types";
-import { Subtitles } from "./Subtitles";
-import { HookOverlay } from "./HookOverlay";
-import { VideoEffects } from "./VideoEffects";
+import { FontLoader, Subtitles } from "./Subtitles";
 import { ReframedVideo } from "./ReframedVideo";
 import { BrollLayer } from "./BrollLayer";
 import { OverlaysLayer } from "./OverlaysLayer";
@@ -23,7 +21,7 @@ import { remapCaptions } from "../lib/edl";
  * 16:9 source (see ReframedVideo).
  */
 export const ShortVideo: React.FC<Record<string, unknown>> = (rawProps) => {
-  const { videoUrl, sourceVideoUrl, framing, subtitles, hook, effects } =
+  const { videoUrl, sourceVideoUrl, framing, subtitles } =
     rawProps as unknown as ShortVideoProps;
   const { fps } = useVideoConfig();
 
@@ -45,17 +43,15 @@ export const ShortVideo: React.FC<Record<string, unknown>> = (rawProps) => {
           FOOTAGE only — captions/text/overlays (layers 3+) are not scaled. */}
       {framing ? (
         <TransitionZoom framing={framing}>
-          {/* Layer 1: Base video with optional zoom/color effects */}
-          <VideoEffects config={effects}>
-            {sourceVideoUrl ? (
-              <ReframedVideo src={sourceVideoUrl} framing={framing} />
-            ) : (
-              <Video
-                src={videoUrl}
-                style={{ width: "100%", height: "100%", objectFit: "cover" }}
-              />
-            )}
-          </VideoEffects>
+          {/* Layer 1: Base video */}
+          {sourceVideoUrl ? (
+            <ReframedVideo src={sourceVideoUrl} framing={framing} />
+          ) : (
+            <Video
+              src={videoUrl}
+              style={{ width: "100%", height: "100%", objectFit: "cover" }}
+            />
+          )}
 
           {/* Layer 2: B-roll inserts (cover the base during a span). Renders
               legacy `broll[]` only — normalizeFraming migrates it into
@@ -68,16 +64,17 @@ export const ShortVideo: React.FC<Record<string, unknown>> = (rawProps) => {
         </TransitionZoom>
       ) : (
         // No framing: plain base video, no zoom transition / b-roll.
-        <VideoEffects config={effects}>
-          <Video
-            src={videoUrl}
-            style={{ width: "100%", height: "100%", objectFit: "cover" }}
-          />
-        </VideoEffects>
+        <Video
+          src={videoUrl}
+          style={{ width: "100%", height: "100%", objectFit: "cover" }}
+        />
       )}
 
       {/* Layer 3: Transitions (fade in/out, smooth cuts) — darkens picture */}
       {framing && <TransitionOverlay framing={framing} />}
+
+      {/* The caption fonts, which the text overlays use too. */}
+      <FontLoader />
 
       {/* Layer 4: Animated subtitles */}
       {effectiveSubtitles && <Subtitles config={effectiveSubtitles} />}
@@ -85,17 +82,14 @@ export const ShortVideo: React.FC<Record<string, unknown>> = (rawProps) => {
       {/* Layer 5: Free-positioned text overlays */}
       {framing && <TextOverlays framing={framing} />}
 
-      {/* Layer 6: Hook text overlay */}
-      {hook && <HookOverlay config={hook} />}
-
-      {/* Layer 7: Background music (legacy single-track field). normalizeFraming
+      {/* Layer 6: Background music (legacy single-track field). normalizeFraming
           migrates this into `audio[]` on load, so in practice this is null
           once a framing has passed through the editor. */}
       {framing?.music && (
         <Audio src={framing.music.url} volume={framing.music.volume} loop />
       )}
 
-      {/* Layer 7b: generic audio track (SFX + music), supersedes `music` */}
+      {/* Layer 6b: generic audio track (SFX + music), supersedes `music` */}
       {framing && <AudioLayer framing={framing} />}
     </AbsoluteFill>
   );

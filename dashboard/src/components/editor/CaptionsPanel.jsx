@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Type, Bookmark, Check, Sparkles, Pencil, ArrowLeft, Wand2, Eraser, Loader2 } from 'lucide-react';
 import { defaultSubtitleConfig, saveDefaultCaptionStyle } from './useEditorState';
 import { CAPTION_TEMPLATES, resolveTemplateId, getCaptionTemplate } from '@remotion-src/lib/captionTemplates';
-import { SUBTITLE_FONTS } from '@remotion-src/lib/fonts';
+import { SUBTITLE_FONTS, BUNDLED_CAPTION_FONTS } from '@remotion-src/lib/fonts';
 import { getApiUrl } from '../../config';
 import { aiHeaders, hasAiKey } from '../../lib/aiSettings';
 import CaptionPreview from './CaptionPreview';
@@ -14,7 +14,11 @@ import wordInVideo from './wordInVideo';
 const POSITIONS = ['top', 'middle', 'bottom'];
 const HIGHLIGHTS = ['#FFDD00', '#3dd68c', '#FF5C5C', '#5CA8FF', '#00E5FF', '#FFD700', '#FFFFFF'];
 const TEXT_PRESETS = ['#FFFFFF', '#000000', '#FFDD00', '#FF4444', '#00FF88', '#00BBFF', '#FF69B4'];
-const FONT_OPTIONS = Object.keys(SUBTITLE_FONTS).map((f) => ({ v: f, l: f }));
+// Only fonts every renderer has. A saved project may still use a system font, so
+// that one stays selectable for it.
+const FONT_OPTIONS = Object.keys(SUBTITLE_FONTS).filter((f) => BUNDLED_CAPTION_FONTS.includes(f));
+const fontOptions = (current) =>
+    [...FONT_OPTIONS, ...(current && !FONT_OPTIONS.includes(current) ? [current] : [])].map((f) => ({ v: f, l: f }));
 const WEIGHTS = [
     { v: '', l: 'Default' },
     { v: 300, l: 'Light' },
@@ -514,7 +518,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                 <div className="space-y-3">
                     {/* Font + weight */}
                     <div className="grid grid-cols-2 gap-2">
-                        <SelectRow label="Font" options={FONT_OPTIONS} value={st.fontFamily} onChange={(v) => setStyle({ fontFamily: v })} />
+                        <SelectRow label="Font" options={fontOptions(st.fontFamily)} value={st.fontFamily} onChange={(v) => setStyle({ fontFamily: v })} />
                         <SelectRow label="Weight" options={WEIGHTS} value={st.fontWeight ?? ''} onChange={(v) => setStyle({ fontWeight: v ? Number(v) : undefined })} />
                     </div>
 
