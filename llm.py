@@ -390,11 +390,53 @@ def _anthropic_headers(settings):
 
 
 def _json_or_raise(resp, settings):
-    # The status code leads the message so main.py's retry/classify markers
+    # The status code leads the message so the retry/classify markers below
     # ("429", "503", ...) work the same as for Gemini errors.
     if resp.status_code >= 400:
         raise RuntimeError(f"{resp.status_code} {settings.label} error: {resp.text[:500]}")
     return resp.json()
+
+
+def is_retryable_provider_error(error):
+    error_text = str(error).lower()
+    retryable_markers = [
+        "503",
+        "529",
+        "overloaded",
+        "unavailable",
+        "high demand",
+        "429",
+        "resource_exhausted",
+        "rate limit",
+        "temporarily",
+        "timeout",
+    ]
+    return any(marker in error_text for marker in retryable_markers)
+
+
+def classify_provider_error(error):
+    """Map provider exceptions to stable, provider-neutral failure labels."""
+    error_text = str(error).lower()
+    if any(marker in error_text for marker in ("429", "rate limit", "resource_exhausted")):
+        return 'provider_rate_limited'
+    if any(marker in error_text for marker in ("timeout", "timed out")):
+        return 'provider_timeout'
+    return 'provider_request_error'
+
+
+def get_gemini_retry_delay(error, fallback_seconds):
+    """Use Gemini's suggested retry delay when the API includes one."""
+    error_text = str(error)
+    patterns = [
+        r"'retryDelay':\s*'(\d+(?:\.\d+)?)s'",
+        r'"retryDelay":\s*"(\d+(?:\.\d+)?)s"',
+        r"retry in (\d+(?:\.\d+)?)s",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, error_text, re.IGNORECASE)
+        if match:
+            return min(120, max(1, int(float(match.group(1))) + 1))
+    return fallback_seconds
 
 
 def _clean_json_text(text):
