@@ -93,7 +93,7 @@ module.exports = {
   appId: 'com.openopusclip.desktop',
   productName: 'openOpusClip',
   asar: true,
-  files: ['main.js', 'preload.js', 'telemetry.js', 'updater-categories.js', 'youtube-auth.js', 'package.json'],
+  files: ['main.js', 'preload.js', 'telemetry.js', 'updater-categories.js', 'youtube-auth.js', 'python-cache.js', 'package.json'],
 
   // Resolved per-platform/arch in the beforePack hook below.
   extraResources: [

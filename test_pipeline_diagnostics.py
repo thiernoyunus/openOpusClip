@@ -9,6 +9,8 @@ import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from google import genai
+
 import app
 import main
 
@@ -110,7 +112,7 @@ def test_model_shape_failure_keeps_invalid_response_code():
             self.models = FakeModels()
 
     with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}):
-        with patch.object(main.llm.genai, "Client", FakeClient):
+        with patch.object(genai, "Client", FakeClient):
             try:
                 main.get_viral_clips(
                     {"segments": [], "text": ""},
