@@ -1343,7 +1343,9 @@ def plan_static_reframe(input_video, scene_boundaries, scene_strategies,
     # keeping each face one connected track. Still ~3x fewer detections than
     # the tracking loop's every-5-frames, with zero encode cost.
     step = max(1, min(span // 40, 15))
+    sample_frames = range(win_start, win_end, step)
     centers = []
+    lowest, highest = float('inf'), float('-inf')
     sampled = 0
     segment_votes = {}  # scene index -> {recorder_track_id: votes}
 
@@ -1355,7 +1357,7 @@ def plan_static_reframe(input_video, scene_boundaries, scene_strategies,
         # grab() decodes but skips read()'s retrieve/convert cost for the
         # frames we don't sample.
         current_f = 0
-        for f in range(win_start, win_end, step):
+        for f in sample_frames:
             while current_f < f:
                 if not cap.grab():
                     break
@@ -1376,12 +1378,20 @@ def plan_static_reframe(input_video, scene_boundaries, scene_strategies,
                     break
             target_box = tracker.get_target(candidates, f, original_width)
             if target_box:
-                centers.append(target_box[0] + target_box[2] / 2.0)
+                center = target_box[0] + target_box[2] / 2.0
+                centers.append(center)
+                lowest, highest = min(lowest, center), max(highest, center)
                 for ci, cand in enumerate(candidates):
                     if cand['box'] == target_box:
                         votes = segment_votes.setdefault(scene_idx, {})
                         votes[rec_ids[ci]] = votes.get(rec_ids[ci], 0) + 1
                         break
+            # Stop reading once the checks below can only say no: the spread
+            # never shrinks, and with over a third of all planned samples
+            # missed, faces can't reach two thirds even if the rest all hit.
+            if (highest - lowest > safe_zone_radius
+                    or (sampled - len(centers)) * 3 > len(sample_frames)):
+                break
     finally:
         cap.release()
 
