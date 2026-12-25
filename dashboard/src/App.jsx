@@ -1,3 +1,4 @@
+import { startProcessing, startFailureLogs } from './lib/startProcessing';
 import { useState, useEffect, useRef } from 'react';
 import { Scissors, Youtube, Instagram, Check, Settings, ArrowLeft, X, Terminal, Shield, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, Trash2, Film, Captions, Compass, Languages } from 'lucide-react';
 import KeyInput from './components/KeyInput';
@@ -105,6 +106,8 @@ const formatJobDuration = (seconds) => {
   if (m) return `${m}m ${s}s`;
   return `${s}s`;
 };
+
+const secondsSince = (time) => (time ? (Date.now() - time) / 1000 : null);
 
 class JobExpiredError extends Error {
   constructor(message = 'Job expired') {
@@ -247,7 +250,7 @@ function App() {
   const generateMoreRun = useRef(0);
   const fallbackDurationSeconds = (id) => {
     const project = getProjects().find((p) => p.id === id);
-    return project?.createdAt ? (Date.now() - project.createdAt) / 1000 : null;
+    return secondsSince(project?.createdAt);
   };
 
   useEffect(() => {
@@ -845,12 +848,9 @@ function App() {
     }
 
     const processUrl = getApiUrl('/api/process');
-    const res = data.type === 'url'
-      ? await fetch(processUrl, { method: 'POST', headers, body })
+    const resData = data.type === 'url'
+      ? await startProcessing(processUrl, { method: 'POST', headers, body })
       : await postVideoJob(processUrl, data.payload, fields, headers);
-
-    if (!res.ok) throw new Error(await res.text());
-    const resData = await res.json();
     const newId = resData.job_id;
     processingOperations.current.set(newId, { type: 'initial', run: newId });
     track('process_queued', {
@@ -988,7 +988,7 @@ function App() {
         failure_code: 'queueing_error',
       });
       captureError(e, { area: 'process_start' });
-      setLogs(l => [...l, `Error starting job: ${e.message}`]);
+      setLogs(startFailureLogs(e));
       return false;
     }
   };
@@ -1309,7 +1309,7 @@ function App() {
   const activeDuration = formatJobDuration(
     activeProject?.durationSeconds ??
     activeProject?.elapsedSeconds ??
-    (activeProject?.createdAt ? (Date.now() - activeProject.createdAt) / 1000 : null)
+    secondsSince(activeProject?.createdAt)
   );
 
   // Is the currently-open job still doing work in the background (an original

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { RULES, fmtTime, plain } from './subtitleRules';
+import { useClockTime } from './playClock';
 
 const EDGE_PX = 7;
 
@@ -8,7 +9,7 @@ const EDGE_PX = 7;
 // to move the playhead. Only blocks in view are drawn, so hour-long lectures
 // stay smooth.
 export default function SubtitleTimeline({
-  cues, duration, currentTime, selected, zoom, range, playing,
+  cues, duration, clock, selected, zoom, range, playing,
   onSeek, onSelect, onChange, onCommit,
 }) {
   const scrollRef = useRef(null);
@@ -27,13 +28,7 @@ export default function SubtitleTimeline({
     return () => { el.removeEventListener('scroll', update); ro.disconnect(); };
   }, []);
 
-  // Keep the playhead in view while playing, and the selected block when picked.
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el || !playing) return;
-    const x = currentTime * zoom;
-    if (x < el.scrollLeft || x > el.scrollLeft + el.clientWidth - 40) el.scrollLeft = Math.max(0, x - 80);
-  }, [currentTime, zoom, playing]);
+  // Keep the selected block in view when picked.
   useEffect(() => {
     const el = scrollRef.current;
     const c = cues[selected];
@@ -153,10 +148,24 @@ export default function SubtitleTimeline({
           );
         })}
         {/* playhead */}
-        <div className="absolute top-0 bottom-0 w-px bg-red-500 pointer-events-none z-20" style={{ left: currentTime * zoom }}>
-          <div className="w-2.5 h-2.5 -ml-[5px] bg-red-500 rounded-sm" />
-        </div>
+        <Playhead clock={clock} zoom={zoom} playing={playing} scrollRef={scrollRef} />
       </div>
+    </div>
+  );
+}
+
+// Follows the video on its own, so the blocks don't re-render on every frame.
+function Playhead({ clock, zoom, playing, scrollRef }) {
+  const x = useClockTime(clock) * zoom;
+  // Keep the playhead in view while playing.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !playing) return;
+    if (x < el.scrollLeft || x > el.scrollLeft + el.clientWidth - 40) el.scrollLeft = Math.max(0, x - 80);
+  }, [x, playing, scrollRef]);
+  return (
+    <div className="absolute top-0 bottom-0 w-px bg-red-500 pointer-events-none z-20" style={{ left: x }}>
+      <div className="w-2.5 h-2.5 -ml-[5px] bg-red-500 rounded-sm" />
     </div>
   );
 }

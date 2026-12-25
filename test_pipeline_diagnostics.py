@@ -6,6 +6,7 @@ import asyncio
 import os
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -13,6 +14,8 @@ from google import genai
 
 import app
 import main
+
+app.JOB_POLL_SECONDS = 0.05  # don't wait out the real 2 s poll in tests
 
 
 def _run_job_with_output(job_id, output):
@@ -31,6 +34,14 @@ def _run_job_with_output(job_id, output):
     finally:
         app.jobs.pop(job_id, None)
         temp_dir.cleanup()
+
+
+def test_run_logged_command_returns_when_the_command_does():
+    """A step that takes a moment must not be held until the next log tick."""
+    started = time.monotonic()
+    result = main.run_logged_command(["ffmpeg", "-version"], "Quick step", interval=30)
+    assert result.returncode == 0
+    assert time.monotonic() - started < 10
 
 
 def test_parser_accepts_only_allowlisted_markers():

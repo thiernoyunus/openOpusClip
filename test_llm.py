@@ -3,6 +3,7 @@
 import json
 
 import httpx
+import pytest
 from google import genai
 
 import llm
@@ -193,3 +194,7 @@ def test_built_in_providers_ignore_a_requested_base_url():
         ai = llm.build_settings(provider=provider, api_key="k", model="m",
                                 base_url="https://attacker.example/v1")
         assert ai.base_url == llm.PROVIDERS[provider]["base_url"]
+
+
+if __name__ == "__main__":  # without this, `python test_llm.py` "passes" having run nothing
+    raise SystemExit(pytest.main([__file__]))
