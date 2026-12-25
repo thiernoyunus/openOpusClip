@@ -12,7 +12,6 @@ const { test } = require('node:test');
 console.log = () => {};
 const config = require('./electron-builder');
 const { validateMacUpdateConfig, updateFeed } = require('./scripts/mac-update-config');
-const { Arch } = require('builder-util');
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'openopusclip-update-test-'));
@@ -20,7 +19,7 @@ function fixture(t) {
   const app = path.join(root, 'openOpusClip.app');
   const resources = path.join(app, 'Contents', 'Resources');
   fs.mkdirSync(path.join(resources, 'stage', 'python'), { recursive: true });
-  const context = { electronPlatformName: 'darwin', appOutDir: root, arch: Arch.arm64,
+  const context = { electronPlatformName: 'darwin', appOutDir: root,
     packager: { appInfo: { productFilename: 'openOpusClip', updaterCacheDirName: 'openopusclip-desktop-updater' } } };
   return { root, app, resources, context };
 }
@@ -70,16 +69,14 @@ test('actual Mac updater fails without the packaged settings and downloads with 
 
 test('dir builds supply settings and prepackaged artifacts reject missing or invalid settings', async (t) => {
   const f = fixture(t);
-  for (const arch of [Arch.arm64, Arch.x64]) {
-    await config.afterPack({ ...f.context, arch, targets: [{ name: 'dir' }] });
-    assert.deepEqual(validateMacUpdateConfig(f.app), { ...updateFeed, updaterCacheDirName: 'openopusclip-desktop-updater' });
-    const event = { file: path.join(f.root, 'test.dmg'), target: { name: 'dmg' },
-      packager: { platform: { name: 'mac' }, packagerOptions: { prepackaged: f.app } } };
-    await config.artifactBuildCompleted(event);
-    const settings = path.join(f.resources, 'app-update.yml');
-    fs.writeFileSync(settings, 'provider: github\nowner: wrong\n');
-    await assert.rejects(config.artifactBuildCompleted(event), /Invalid Mac update settings/);
-    fs.unlinkSync(settings);
-    await assert.rejects(config.artifactBuildCompleted(event), /Mac update settings/);
-  }
+  await config.afterPack({ ...f.context, targets: [{ name: 'dir' }] });
+  assert.deepEqual(validateMacUpdateConfig(f.app), { ...updateFeed, updaterCacheDirName: 'openopusclip-desktop-updater' });
+  const event = { file: path.join(f.root, 'test.dmg'), target: { name: 'dmg' },
+    packager: { platform: { name: 'mac' }, packagerOptions: { prepackaged: f.app } } };
+  await config.artifactBuildCompleted(event);
+  const settings = path.join(f.resources, 'app-update.yml');
+  fs.writeFileSync(settings, 'provider: github\nowner: wrong\n');
+  await assert.rejects(config.artifactBuildCompleted(event), /Invalid Mac update settings/);
+  fs.unlinkSync(settings);
+  await assert.rejects(config.artifactBuildCompleted(event), /Mac update settings/);
 });

@@ -64,10 +64,6 @@ const telemetry = createTelemetry({
 });
 
 ipcMain.handle('open-opus-telemetry:get-context', () => telemetry.getContext());
-ipcMain.handle('open-opus-telemetry:capture-feedback', (_event, feedback) => {
-  if (!feedback || typeof feedback !== 'object') return false;
-  return telemetry.capture('survey sent', feedback);
-});
 
 ipcMain.handle('open-opus-youtube:get-status', () => ({
   signedIn: youtubeAuth.isSignedIn(DATA),
@@ -79,7 +75,6 @@ ipcMain.handle('open-opus-youtube:sign-in', async () => {
 });
 ipcMain.handle('open-opus-youtube:sign-out', async () => {
   await youtubeAuth.signOut(DATA);
-  await syncYouTubeCookiesFile();
   return { signedIn: false };
 });
 
@@ -113,15 +108,11 @@ const spawned = {
   renderer: null,
 };
 
-// Keep a rolling tail of backend stderr so we can show something useful
-// in the timeout error dialog if the backend never comes up.
+// Rolling tails of stderr, so an error dialog can show something useful.
 const backendStderrTail = [];
-function rememberBackendStderr(chunk) {
-  const lines = chunk.toString().split('\n').filter(Boolean);
-  for (const line of lines) {
-    backendStderrTail.push(line);
-    if (backendStderrTail.length > 20) backendStderrTail.shift();
-  }
+function rememberStderr(tail, chunk) {
+  tail.push(...chunk.toString().split('\n').filter(Boolean));
+  tail.splice(0, tail.length - 20);
 }
 
 async function fatal(title, message, pendingTelemetry) {
@@ -149,71 +140,46 @@ async function fatal(title, message, pendingTelemetry) {
 
 // --- Step 1: preflight checks -------------------------------------------
 
+function failPreflight(errorCategory, title, message) {
+  const pending = telemetry.capture('desktop_stack_startup_failed', { stage: 'preflight', errorCategory });
+  fatal('openOpusClip: ' + title, message, pending);
+  return false;
+}
+
 function runPreflightChecks() {
   if (PACKAGED) {
     // In the built app the runtime is bundled; the only way these are
     // missing is a corrupt/incomplete build, so point the user at that.
     const appPy = path.join(RES, 'backend', 'app.py');
     if (!fs.existsSync(appPy)) {
-      const pending = telemetry.capture('desktop_stack_startup_failed', {
-        stage: 'preflight',
-        errorCategory: 'missing_backend_bundle',
-      });
-      fatal(
-        'openOpusClip: incomplete installation',
+      return failPreflight('missing_backend_bundle', 'incomplete installation',
         'A required file is missing from the app bundle:\n\n' +
           '  ' + appPy + '\n\n' +
-          'The app may be damaged. Please reinstall openOpusClip.'
-      , pending);
-      return false;
+          'The app may be damaged. Please reinstall openOpusClip.');
     }
-    const py = STAGED_PYTHON;
-    if (!fs.existsSync(py)) {
-      const pending = telemetry.capture('desktop_stack_startup_failed', {
-        stage: 'preflight',
-        errorCategory: 'missing_python_runtime',
-      });
-      fatal(
-        'openOpusClip: incomplete installation',
+    if (!fs.existsSync(STAGED_PYTHON)) {
+      return failPreflight('missing_python_runtime', 'incomplete installation',
         'The bundled Python runtime is missing:\n\n' +
-          '  ' + py + '\n\n' +
-          'The app may be damaged. Please reinstall openOpusClip.'
-      , pending);
-      return false;
+          '  ' + STAGED_PYTHON + '\n\n' +
+          'The app may be damaged. Please reinstall openOpusClip.');
     }
     return true;
   }
 
-  const venvDir = path.join(ROOT, '.venv');
-  if (!fs.existsSync(venvDir)) {
-    const pending = telemetry.capture('desktop_stack_startup_failed', {
-      stage: 'preflight',
-      errorCategory: 'missing_python_environment',
-    });
-    fatal(
-      'openOpusClip: missing Python environment',
+  if (!fs.existsSync(path.join(ROOT, '.venv'))) {
+    return failPreflight('missing_python_environment', 'missing Python environment',
       'The Python virtual environment (.venv) was not found.\n\n' +
         'To fix this, open a terminal in the project folder and run:\n\n' +
         (IS_WIN
           ? '  py -3.11 -m venv .venv && .venv\\Scripts\\activate && pip install -r requirements.txt'
-          : '  python3.11 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt')
-    , pending);
-    return false;
+          : '  python3.11 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt'));
   }
 
-  const dashboardIndex = path.join(ROOT, 'dashboard', 'dist', 'index.html');
-  if (!fs.existsSync(dashboardIndex)) {
-    const pending = telemetry.capture('desktop_stack_startup_failed', {
-      stage: 'preflight',
-      errorCategory: 'missing_dashboard_build',
-    });
-    fatal(
-      'openOpusClip: dashboard not built',
+  if (!fs.existsSync(path.join(ROOT, 'dashboard', 'dist', 'index.html'))) {
+    return failPreflight('missing_dashboard_build', 'dashboard not built',
       'The dashboard has not been built yet (dashboard/dist/index.html is missing).\n\n' +
         'To fix this, open a terminal in the project folder and run:\n\n' +
-        '  cd dashboard && npm run build'
-    , pending);
-    return false;
+        '  cd dashboard && npm run build');
   }
 
   return true;
@@ -310,7 +276,6 @@ function buildDevPlan() {
     : path.join(ROOT, '.venv', 'bin', 'python');
 
   return {
-    outputDir,
     backend: {
       command: pythonBin,
       args: ['-m', 'uvicorn', 'app:app', '--host', '127.0.0.1', '--port', '8000'],
@@ -401,7 +366,6 @@ function buildPackagedPlan() {
   }
 
   return {
-    outputDir,
     backend: {
       command: STAGED_PYTHON,
       args: ['-m', 'uvicorn', 'app:app', '--host', '127.0.0.1', '--port', '8000'],
@@ -441,10 +405,6 @@ function buildPackagedPlan() {
 function spawnStack() {
   const plan = buildStackPlan();
 
-  if (!fs.existsSync(plan.outputDir)) {
-    fs.mkdirSync(plan.outputDir, { recursive: true });
-  }
-
   // On darwin/linux, run children in their own process group (detached)
   // so we can kill the whole group later instead of just the immediate
   // child (uvicorn/npm often spawn their own children). Windows has no
@@ -468,7 +428,7 @@ function spawnStack() {
   backend.stdout.on('data', (d) => process.stdout.write('[backend] ' + d));
   backend.stderr.on('data', (d) => {
     process.stderr.write('[backend] ' + d);
-    rememberBackendStderr(d);
+    rememberStderr(backendStderrTail, d);
   });
   // If the executable itself can't be launched (missing/corrupt/bad perms),
   // Node emits 'error' — unhandled it would crash the whole app. The backend
@@ -534,10 +494,7 @@ function spawnStack() {
   const rendererStderrTail = [];
   renderer.stderr.on('data', (d) => {
     process.stderr.write('[renderer] ' + d);
-    for (const line of d.toString().split('\n').filter(Boolean)) {
-      rendererStderrTail.push(line);
-      if (rendererStderrTail.length > 20) rendererStderrTail.shift();
-    }
+    rememberStderr(rendererStderrTail, d);
   });
   // We deliberately don't block the window on the renderer being ready
   // (its first startup can take a while bundling, and exports happen much
@@ -545,19 +502,7 @@ function spawnStack() {
   // with a mysteriously broken Export button. A failed launch fires 'error'
   // (possibly followed by 'exit'); reportRendererDown de-dupes the two.
   let rendererReported = false;
-  function showRendererDown(detail, telemetryDetails) {
-    if (quitting || rendererReported) return;
-    rendererReported = true;
-    telemetry.capture(telemetryDetails.event, telemetryDetails.properties);
-    dialog.showErrorBox(
-      'openOpusClip: video renderer stopped',
-      detail + '\nExporting clips will not work until you restart the app.\n\n' +
-        'Last renderer output:\n\n' +
-        (rendererStderrTail.join('\n') || '(no output captured)')
-    );
-  }
-  function reportRendererDown(detail, telemetryDetails) {
-    if (quitting || rendererReported) return;
+  async function reportRendererDown(detail, event, properties) {
     // Before the window opens, probe the RENDERER's own health — not the
     // backend's. A responding renderer on 3100 means an already-running
     // instance owns the port and we're attaching to it (duplicate launch), so
@@ -565,25 +510,24 @@ function spawnStack() {
     // really did fail (e.g. a port conflict with an unrelated process) and the
     // user needs to know exports are broken. After the window is open, any
     // renderer death is a genuine in-session crash.
-    if (!windowOpen) {
-      checkUrlIsUp('http://127.0.0.1:' + RENDERER_PORT + '/health', 2000).then((up) => {
-        if (!up) showRendererDown(detail, telemetryDetails);
-      });
-      return;
-    }
-    showRendererDown(detail, telemetryDetails);
+    if (!windowOpen && await checkUrlIsUp('http://127.0.0.1:' + RENDERER_PORT + '/health', 2000)) return;
+    // Checked after the wait: 'error' and 'exit' can both be waiting here.
+    if (quitting || rendererReported) return;
+    rendererReported = true;
+    telemetry.capture(event, properties);
+    dialog.showErrorBox(
+      'openOpusClip: video renderer stopped',
+      detail + '\nExporting clips will not work until you restart the app.\n\n' +
+        'Last renderer output:\n\n' +
+        (rendererStderrTail.join('\n') || '(no output captured)')
+    );
   }
   renderer.on('error', (err) => {
     spawned.renderer = null;
     reportRendererDown(
       'The video render service could not be launched:\n\n  ' + err.message + '\n',
-      {
-        event: 'desktop_render_service_startup_failed',
-        properties: {
-          stage: 'render_service_spawn',
-          errorCategory: launchErrorCategory(err),
-        },
-      }
+      'desktop_render_service_startup_failed',
+      { stage: 'render_service_spawn', errorCategory: launchErrorCategory(err) }
     );
   });
   renderer.on('exit', (code, signal) => {
@@ -596,14 +540,12 @@ function spawnStack() {
     const how = signal ? 'signal ' + signal : 'code ' + code;
     reportRendererDown(
       'The video render service exited unexpectedly (' + how + ').\n',
+      'desktop_render_service_exited',
       {
-        event: 'desktop_render_service_exited',
-        properties: {
-          stage: 'render_service_runtime',
-          errorCategory: signal ? 'fault_signal' : 'nonzero_exit',
-          exitCode: code,
-          signal,
-        },
+        stage: 'render_service_runtime',
+        errorCategory: signal ? 'fault_signal' : 'nonzero_exit',
+        exitCode: code,
+        signal,
       }
     );
   });
@@ -644,9 +586,11 @@ async function waitForBackendThenShowWindow() {
   , pending);
 }
 
+let mainWindow = null;
+
 function createWindow() {
   windowOpen = true;
-  const win = new BrowserWindow({
+  const win = mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
     title: 'openOpusClip',
@@ -665,7 +609,6 @@ function createWindow() {
       'oom': 'out_of_memory',
       'launch-failed': 'launch_failed',
       'integrity-failure': 'integrity_failure',
-      unresponsive: 'unresponsive',
     };
     telemetry.capture('desktop_render_process_gone', {
       stage: 'renderer_process',
@@ -679,6 +622,19 @@ function createWindow() {
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:$/.test(new URL(url).protocol)) shell.openExternal(url);
     return { action: 'deny' };
+  });
+
+  // The page refuses to close while an edit is unsaved. 'close' tells a closing
+  // window apart from a reload, which is refused through the same event.
+  let closing = false;
+  win.on('close', () => { closing = true; });
+  win.webContents.on('will-prevent-unload', (event) => {
+    if (quitting) {
+      event.preventDefault(); // already settled by readyToLeave(): close anyway
+    } else if (closing) {
+      closing = false;
+      app.quit(); // waits for the save, then closes the window
+    }
   });
 
   win.loadURL(BACKEND_URL);
@@ -748,19 +704,59 @@ let windowOpen = false;
 
 let quitting = false;
 let installingUpdate = false;
-let telemetryShutdownStarted = false;
-app.on('before-quit', (event) => {
+let preparingQuit = false;
+let readyToQuit = false;
+app.on('before-quit', async (event) => {
   // quitAndInstall has already prepared its own install-and-relaunch exit.
   // Replacing that exit with a later ordinary app.quit() drops the update.
-  if (installingUpdate) return;
-  if (telemetryShutdownStarted) return;
-  telemetryShutdownStarted = true;
+  if (installingUpdate || readyToQuit) return;
   event.preventDefault();
+  if (preparingQuit) return;
+  preparingQuit = true;
+  if (!quitting && !(await readyToLeave())) {
+    preparingQuit = false;
+    return;
+  }
   quitting = true;
   killProcessGroup(spawned.backend);
   killProcessGroup(spawned.renderer);
-  telemetry.shutdown(750).finally(() => app.quit());
+  await telemetry.shutdown(750);
+  readyToQuit = true;
+  app.quit();
 });
+
+const SAVE_WAIT_MS = 5000;
+
+// Give the page a chance to save its last edit while the backend is still
+// running. Sending it a 'beforeunload' both asks whether anything is unsaved
+// and starts the save. Resolves false only if the person chooses to stay.
+async function readyToLeave() {
+  if (!mainWindow || mainWindow.isDestroyed()) return true;
+  const deadline = Date.now() + SAVE_WAIT_MS;
+  let saved;
+  do {
+    // A page that is frozen or crashed never answers, so stop waiting for it.
+    saved = await Promise.race([
+      mainWindow.webContents.executeJavaScript(
+        "window.dispatchEvent(new Event('beforeunload', { cancelable: true }))"
+      ).catch(() => undefined),
+      wait(deadline - Date.now()),
+    ]);
+    if (saved !== false) return true;
+    await wait(200);
+    if (mainWindow.isDestroyed()) return true;
+  } while (Date.now() < deadline);
+
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    type: 'warning',
+    message: 'Your latest changes could not be saved.',
+    detail: 'If you leave now, they will be lost.',
+    buttons: ['Keep Editing', 'Leave Anyway'],
+    defaultId: 0,
+    cancelId: 0,
+  });
+  return response === 1;
+}
 
 app.on('will-quit', () => {
   quitting = true;
@@ -780,20 +776,6 @@ app.on('window-all-closed', () => {
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   process.on(sig, () => app.quit());
 }
-
-let starting = false;
-app.on('activate', () => {
-  // Guard against double-spawn if the user re-activates the app (e.g.
-  // clicking the dock icon) while we're still starting up, or after all
-  // windows were closed.
-  if (starting) return;
-  if (BrowserWindow.getAllWindows().length === 0) {
-    starting = true;
-    waitForBackendThenShowWindow().finally(() => {
-      starting = false;
-    });
-  }
-});
 
 // --- Single instance ---------------------------------------------------
 // Only one openOpusClip may run at a time. A second launch focuses the existing
@@ -822,34 +804,14 @@ autoUpdater.autoDownload = false;
 // before Squirrel has staged the ZIP. Keep staging manual so Restart Now starts
 // that native handoff deterministically instead of racing it in the background.
 autoUpdater.autoInstallOnAppQuit = false;
-autoUpdater.setFeedURL({
-  provider: 'github',
-  owner: 'thiernoyunus',
-  repo: 'openOpusClip',
-});
 
 // electron-updater signals the same failure twice: the originating call
 // (checkForUpdates / downloadUpdate) rejects AND an 'error' event fires. If
 // both logged telemetry we'd double-count every failure (which is exactly what
 // inflated the updater failure numbers). So the 'error' handler is the single
 // reporter.
-//
-// Single-element stage buffer. electron-updater serializes its own
-// operations, so at most one update operation is ever in flight per
-// process. A manual "Check for Updates…" click mid-download must NOT
-// clobber the in-flight 'updater_download' stage — otherwise an eventual
-// download failure would be mis-reported as a check failure. pushUpdaterStage
-// overwrites the stage only when the new operation is intended to run; the
-// 'error' and 'update-not-available' handlers reset the stage to empty when
-// the previous operation is known to have ended, so the next operation
-// starts from a clean slate.
+// updaterStage names the operation that is running, for that report.
 let updaterStage = 'updater_check';
-function pushUpdaterStage(stage) {
-  updaterStage = stage;
-}
-function currentUpdaterStage() {
-  return updaterStage;
-}
 
 // GitHub can answer before the window exists: startup waits on the backend,
 // which can take up to 60s on a cold launch. Remember the update and prompt
@@ -907,7 +869,6 @@ function showUpdateHUD(title) {
   hud.once('ready-to-show', () => hud.show());
   let closePromise = null;
   updateHUD = {
-    setTitle(t) { if (!hud.isDestroyed()) hud.webContents.executeJavaScript(`document.getElementById('t').textContent=${JSON.stringify(t)}`).catch(() => {}); },
     update(percent, subtitle) {
       if (hud.isDestroyed()) return;
       hud.webContents.executeJavaScript(
@@ -961,7 +922,7 @@ function promptForUpdate(info) {
       return;
     }
     updateInteraction = 'download';
-    pushUpdaterStage('updater_download');
+    updaterStage = 'updater_download';
     showUpdateHUD('Downloading update…');
     autoUpdater.downloadUpdate().catch((err) => {
       // Most failures already emitted 'error'; cancellation and unexpected
@@ -1007,9 +968,10 @@ autoUpdater.on('update-not-available', () => {
 // is where we can attach a real category and code — the originating .catch()
 // blocks only tidy up and swallow the rejection.
 function handleUpdaterError(err) {
-  const failedStage = currentUpdaterStage();
+  const failedStage = updaterStage;
+  const manualCheck = _manualUpdateCheck && failedStage === 'updater_check';
   // The failing operation just ended. Reset the stage so the next
-  // operation starts clean (pushUpdaterStage will set its own).
+  // operation starts clean.
   updaterStage = '';
   _manualUpdateCheck = false;
   installingUpdate = false;
@@ -1018,16 +980,27 @@ function handleUpdaterError(err) {
     errorCategory: categorizeUpdaterError(err),
     error: err,
   });
-  if (failedStage !== 'updater_download' && failedStage !== 'updater_install') return;
+  const title = {
+    updater_check: manualCheck && 'Could not check for updates',
+    updater_download: 'Update could not be downloaded',
+    updater_install: 'Update could not be installed',
+  }[failedStage];
+  if (!title) return;
   BrowserWindow.getAllWindows()[0]?.setProgressBar(-1);
   updateInteraction = 'error';
-  const title = failedStage === 'updater_download'
-    ? 'Update could not be downloaded' : 'Update could not be installed';
+  const installFailed = failedStage === 'updater_install';
   const message = 'Please check your internet connection and try Check for Updates again. ' +
-    'If it still fails, download the latest version from github.com/thiernoyunus/openOpusClip/releases.';
+    'If it still fails, download the latest version from github.com/thiernoyunus/openOpusClip/releases.' +
+    (installFailed ? '\n\nopenOpusClip will now restart.' : '');
   // Wait for the overlay to disappear before showing the native error dialog.
   Promise.resolve(updateHUD?.close()).then(() => {
     dialog.showErrorBox(title, message);
+    if (installFailed) {
+      // The backend and renderer were stopped for the install, so this window
+      // can no longer do anything.
+      app.relaunch();
+      app.quit();
+    }
   }).finally(() => { updateInteraction = null; }).catch(() => {});
 }
 autoUpdater.on('error', handleUpdaterError);
@@ -1041,6 +1014,10 @@ autoUpdater.on('update-downloaded', async (info) => {
   await updateHUD?.close();
   const restartNow = async () => {
     updateInteraction = 'install';
+    if (!(await readyToLeave())) {
+      updateInteraction = null;
+      return;
+    }
     // The kill-and-wait below can take a few seconds with nothing on screen
     // to show for it, which is exactly the "did it freeze?" gap that's easy
     // to mistake for a hang. Put the HUD back up immediately so there's no
@@ -1057,7 +1034,7 @@ autoUpdater.on('update-downloaded', async (info) => {
     // process that is about to exit — leaving the new app with no backend at
     // all. Wait for them to actually go before handing over.
     await waitForProcessGroupsToExit([spawned.backend, spawned.renderer], 10000);
-    pushUpdaterStage('updater_install');
+    updaterStage = 'updater_install';
     // The normal before-quit handler replaces the requested quit with a later
     // app.quit() so telemetry can flush. That is correct for ordinary quits,
     // but it discards Squirrel's install-and-relaunch intent.
@@ -1098,28 +1075,18 @@ app.whenReady().then(async () => {
   //   Windows — there is no app menu; updates live at the bottom of Help, and
   //             the app-name menu's Hide/Hide Others/Unhide roles don't exist
   //             at all. A Mac-shaped menu bar there just looks broken.
-  //
-  // Disabled while no update is available; the autoUpdater events flip it
-  // on when a newer release is found.
   const updateMenuItem = {
     label: 'Check for Updates…',
+    // A source checkout has no published release to check against.
+    visible: app.isPackaged,
     click: () => {
       if (updateInteraction) return;
       _manualUpdateCheck = true;
-      pushUpdaterStage('updater_check');
+      updaterStage = 'updater_check';
       // Reported by the 'error' handler; swallow the rejection here.
       autoUpdater.checkForUpdates().catch(() => {});
     },
   };
-  if (app.isPackaged) {
-    // Not wired to .enabled yet — always clickable. If nothing is
-    // available the dialog just closes immediately, which matches
-    // Safari / Chrome behaviour when you're already up to date.
-  } else {
-    // Hide the menu item in dev mode: there is no published release to
-    // check against and it would just throw.
-    updateMenuItem.visible = false;
-  }
   const menuTemplate = IS_WIN
     ? [
         { label: 'File', submenu: [{ role: 'quit' }] },
@@ -1150,7 +1117,7 @@ app.whenReady().then(async () => {
   Menu.setApplicationMenu(Menu.buildFromTemplate(menuTemplate));
 
   if (app.isPackaged) {
-    pushUpdaterStage('updater_check');
+    updaterStage = 'updater_check';
     // Reported by the 'error' handler; swallow the rejection here.
     autoUpdater.checkForUpdates().catch(() => {});
   }

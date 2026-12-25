@@ -72,4 +72,5 @@ assert.equal(
   'social_connect:youtube:unknown:badreasonpath',
 );
 
+assert.equal(scrubText('key xai-abcdefghijklmnop'), 'key [redacted-secret]');
 console.log('analytics sanitizer self-check passed');

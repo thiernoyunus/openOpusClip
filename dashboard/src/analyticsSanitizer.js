@@ -2,7 +2,7 @@ const SENSITIVE_PROPERTY = /(?:api[_-]?key|authorization|password|secret|token|p
 const URL_PROPERTY = /(?:^|[_$])(?:current_)?url$|referrer|referring_domain|pathname|host$|^(?:href|src|action|poster)$/i;
 const URL_TEXT = /(?:https?|file|blob):\/\/[^\s)\]}>'"]+/gi;
 const LOCAL_PATH = /(?:\/[A-Za-z0-9._ -]+){2,}|[A-Za-z]:\\(?:[^\\\s]+\\)+[^\\\s]*/g;
-const API_KEY_TEXT = /\b(?:phc|sk|zern|soniox)[_-][A-Za-z0-9_-]{12,}\b|\bAIza[A-Za-z0-9_-]{30,}\b|\b(?:api[_ -]?key|token|secret|bearer)\s*[:= ]\s*[A-Za-z0-9_-]{12,}\b/gi;
+const API_KEY_TEXT = /\b(?:phc|sk|xai|zern|soniox)[_-][A-Za-z0-9_-]{12,}\b|\bAIza[A-Za-z0-9_-]{30,}\b|\b(?:api[_ -]?key|token|secret|bearer)\s*[:= ]\s*[A-Za-z0-9_-]{12,}\b/gi;
 const FILENAME_TEXT = /\b[\w .-]+\.(?:mp4|mov|mkv|webm|avi|mp3|wav|m4a|png|jpe?g|gif|webp|srt|vtt|txt|log|json|jsx?|tsx?|py)\b/gi;
 const SAFE_CONTEXT_VALUE = /[^a-zA-Z0-9._-]/g;
 const SAFE_STACK_FRAME_PLATFORMS = new Set(['node:javascript', 'web:javascript', 'hermes']);
