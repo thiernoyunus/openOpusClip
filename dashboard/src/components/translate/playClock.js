@@ -19,8 +19,8 @@ export function createClock() {
 
 export const useClockTime = (clock) => useSyncExternalStore(clock.subscribe, clock.get);
 
-// Which subtitle is on screen (-1 = none). Re-renders only when that changes.
-export const useActiveCue = (clock, cues) => useSyncExternalStore(clock.subscribe, () => {
-  const t = clock.get();
-  return cues.findIndex((c) => t >= c.start && t < c.end);
-});
+// Which subtitle is on screen at a time (-1 = none).
+export const cueAt = (cues, t) => cues.findIndex((c) => t >= c.start && t < c.end);
+
+// The one on screen now. Re-renders only when that changes.
+export const useActiveCue = (clock, cues) => useSyncExternalStore(clock.subscribe, () => cueAt(cues, clock.get()));

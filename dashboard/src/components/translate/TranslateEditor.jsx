@@ -8,7 +8,7 @@ import { getApiUrl } from '../../config';
 import { aiHeaders } from '../../lib/aiSettings';
 import { isRtl } from '../../lib/translateLanguages';
 import SubtitleTimeline from './SubtitleTimeline';
-import { createClock, useActiveCue, useClockTime } from './playClock';
+import { createClock, cueAt, useActiveCue, useClockTime } from './playClock';
 import ExportPanel from './ExportPanel';
 import { SUBTITLE_PRESETS, lineStyle, fontPxFor } from './subtitleStyles';
 import {
@@ -488,8 +488,7 @@ export default function TranslateEditor({ jobId, onClose }) {
                 onPlay={() => setPlaying(true)}
                 onPause={(e) => {
                   setPlaying(false);
-                  const t = e.currentTarget.currentTime;
-                  const i = latest.current.cues.findIndex((c) => t >= c.start && t < c.end);
+                  const i = cueAt(latest.current.cues, e.currentTarget.currentTime);
                   if (i >= 0) setSelected(i);
                 }}
                 onSeeked={(e) => clock.set(e.currentTarget.currentTime)}
@@ -573,7 +572,8 @@ export default function TranslateEditor({ jobId, onClose }) {
                 </label>
                 {aiError && <p className="text-[11px] text-red-400">{aiError}</p>}
               </div>
-              <div ref={listRef} className="flex-1 min-h-0 overflow-y-auto custom-scrollbar">
+              {/* contain: strict keeps a moving playhead from making the browser re-check every row here. */}
+              <div ref={listRef} className="flex-1 min-h-0 overflow-y-auto custom-scrollbar [contain:strict]">
                 {rows.map(({ c, i }) => (
                   <SubtitleRow
                     key={c.uid}
