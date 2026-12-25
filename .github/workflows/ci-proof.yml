@@ -5,17 +5,17 @@ on:
     branches: [claude/project-thread-ev3w7q-ci-proof]
 permissions:
   contents: read
-concurrency:
-  group: ci-proof
-  cancel-in-progress: true
 jobs:
   proof:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: ${{ fromJSON(contains(github.event.head_commit.message, '[win]') && '["windows-latest"]' || contains(github.event.head_commit.message, '[mac]') && '["macos-latest"]' || '["windows-latest","macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    concurrency:
+      group: ci-proof-${{ matrix.os }}
+      cancel-in-progress: true
     defaults:
       run:
         shell: bash
@@ -38,6 +38,7 @@ jobs:
         run: for d in remotion dashboard render-service electron; do (cd $d && npm ci --no-audit --no-fund) || exit 1; done
       - name: Build the runtime (Windows)
         if: runner.os == 'Windows'
+        shell: pwsh
         run: pwsh -File scripts/desktop/build-stage.ps1
       - name: Build the runtime (macOS)
         if: runner.os == 'macOS'
