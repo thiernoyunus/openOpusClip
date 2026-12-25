@@ -1280,6 +1280,42 @@ async def process_endpoint(
 
     return {"job_id": job_id, "status": "queued"}
 
+# --- PROTOTYPE (network hunt): resumable raw upload + local path hand-over ---
+@app.put("/api/uploads/{upload_id}")
+async def proto_raw_upload(upload_id: str, request: Request, offset: int = 0):
+    """Body is the raw bytes from `offset` on. One write, straight to the final file."""
+    if not _safe_job_id(upload_id):
+        raise HTTPException(status_code=400, detail="bad id")
+    path = os.path.join(UPLOAD_DIR, f"{upload_id}.part")
+    have = os.path.getsize(path) if os.path.exists(path) else 0
+    if offset != have:
+        raise HTTPException(status_code=409, detail=str(have))
+    with open(path, "ab") as f:
+        try:
+            async for chunk in request.stream():
+                f.write(chunk)
+        except Exception:
+            pass  # dropped connection: keep what arrived
+    return {"received": os.path.getsize(path)}
+
+@app.get("/api/uploads/{upload_id}")
+async def proto_upload_state(upload_id: str):
+    path = os.path.join(UPLOAD_DIR, f"{upload_id}.part")
+    return {"received": os.path.getsize(path) if os.path.exists(path) else 0}
+
+@app.post("/api/proto/local")
+async def proto_local(request: Request):
+    """Desktop only: Electron hands over the path; needs a per-launch secret."""
+    body = await request.json()
+    if request.headers.get("X-Local-Secret") != os.environ.get("OPENSHORTS_LOCAL_SECRET", "x"):
+        raise HTTPException(status_code=403)
+    src = body["path"]; dest = os.path.join(UPLOAD_DIR, f"{uuid.uuid4()}_{os.path.basename(src)}")
+    try:
+        os.link(src, dest)
+    except OSError:
+        shutil.copyfile(src, dest)
+    return {"path": dest}
+
 @app.get("/api/status/all")
 async def get_all_status():
     """List active jobs plus completed projects persisted on disk."""
