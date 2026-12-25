@@ -187,6 +187,12 @@ def make_client(settings):
     return _CompatClient(kind, settings)
 
 
+def output_tokens(usage):
+    """Tokens billed at the output rate. Gemini reports the model's hidden
+    "thinking" separately from the visible answer, but bills both as output."""
+    return (usage.candidates_token_count or 0) + (getattr(usage, "thoughts_token_count", None) or 0)
+
+
 def estimate_cost(model, usage):
     """(input_cost, output_cost, total_cost, basis) in USD; None where unknown.
 
@@ -199,7 +205,7 @@ def estimate_cost(model, usage):
         return None, None, None, "unknown"
     in_rate, out_rate = get_gemini_pricing(model)
     input_cost = usage.prompt_token_count / 1_000_000 * in_rate
-    output_cost = usage.candidates_token_count / 1_000_000 * out_rate
+    output_cost = output_tokens(usage) / 1_000_000 * out_rate
     return input_cost, output_cost, input_cost + output_cost, "paid_standard"
 
 
