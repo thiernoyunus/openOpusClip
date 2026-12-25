@@ -25,10 +25,6 @@ export default defineConfig(({ mode }) => {
       // Honor a harness/host-assigned port (e.g. preview tooling) when PORT is
       // set; otherwise fall back to Vite's default (5173).
       port: process.env.PORT ? Number(process.env.PORT) : undefined,
-      allowedHosts: [
-        'openshorts.app',
-        'www.openshorts.app'
-      ],
       // xfwd passes the page's own host and the visitor's address on; the backend
       // checks both, and changeOrigin hides the host.
       proxy: {

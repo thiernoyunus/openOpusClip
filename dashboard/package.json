@@ -19,9 +19,7 @@
     "@posthog/react": "^1.10.3",
     "@remotion/lottie": "4.0.550",
     "@remotion/media": "4.0.550",
-    "@remotion/media-utils": "4.0.550",
     "@remotion/player": "4.0.550",
-    "@remotion/web-renderer": "4.0.550",
     "driver.js": "^1.8.0",
     "lucide-react": "^0.344.0",
     "posthog-js": "^1.434.15",
@@ -32,8 +30,6 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.39.4",
-    "@types/react": "^18.2.64",
-    "@types/react-dom": "^18.2.21",
     "@vitejs/plugin-react": "^6.3.0",
     "autoprefixer": "^10.4.23",
     "eslint": "^9.39.4",
