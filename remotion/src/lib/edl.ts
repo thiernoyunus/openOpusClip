@@ -121,7 +121,7 @@ export interface PlacedClip {
 // clip list. Clip lists are never changed in place: every edit makes a new one.
 const placedCache = new WeakMap<
   TimelineClip[],
-  { srcFps: number; fps: number; placed: PlacedClip[] }
+  { srcFps: number; fps: number; placed: PlacedClip[]; bySource: PlacedClip[] | null }
 >();
 
 /**
@@ -139,8 +139,39 @@ export const placedClips = (
   const hit = placedCache.get(clips);
   if (hit && hit.srcFps === srcFps && hit.fps === fps) return hit.placed;
   const placed = placeClips(framing, fps);
-  placedCache.set(clips, { srcFps, fps, placed });
+  placedCache.set(clips, { srcFps, fps, placed, bySource: sortedBySource(placed) });
   return placed;
+};
+
+/** Clips in source order, or null when any of them share footage. */
+const sortedBySource = (placed: PlacedClip[]): PlacedClip[] | null => {
+  const sorted = placed
+    .filter((p) => p.sourceEnd > p.sourceStart)
+    .sort((a, b) => a.sourceStart - b.sourceStart);
+  return sorted.every((p, i) => i === 0 || p.sourceStart >= sorted[i - 1].sourceEnd)
+    ? sorted
+    : null;
+};
+
+/** The placed clips showing a source frame, in playback order. */
+const clipsShowing = (
+  framing: FramingConfig,
+  src: number,
+  fps: number
+): PlacedClip[] => {
+  const placed = placedClips(framing, fps);
+  const bySource = framing.clips && placedCache.get(framing.clips)?.bySource;
+  if (!bySource) return placed.filter((p) => src >= p.sourceStart && src < p.sourceEnd);
+  // No shared footage, so at most one clip: the last one starting by `src`.
+  let lo = 0;
+  let hi = bySource.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (bySource[mid].sourceStart <= src) lo = mid + 1;
+    else hi = mid;
+  }
+  const p = bySource[lo - 1];
+  return p && src < p.sourceEnd ? [p] : [];
 };
 
 const placeClips = (framing: FramingConfig, fps: number): PlacedClip[] => {
@@ -225,18 +256,12 @@ export const sourceToOutputAll = (
   framing: FramingConfig,
   srcFrame: number,
   fps: number
-): number[] => {
-  const hits: number[] = [];
-  for (const p of placedClips(framing, fps)) {
-    if (srcFrame >= p.sourceStart && srcFrame < p.sourceEnd) {
-      hits.push(
-        p.outStart +
-          Math.round(((srcFrame - p.sourceStart) / framing.source.fps) * fps)
-      );
-    }
-  }
-  return hits;
-};
+): number[] =>
+  clipsShowing(framing, srcFrame, fps).map(
+    (p) =>
+      p.outStart +
+      Math.round(((srcFrame - p.sourceStart) / framing.source.fps) * fps)
+  );
 
 /**
  * Map a caption word (its source start/end frames) onto a single output window,
@@ -254,18 +279,16 @@ export const wordSourceToOutput = (
 ): { outStart: number; outEnd: number } | null => {
   const srcFps = framing.source.fps;
   const mid = (startSrc + endSrc) / 2;
-  for (const p of placedClips(framing, fps)) {
-    if (mid < p.sourceStart || mid >= p.sourceEnd) continue;
-    const toOut = (s: number) =>
-      p.outStart +
-      Math.round(
-        ((Math.max(p.sourceStart, Math.min(s, p.sourceEnd)) - p.sourceStart) /
-          srcFps) *
-          fps
-      );
-    return { outStart: toOut(startSrc), outEnd: toOut(endSrc) };
-  }
-  return null;
+  const p = clipsShowing(framing, mid, fps)[0];
+  if (!p) return null;
+  const toOut = (s: number) =>
+    p.outStart +
+    Math.round(
+      ((Math.max(p.sourceStart, Math.min(s, p.sourceEnd)) - p.sourceStart) /
+        srcFps) *
+        fps
+    );
+  return { outStart: toOut(startSrc), outEnd: toOut(endSrc) };
 };
 
 export interface OutputWindow {
@@ -365,8 +388,13 @@ export const remapCaptions = (
     const endSrc = origin + Math.round((w.endMs / 1000) * srcFps);
     return { w, startSrc, endSrc, midSrc: (startSrc + endSrc) / 2 };
   });
+  const placed = placedClips(framing, fps);
+  const wordsByClip: (typeof wordSrc)[] = placed.map(() => []);
+  for (const ws of wordSrc) {
+    for (const p of clipsShowing(framing, ws.midSrc, fps)) wordsByClip[p.clipIndex].push(ws);
+  }
   const out: CaptionWord[] = [];
-  placedClips(framing, fps).forEach((p, occurrence) => {
+  placed.forEach((p, occurrence) => {
     const toOut = (s: number) =>
       p.outStart +
       Math.round(
@@ -374,8 +402,7 @@ export const remapCaptions = (
           srcFps) *
           fps
       );
-    for (const ws of wordSrc) {
-      if (ws.midSrc < p.sourceStart || ws.midSrc >= p.sourceEnd) continue;
+    for (const ws of wordsByClip[occurrence]) {
       const startOut = toOut(ws.startSrc);
       const endOut = toOut(ws.endSrc);
       out.push({

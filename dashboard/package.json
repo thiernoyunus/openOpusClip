@@ -11,6 +11,7 @@
     "test:emoji": "node src/components/editor/emojiCatalog.selfcheck.mjs",
     "test:phrase": "node src/components/editor/phraseEdit.selfcheck.mjs",
     "test:cleanup": "node src/components/editor/speechCleanup.selfcheck.mjs",
+    "test:tracks": "node src/components/editor/clipTracks.selfcheck.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

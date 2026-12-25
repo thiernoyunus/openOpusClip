@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { Loader2, AlertCircle, Captions, Crosshair, Sparkles, Type, Clapperboard, ChevronRight, ChevronDown, Check, Smartphone } from 'lucide-react';
 import { getApiUrl } from '../../config';
-import useEditorState, { defaultSubtitleConfig, loadDefaultCaptionStyle, tracksInClip, LAYOUT_PANELS } from './useEditorState';
+import useEditorState, { defaultSubtitleConfig, loadDefaultCaptionStyle, LAYOUT_PANELS } from './useEditorState';
+import { tracksInClip } from './clipTracks';
 import { outputDurationFrames, outputToSource, placedClips } from '@remotion-src/lib/edl';
 import EditorTopBar from './EditorTopBar';
 import EditorCanvas, { EDITOR_FPS } from './EditorCanvas';
