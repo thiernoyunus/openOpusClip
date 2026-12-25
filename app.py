@@ -1,4 +1,8 @@
 import os
+import errno
+import tempfile
+from contextlib import suppress
+from fastapi.routing import APIRoute
 import uuid
 import subprocess
 import threading
@@ -46,6 +50,7 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 # Configuration
 # One job at a time by default — safe for laptops. Set higher (e.g. 4-5) on
 # servers with plenty of RAM/cores; each job is a full main.py subprocess.
+JOB_POLL_SECONDS = 2.0  # how often run_job checks on a running job
 MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "1"))
 MAX_FILE_SIZE_MB = 2048  # 2GB limit
 # Output projects are kept until the user deletes them by default. Set
@@ -163,7 +168,16 @@ def _set_job_failure(job, stage=None, code=None, exit_code=None, provider=None, 
     )
     job["failure_stage"] = resolved_stage if resolved_stage in PIPELINE_STAGES else "unknown"
     resolved_code = code or job.get("failure_code") or "process_exit"
+    if resolved_code == "process_exit":
+        for line in reversed(job.get("logs", [])):
+            if re.search(r"falling back to|OPENSHORTS_STAGE:", line, re.I):
+                break
+            if re.search(r"\[Errno 28\]|: No space left on device\b|: There is not enough space on the disk", line, re.I):
+                resolved_code = "disk_full"
+                break
     resolved_code = PIPELINE_FAILURE_CODE_ALIASES.get(resolved_code, resolved_code)
+    if resolved_code == "disk_full" and not any(line.startswith("💾 Not enough free disk space") for line in job["logs"]):
+        job["logs"].append(f"💾 OpenShorts ran out of disk space. {_SPACE_ACTION}")
     job["failure_code"] = resolved_code if resolved_code in PIPELINE_FAILURE_CODES else "unknown"
     # A terminal failure must not leave the status looking active. Keep
     # last_stage and failure_stage intact for the diagnostic summary.
@@ -804,9 +818,9 @@ async def run_job(job_id, job_data):
         
         # Async wait for process with incremental updates
         while process.poll() is None:
-            await asyncio.sleep(2)
+            await asyncio.sleep(JOB_POLL_SECONDS)
             
-            # Check for partial results every 2 seconds
+            # Check for partial results on every pass
             # Look for metadata file
             try:
                 json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
@@ -913,7 +927,7 @@ async def run_job(job_id, job_data):
         jobs[job_id]['status'] = 'failed'
         jobs[job_id]['completed_at'] = time.time()
         jobs[job_id]['duration_seconds'] = jobs[job_id]['completed_at'] - jobs[job_id].get('started_at', jobs[job_id].get('created_at', jobs[job_id]['completed_at']))
-        _set_job_failure(jobs[job_id], code='backend_execution_error')
+        _set_job_failure(jobs[job_id], code='disk_full' if isinstance(e, OSError) and e.errno == errno.ENOSPC else 'backend_execution_error')
         jobs[job_id]['logs'].append(f"Execution error: {str(e)}")
         _keep_source_for_retry(job_id)
         _persist_result(job_id)
@@ -1058,7 +1072,77 @@ def _keep_source_for_retry(job_id: str) -> None:
         print(f"⚠️ Could not keep the upload for retry ({job_id}): {e}")
 
 
-@app.post("/api/process")
+_SPACE_ACTION = "Free up disk space on the computer running OpenShorts, then try again."
+
+
+def _check_upload_space(size, *, before_upload):
+    if size > MAX_FILE_SIZE_MB * 1024**2:
+        raise HTTPException(413, f"File too large. Max size {MAX_FILE_SIZE_MB}MB")
+    # Large uploads are temporarily stored by the form reader before we copy them.
+    paths = [UPLOAD_DIR]
+    if before_upload and size > 1024**2:
+        paths.append(tempfile.gettempdir())
+    required = {}
+    for path in paths:
+        try:
+            device = os.stat(path).st_dev
+            free = shutil.disk_usage(path).free
+        except OSError:
+            continue  # The actual write still reports any failure.
+        required[device] = required.get(device, 0) + size
+        if free < required[device]:
+            need = (required[device] + 1024**2 - 1) // 1024**2
+            raise HTTPException(507, f"Saving this video needs about {need:,} MiB of free space "
+                                f"including temporary copies. Only {free // 1024**2:,} MiB is available. "
+                                + _SPACE_ACTION)
+
+
+@app.get("/api/process/space")
+async def upload_space(size: int):
+    if size < 0:
+        raise HTTPException(400, "Invalid file size")
+    _check_upload_space(size, before_upload=True)
+    return {"ok": True}
+
+
+class _ProcessRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def process(request):
+            try:
+                return await handle(request)
+            except Exception as exc:
+                # FastAPI wraps errors while reading the form in an HTTP 400.
+                cause = exc
+                while cause is not None:
+                    if isinstance(cause, OSError) and cause.errno == errno.ENOSPC:
+                        raise HTTPException(507, f"OpenShorts ran out of disk space. {_SPACE_ACTION} "
+                                            f"[Errno {errno.ENOSPC}]") from exc
+                    cause = cause.__cause__
+                raise
+        return process
+
+
+async def _save_upload(file, path):
+    if file.size is not None:
+        _check_upload_space(file.size, before_upload=False)
+    target = open(path, "xb")
+    try:
+        with target:
+            size = 0
+            while content := await file.read(1024**2):
+                size += len(content)
+                if size > MAX_FILE_SIZE_MB * 1024**2:
+                    raise HTTPException(413, f"File too large. Max size {MAX_FILE_SIZE_MB}MB")
+                target.write(content)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(path)
+        raise
+
+
+
 async def process_endpoint(
     request: Request,
     file: Optional[UploadFile] = File(None),
@@ -1175,32 +1259,21 @@ async def process_endpoint(
 
     job_id = str(uuid.uuid4())
     job_output_dir = os.path.join(OUTPUT_DIR, job_id)
-    os.makedirs(job_output_dir, exist_ok=True)
-
-    # Prepare Command
-    cmd = [sys.executable, "-u", "main.py"] # -u for unbuffered
+    cmd = [sys.executable, "-u", "main.py"]
     env = _job_env(ai, transcription_engine, soniox_key)
     input_path = None
 
+    os.mkdir(job_output_dir)
     if url:
         cmd.extend(["-u", url])
     else:
-        # Save uploaded file with size limit check
-        input_path = os.path.join(UPLOAD_DIR, f"{job_id}_{file.filename}")
-
-        # Read file in chunks to check size
-        size = 0
-        limit_bytes = MAX_FILE_SIZE_MB * 1024 * 1024
-
-        with open(input_path, "wb") as buffer:
-            while content := await file.read(1024 * 1024): # Read 1MB chunks
-                size += len(content)
-                if size > limit_bytes:
-                    os.remove(input_path)
-                    shutil.rmtree(job_output_dir)
-                    raise HTTPException(status_code=413, detail=f"File too large. Max size {MAX_FILE_SIZE_MB}MB")
-                buffer.write(content)
-
+        input_path = os.path.join(UPLOAD_DIR, f"{job_id}_{os.path.basename(file.filename or 'video')}")
+        try:
+            await _save_upload(file, input_path)
+        except BaseException:
+            with suppress(OSError):
+                os.rmdir(job_output_dir)  # Only if still empty.
+            raise
         cmd.extend(["-i", input_path])
 
     cmd.extend(["--whisper-model", whisper_model])
@@ -1280,6 +1353,9 @@ async def process_endpoint(
     await job_queue.put(job_id)
 
     return {"job_id": job_id, "status": "queued"}
+
+app.router.add_api_route("/api/process", process_endpoint, methods=["POST"], route_class_override=_ProcessRoute)
+
 
 @app.get("/api/status/all")
 async def get_all_status():

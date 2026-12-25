@@ -1,3 +1,4 @@
+import { startProcessing, startFailureLogs } from './lib/startProcessing';
 import { useState, useEffect, useRef } from 'react';
 import { Youtube, Upload, FileVideo, X, Languages, KeyRound, Trash2, AlertTriangle } from 'lucide-react';
 import ProcessingModal from './components/ProcessingModal';
@@ -165,7 +166,7 @@ export default function TranslatePage({ onGoToSettings }) {
     setStatus('processing');
     setYoutubeAuthRequired(false);
     setYoutubeAuthError(null);
-    setLogs(['Queued translation…']);
+    setLogs([mode === 'file' ? 'Preparing upload…' : 'Starting video…']);
     setShowModal(true);
 
     try {
@@ -190,9 +191,7 @@ export default function TranslatePage({ onGoToSettings }) {
         body.append('file', file);
         Object.entries(fields).forEach(([k, v]) => body.append(k, String(v)));
       }
-      const res = await fetch(getApiUrl('/api/process'), { method: 'POST', headers, body });
-      if (!res.ok) throw new Error(await res.text());
-      const resData = await res.json();
+      const resData = await startProcessing(getApiUrl('/api/process'), { method: 'POST', headers, body });
       setJobId(resData.job_id);
       addProject({
         id: resData.job_id,
@@ -227,7 +226,7 @@ export default function TranslatePage({ onGoToSettings }) {
       setLogs([`Queued ${mode === 'url' ? url : file?.name || 'video'}…`]);
     } catch (e) {
       setStatus('error');
-      setLogs((l) => [...l, `Error starting job: ${e.message}`]);
+      setLogs(startFailureLogs(e));
     } finally {
       setSubmitting(false);
     }

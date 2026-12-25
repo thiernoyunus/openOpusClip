@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft, Play, Pause, Download, Scissors, Merge, Trash2, Plus, Sparkles, Minimize2,
   Undo2, Redo2, Search, ZoomIn, ZoomOut, Flag, AlertTriangle, Check, Loader2,
@@ -8,6 +8,7 @@ import { getApiUrl } from '../../config';
 import { aiHeaders } from '../../lib/aiSettings';
 import { isRtl } from '../../lib/translateLanguages';
 import SubtitleTimeline from './SubtitleTimeline';
+import { createClock, cueAt, useActiveCue, useClockTime } from './playClock';
 import ExportPanel from './ExportPanel';
 import { SUBTITLE_PRESETS, lineStyle, fontPxFor } from './subtitleStyles';
 import {
@@ -15,6 +16,14 @@ import {
 } from './subtitleRules';
 
 const HISTORY_MAX = 100;
+
+// Rule checks per subtitle, remembered: subtitles are never changed in place.
+const issueCache = new WeakMap();
+const issuesOf = (c) => {
+  let out = issueCache.get(c);
+  if (!out) issueCache.set(c, out = issues(c));
+  return out;
+};
 
 const withUids = (cues) => cues.map((c) => ({ ...c, uid: c.uid || newUid() }));
 const stripUids = (cues) => cues.map(({ uid, ...c }) => c); // eslint-disable-line no-unused-vars
@@ -43,6 +52,79 @@ function TimeBox({ value, onCommit }) {
   );
 }
 
+function ClockTime({ clock }) {
+  return fmtTime(useClockTime(clock));
+}
+
+// One subtitle in the list. Memoized: a project can have over a thousand, and
+// an edit or a new selection changes only one or two of them.
+const SubtitleRow = memo(function SubtitleRow({ c, i, active, current, editing, busy, srcRtl, tgtRtl, actions }) {
+  const probs = issuesOf(c);
+  const lines = String(c.text || '').split('\n');
+  const speed = cps(c);
+  return (
+    <div
+      data-row={i}
+      onClick={() => actions.current.select(i, c)}
+      className={`px-3 py-2.5 border-b border-edge/60 cursor-pointer ${active ? 'bg-white/[0.06]' : 'hover:bg-white/[0.03]'} ${current ? 'border-l-2 border-l-sky-400' : 'border-l-2 border-l-transparent'}`}
+    >
+      <div className="flex items-center gap-1 text-[11px] text-muted">
+        <span className="w-7 text-zinc-500">{i + 1}</span>
+        <TimeBox value={c.start} onCommit={(t) => actions.current.setTime(i, 'start', t)} />
+        <span>→</span>
+        <TimeBox value={c.end} onCommit={(t) => actions.current.setTime(i, 'end', t)} />
+        <div className="flex-1" />
+        <Tip text="Reading speed, characters per second (20 or less is comfortable)"><span className={`cursor-help ${speed > RULES.maxCps ? 'text-amber-400' : ''}`}>{Math.round(speed)} cps</span></Tip>
+        {probs.length > 0 && <Tip text={probs.map((p) => p.label).join(', ')}><span className="ml-1 inline-flex cursor-help"><AlertTriangle size={12} className="text-amber-400" /></span></Tip>}
+      </div>
+      {c.source && <div dir={srcRtl ? 'rtl' : 'auto'} className="mt-1 text-xs text-zinc-500 leading-relaxed">{c.source}</div>}
+      {editing ? (
+        <textarea
+          autoFocus
+          maxLength={1000}
+          dir={tgtRtl ? 'rtl' : 'auto'}
+          defaultValue={c.text}
+          rows={Math.max(2, lines.length)}
+          onBlur={(e) => {
+            // A long typed line gets broken like broadcast subtitles;
+            // lines you broke yourself are kept.
+            let text = e.target.value;
+            if (text.split('\n').some((l) => l.length > RULES.maxLine)) text = wrap(text);
+            if (text !== c.text) actions.current.updateCue(i, { text });
+            actions.current.setEditing(null);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') { e.currentTarget.value = c.text; e.currentTarget.blur(); }
+            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) e.currentTarget.blur();
+          }}
+          className="mt-1 w-full bg-surface border border-sky-400/60 rounded-md px-2 py-1.5 text-sm leading-snug outline-none resize-none"
+        />
+      ) : (
+        <div
+          dir={tgtRtl ? 'rtl' : 'auto'}
+          onDoubleClick={() => actions.current.setEditing(i)}
+          onClick={() => { if (active) actions.current.setEditing(i); }}
+          className={`mt-1 text-sm leading-snug whitespace-pre-wrap rounded-md px-2 py-1.5 border ${active ? 'border-edge bg-surface' : 'border-transparent'} ${plain(c.text) ? '' : 'text-zinc-600 italic'}`}
+        >
+          {plain(c.text) ? c.text : 'No translation, click to write one'}
+        </div>
+      )}
+      {active && (
+        <div className="mt-1.5 flex items-center gap-0.5 text-muted">
+          <span className="text-[10px] mr-auto">{lines.map((l) => l.length).join(' · ')} chars{probs.length ? ` · ${probs.map((p) => p.label).join(', ')}` : ''}</span>
+          <IconBtn title="Translate again" tip="Translate again: ask the AI for a fresh translation of this line" busy={busy} onClick={() => actions.current.askAi(i, '')}><Sparkles size={14} /></IconBtn>
+          <IconBtn title="Make it shorter" tip="Make it shorter: the AI rewrites it with fewer words, same meaning" busy={busy} onClick={() => actions.current.askAi(i, 'Make it noticeably shorter so it is easy to read, keep the meaning.')}><Minimize2 size={14} /></IconBtn>
+          <IconBtn title="Re-break the lines" tip="Re-break the lines: split the text into two even lines" onClick={() => actions.current.updateCue(i, { text: wrap(c.text) })}><span className="text-[10px] font-semibold">¶</span></IconBtn>
+          <IconBtn title="Split at the playhead" tip="Split in two where the playhead is" onClick={() => actions.current.split(i)}><Scissors size={14} /></IconBtn>
+          <IconBtn title="Merge with the next one" tip="Join with the next subtitle" onClick={() => actions.current.merge(i)}><Merge size={14} /></IconBtn>
+          <IconBtn title="Add a subtitle after this one" tip="Add a new empty subtitle after this one" onClick={() => actions.current.addAfter(i)}><Plus size={14} /></IconBtn>
+          <IconBtn title="Delete" tip="Delete this subtitle" onClick={() => actions.current.remove(i)}><Trash2 size={14} /></IconBtn>
+        </div>
+      )}
+    </div>
+  );
+});
+
 // The subtitle editor for a translated lecture: video with a live subtitle
 // preview, the list of subtitles (original + translation side by side), and a
 // timeline to move and stretch them. Saves on its own as you go.
@@ -54,7 +136,7 @@ export default function TranslateEditor({ jobId, onClose }) {
   const [range, setRange] = useState({ start: null, end: null });
   const [selected, setSelected] = useState(0);
   const [editing, setEditing] = useState(null);
-  const [currentTime, setCurrentTime] = useState(0);
+  const [clock] = useState(createClock);
   const [duration, setDuration] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [zoom, setZoom] = useState(60);
@@ -211,7 +293,7 @@ export default function TranslateEditor({ jobId, onClose }) {
   const seek = (t) => {
     const v = videoRef.current;
     if (v) v.currentTime = Math.max(0, Math.min(duration || t, t));
-    setCurrentTime(t);
+    clock.set(t);
   };
   const togglePlay = () => {
     const v = videoRef.current;
@@ -222,14 +304,14 @@ export default function TranslateEditor({ jobId, onClose }) {
     let raf;
     const tick = () => {
       const v = videoRef.current;
-      if (v && !v.paused) setCurrentTime(v.currentTime);
+      if (v && !v.paused) clock.set(v.currentTime);
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, []);
+  }, [clock]);
 
-  const activeIndex = useMemo(() => cues.findIndex((c) => currentTime >= c.start && currentTime < c.end), [cues, currentTime]);
+  const activeIndex = useActiveCue(clock, cues);
   // While playing, the subtitle on screen is the selected one.
   const sel = playing && activeIndex >= 0 ? activeIndex : selected;
   useEffect(() => {
@@ -266,6 +348,7 @@ export default function TranslateEditor({ jobId, onClose }) {
   // Subtitle actions
   const split = (i) => {
     const c = cues[i];
+    const currentTime = clock.get();
     const at = currentTime > c.start + 0.2 && currentTime < c.end - 0.2 ? currentTime : (c.start + c.end) / 2;
     const parts = splitCue(c, at);
     if (!parts) return;
@@ -283,7 +366,7 @@ export default function TranslateEditor({ jobId, onClose }) {
   const addAfter = (i) => {
     const prevEnd = i >= 0 ? cues[i].end : 0;
     const nextStart = i + 1 < cues.length ? cues[i + 1].start : (duration || prevEnd + 3);
-    const start = Math.max(prevEnd + RULES.minGap, i >= 0 ? prevEnd + RULES.minGap : currentTime);
+    const start = Math.max(prevEnd + RULES.minGap, i >= 0 ? prevEnd + RULES.minGap : clock.get());
     const end = Math.min(nextStart - RULES.minGap, start + 2);
     if (end - start < 0.3) return;
     const cue = { uid: newUid(), start: +start.toFixed(3), end: +end.toFixed(3), source: '', text: '' };
@@ -333,6 +416,22 @@ export default function TranslateEditor({ jobId, onClose }) {
     commit(next);
   };
 
+  const problemCount = useMemo(() => cues.filter((c) => issuesOf(c).length).length, [cues]);
+  const findCount = useMemo(() => (find ? cues.filter((c) => c.text.toLowerCase().includes(find.toLowerCase())).length : 0), [cues, find]);
+  const rows = useMemo(() => cues.map((c, i) => ({ c, i })).filter(({ c }) => !onlyProblems || issuesOf(c).length)
+    .filter(({ c }) => !find || c.text.toLowerCase().includes(find.toLowerCase()) || (c.source || '').includes(find)), [cues, onlyProblems, find]);
+
+  // The latest handlers behind one stable object, so an unchanged row can skip
+  // re-rendering.
+  const actions = useRef({});
+  useLayoutEffect(() => {
+    actions.current = {
+      setEditing: (i) => setEditing(i),
+      select: (i, c) => { setSelected(i); if (!playing) seek(c.start + 0.001); },
+      setTime, updateCue, askAi, split, merge, addAfter, remove,
+    };
+  });
+
   if (loadError) {
     return (
       <div className="h-screen flex flex-col items-center justify-center gap-4 bg-background text-fg">
@@ -351,10 +450,6 @@ export default function TranslateEditor({ jobId, onClose }) {
   const scale = Math.min(stage.w / natural.w, stage.h / natural.h) || 0;
   const box = { w: Math.floor(natural.w * scale), h: Math.floor(natural.h * scale) };
   const fontPx = fontPxFor(box.w, box.h, style.size);
-  const problemCount = cues.filter((c) => issues(c).length).length;
-  const findCount = find ? cues.filter((c) => c.text.toLowerCase().includes(find.toLowerCase())).length : 0;
-  const rows = cues.map((c, i) => ({ c, i })).filter(({ c }) => !onlyProblems || issues(c).length)
-    .filter(({ c }) => !find || c.text.toLowerCase().includes(find.toLowerCase()) || (c.source || '').includes(find));
 
   return (
     <div className="h-screen flex flex-col bg-background text-fg overflow-hidden">
@@ -393,11 +488,10 @@ export default function TranslateEditor({ jobId, onClose }) {
                 onPlay={() => setPlaying(true)}
                 onPause={(e) => {
                   setPlaying(false);
-                  const t = e.currentTarget.currentTime;
-                  const i = latest.current.cues.findIndex((c) => t >= c.start && t < c.end);
+                  const i = cueAt(latest.current.cues, e.currentTarget.currentTime);
                   if (i >= 0) setSelected(i);
                 }}
-                onSeeked={(e) => setCurrentTime(e.currentTarget.currentTime)}
+                onSeeked={(e) => clock.set(e.currentTarget.currentTime)}
                 onClick={togglePlay}
                 playsInline
               />
@@ -417,16 +511,16 @@ export default function TranslateEditor({ jobId, onClose }) {
           {/* Transport */}
           <div className="h-10 shrink-0 border-t border-edge flex items-center gap-3 px-3 text-xs">
             <button onClick={togglePlay} className="p-1.5 rounded-lg hover:bg-white/5" aria-label={playing ? 'Pause' : 'Play'}>{playing ? <Pause size={16} /> : <Play size={16} />}</button>
-            <span className="font-mono text-muted">{fmtTime(currentTime)} / {fmtTime(duration, false)}</span>
+            <span className="font-mono text-muted"><ClockTime clock={clock} /> / {fmtTime(duration, false)}</span>
             <div className="flex-1" />
             <Tip text="Export just a part of the video: move the playhead and set where the part starts and ends. It shows as a band on the timeline, and Export offers it as “Marked part”.">
               <span className="text-muted cursor-help">Export a part:</span>
             </Tip>
             <Tip text="The marked part starts at the playhead">
-              <button onClick={() => changeRange({ start: +currentTime.toFixed(3) })} className="flex items-center gap-1 px-2 py-1 rounded border border-edge hover:bg-white/5"><Flag size={12} /> {range.start != null ? `Start ${fmtTime(range.start, false)}` : 'Set start'}</button>
+              <button onClick={() => changeRange({ start: +clock.get().toFixed(3) })} className="flex items-center gap-1 px-2 py-1 rounded border border-edge hover:bg-white/5"><Flag size={12} /> {range.start != null ? `Start ${fmtTime(range.start, false)}` : 'Set start'}</button>
             </Tip>
             <Tip text="The marked part ends at the playhead">
-              <button onClick={() => changeRange({ end: +currentTime.toFixed(3) })} className="flex items-center gap-1 px-2 py-1 rounded border border-edge hover:bg-white/5"><Flag size={12} /> {range.end != null ? `End ${fmtTime(range.end, false)}` : 'Set end'}</button>
+              <button onClick={() => changeRange({ end: +clock.get().toFixed(3) })} className="flex items-center gap-1 px-2 py-1 rounded border border-edge hover:bg-white/5"><Flag size={12} /> {range.end != null ? `End ${fmtTime(range.end, false)}` : 'Set end'}</button>
             </Tip>
             {(range.start != null || range.end != null) && (
               <Tip text="Remove the marks and go back to exporting the whole video">
@@ -441,7 +535,7 @@ export default function TranslateEditor({ jobId, onClose }) {
           <SubtitleTimeline
             cues={cues}
             duration={duration}
-            currentTime={currentTime}
+            clock={clock}
             selected={sel}
             zoom={zoom}
             range={range}
@@ -478,75 +572,22 @@ export default function TranslateEditor({ jobId, onClose }) {
                 </label>
                 {aiError && <p className="text-[11px] text-red-400">{aiError}</p>}
               </div>
-              <div ref={listRef} className="flex-1 min-h-0 overflow-y-auto custom-scrollbar">
-                {rows.map(({ c, i }) => {
-                  const active = i === sel;
-                  const probs = issues(c);
-                  const lines = String(c.text || '').split('\n');
-                  const speed = cps(c);
-                  return (
-                    <div
-                      key={c.uid}
-                      data-row={i}
-                      onClick={() => { setSelected(i); if (!playing) seek(c.start + 0.001); }}
-                      className={`px-3 py-2.5 border-b border-edge/60 cursor-pointer ${active ? 'bg-white/[0.06]' : 'hover:bg-white/[0.03]'} ${i === activeIndex ? 'border-l-2 border-l-sky-400' : 'border-l-2 border-l-transparent'}`}
-                    >
-                      <div className="flex items-center gap-1 text-[11px] text-muted">
-                        <span className="w-7 text-zinc-500">{i + 1}</span>
-                        <TimeBox value={c.start} onCommit={(t) => setTime(i, 'start', t)} />
-                        <span>→</span>
-                        <TimeBox value={c.end} onCommit={(t) => setTime(i, 'end', t)} />
-                        <div className="flex-1" />
-                        <Tip text="Reading speed, characters per second (20 or less is comfortable)"><span className={`cursor-help ${speed > RULES.maxCps ? 'text-amber-400' : ''}`}>{Math.round(speed)} cps</span></Tip>
-                        {probs.length > 0 && <Tip text={probs.map((p) => p.label).join(', ')}><span className="ml-1 inline-flex cursor-help"><AlertTriangle size={12} className="text-amber-400" /></span></Tip>}
-                      </div>
-                      {c.source && <div dir={srcRtl ? 'rtl' : 'auto'} className="mt-1 text-xs text-zinc-500 leading-relaxed">{c.source}</div>}
-                      {editing === i ? (
-                        <textarea
-                          autoFocus
-                          maxLength={1000}
-                          dir={tgtRtl ? 'rtl' : 'auto'}
-                          defaultValue={c.text}
-                          rows={Math.max(2, lines.length)}
-                          onBlur={(e) => {
-                            // A long typed line gets broken like broadcast subtitles;
-                            // lines you broke yourself are kept.
-                            let text = e.target.value;
-                            if (text.split('\n').some((l) => l.length > RULES.maxLine)) text = wrap(text);
-                            if (text !== c.text) updateCue(i, { text });
-                            setEditing(null);
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Escape') { e.currentTarget.value = c.text; e.currentTarget.blur(); }
-                            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) e.currentTarget.blur();
-                          }}
-                          className="mt-1 w-full bg-surface border border-sky-400/60 rounded-md px-2 py-1.5 text-sm leading-snug outline-none resize-none"
-                        />
-                      ) : (
-                        <div
-                          dir={tgtRtl ? 'rtl' : 'auto'}
-                          onDoubleClick={() => setEditing(i)}
-                          onClick={() => { if (active) setEditing(i); }}
-                          className={`mt-1 text-sm leading-snug whitespace-pre-wrap rounded-md px-2 py-1.5 border ${active ? 'border-edge bg-surface' : 'border-transparent'} ${plain(c.text) ? '' : 'text-zinc-600 italic'}`}
-                        >
-                          {plain(c.text) ? c.text : 'No translation, click to write one'}
-                        </div>
-                      )}
-                      {active && (
-                        <div className="mt-1.5 flex items-center gap-0.5 text-muted">
-                          <span className="text-[10px] mr-auto">{lines.map((l) => l.length).join(' · ')} chars{probs.length ? ` · ${probs.map((p) => p.label).join(', ')}` : ''}</span>
-                          <IconBtn title="Translate again" tip="Translate again: ask the AI for a fresh translation of this line" busy={aiBusy === i} onClick={() => askAi(i, '')}><Sparkles size={14} /></IconBtn>
-                          <IconBtn title="Make it shorter" tip="Make it shorter: the AI rewrites it with fewer words, same meaning" busy={aiBusy === i} onClick={() => askAi(i, 'Make it noticeably shorter so it is easy to read, keep the meaning.')}><Minimize2 size={14} /></IconBtn>
-                          <IconBtn title="Re-break the lines" tip="Re-break the lines: split the text into two even lines" onClick={() => updateCue(i, { text: wrap(c.text) })}><span className="text-[10px] font-semibold">¶</span></IconBtn>
-                          <IconBtn title="Split at the playhead" tip="Split in two where the playhead is" onClick={() => split(i)}><Scissors size={14} /></IconBtn>
-                          <IconBtn title="Merge with the next one" tip="Join with the next subtitle" onClick={() => merge(i)}><Merge size={14} /></IconBtn>
-                          <IconBtn title="Add a subtitle after this one" tip="Add a new empty subtitle after this one" onClick={() => addAfter(i)}><Plus size={14} /></IconBtn>
-                          <IconBtn title="Delete" tip="Delete this subtitle" onClick={() => remove(i)}><Trash2 size={14} /></IconBtn>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+              {/* contain: strict keeps a moving playhead from making the browser re-check every row here. */}
+              <div ref={listRef} className="flex-1 min-h-0 overflow-y-auto custom-scrollbar [contain:strict]">
+                {rows.map(({ c, i }) => (
+                  <SubtitleRow
+                    key={c.uid}
+                    c={c}
+                    i={i}
+                    active={i === sel}
+                    current={i === activeIndex}
+                    editing={editing === i}
+                    busy={aiBusy === i}
+                    srcRtl={srcRtl}
+                    tgtRtl={tgtRtl}
+                    actions={actions}
+                  />
+                ))}
                 {cues.length === 0 && (
                   <button onClick={() => addAfter(-1)} className="m-3 text-sm text-muted hover:text-fg flex items-center gap-2"><Plus size={14} /> Add a subtitle</button>
                 )}

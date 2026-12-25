@@ -106,14 +106,33 @@ def test_srt_vtt_and_range():
 def test_burn_writes_video():
     with tempfile.TemporaryDirectory() as d:
         src = os.path.join(d, "in.mp4")
-        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=640x360:d=3",
-                        "-f", "lavfi", "-i", "sine=d=3", "-shortest", "-pix_fmt", "yuv420p", src], check=True)
-        cues = [{"start": 0.2, "end": 2.5, "source": "بسم الله", "text": "In the name of Allah"}]
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=640x360:d=1",
+                        "-f", "lavfi", "-i", "sine=d=1", "-shortest", "-pix_fmt", "yuv420p", src], check=True)
+        cues = [{"start": 0.2, "end": 0.8, "source": "بسم الله", "text": "In the name of Allah"}]
         for aspect, show in (("original", False), ("9:16", True)):
             out = os.path.join(d, f"out_{aspect.replace(':', 'x')}.mp4")
-            tr.burn(src, cues, out, style="bbc", aspect=aspect, show_source=show, start=0.5, end=2.5)
+            tr.burn(src, cues, out, style="bbc", aspect=aspect, show_source=show, start=0.3, end=0.7)
             w, h = tr.probe_size(out)
             assert (w, h) == ((640, 360) if aspect == "original" else (1080, 1920))
+
+
+def test_burn_reshapes_an_odd_sized_video():
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "in.mp4")
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=426x240:r=10:d=0.5",
+                        "-vf", "format=yuv444p,crop=425:239:exact=1", src], check=True)
+        assert tr.probe_size(src) == (425, 239)
+        for aspect, size in tr.ASPECTS.items():
+            if not size:
+                continue
+            out = os.path.join(d, f"out_{aspect.replace(':', 'x')}.mp4")
+            tr.burn(src, [], out, aspect=aspect)
+            assert tr.probe_size(out) == size
+            sar = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                  "stream=sample_aspect_ratio", "-of", "csv=p=0", out],
+                                 capture_output=True, text=True, check=True).stdout.strip()
+            num, den = map(int, sar.split(":"))
+            assert abs(num / den - 1) < 0.001, aspect  # square pixels (bar rounding)
 
 
 def test_missing_translations_are_asked_again():
@@ -296,3 +315,19 @@ def test_a_lasting_failure_stops_the_queued_requests():
     with pytest.raises(RuntimeError, match="401"):
         _translate(client, _events(3000))
     assert len(client.prompts) < 20  # of 50
+
+
+def test_a_stop_ends_the_side_by_side_requests():
+    client, stop = _BusyClient(), threading.Event()
+
+    def log(message):
+        if "Translated 60/" in message:  # the first batch is in, the rest is about to start
+            stop.set()
+
+    with pytest.raises(tr.Stopped):
+        tr.translate_events(_events(3000), client, "m", log=log, stop=stop)
+    assert len(client.prompts) == 1
+
+
+if __name__ == "__main__":  # without this, `python test_translate.py` "passes" having run nothing
+    raise SystemExit(pytest.main([__file__]))

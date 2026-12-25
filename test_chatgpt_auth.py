@@ -221,3 +221,7 @@ def test_chatgpt_model_list_keeps_openai_order_and_listed_only(auth, monkeypatch
     ]}))
     ai = llm.build_settings(provider="chatgpt", require_model=False)
     assert [m["id"] for m in llm.list_models(ai)] == ["gpt-6.2-sol", "gpt-6.1-sol"]
+
+
+if __name__ == "__main__":  # without this, `python test_chatgpt_auth.py` "passes" having run nothing
+    raise SystemExit(pytest.main([__file__]))
