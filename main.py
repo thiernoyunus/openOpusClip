@@ -3371,31 +3371,20 @@ def translate_chosen_clips(clips_data, transcript, args):
     client = llm.make_client(ai)
     shorts = clips_data['shorts']
     print(f"🌐 Translating {len(shorts)} clip(s) into {args.target_language} with {ai.label} ({ai.model})...")
-    def translate_one(i, clip):
-        cues = translate_mod.translate_clip(
-            transcript, float(clip['start']), float(clip['end']), client, ai.model,
-            source=args.source_language, target=args.target_language,
-            notes=args.translate_notes,
-            log=lambda m: print(f"   {m}"),
-        )
+    for i, clip in enumerate(shorts):
+        try:
+            cues = translate_mod.translate_clip(
+                transcript, float(clip['start']), float(clip['end']), client, ai.model,
+                source=args.source_language, target=args.target_language,
+                notes=args.translate_notes,
+                log=lambda m: print(f"   {m}"),
+            )
+        except Exception as e:
+            report_failure('translate', classify_provider_error(e), ai.provider, ai.model)
+            print(f"❌ Translating clip {i+1} failed: {e}")
+            sys.exit(2)
         clip['translation'] = {'target_language': args.target_language, 'cues': cues}
         print(f"   ✅ Clip {i+1}: {len(cues)} subtitle(s)")
-
-    # Clips share no context, so their requests can go out together. Any clip a
-    # busy provider turned away is then tried again on its own.
-    from concurrent.futures import ThreadPoolExecutor
-    try:
-        with ThreadPoolExecutor(max_workers=translate_mod.parallel_calls(client)) as pool:
-            jobs = [pool.submit(translate_one, i, clip) for i, clip in enumerate(shorts)]
-        for i, job in enumerate(jobs):
-            if job.exception():
-                if not translate_mod.is_temporary(job.exception()):
-                    raise job.exception()
-                translate_one(i, shorts[i])
-    except Exception as e:
-        report_failure('translate', classify_provider_error(e), ai.provider, ai.model)
-        print(f"❌ Translating the clips failed: {e}")
-        sys.exit(2)
     clips_data['translate_clips'] = {
         'target_language': args.target_language,
         'source_language': args.source_language,

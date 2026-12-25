@@ -24,7 +24,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 
 import httpx
 
@@ -269,7 +269,7 @@ def _generate(client, model, prompt):
 INTERACTIVE_MAX_WAIT = 5
 
 
-def is_temporary(error):
+def _is_temporary(error):
     """Provider errors worth waiting out: the shared rules, plus server errors
     and dropped connections."""
     return (llm.is_retryable_provider_error(error)
@@ -336,7 +336,7 @@ def translate_events(events, client, model, source="the spoken language", target
                 last = e
             except Exception as e:  # provider error: wait it out, or give up
                 wait = llm.get_gemini_retry_delay(e, min(60, 5 * 2 ** (attempt - 1)))
-                if attempt == retries or not is_temporary(e) or waited + wait > max_wait:
+                if attempt == retries or not _is_temporary(e) or waited + wait > max_wait:
                     raise
                 log(f"   ⏳ Translation batch {b // batch + 1} attempt {attempt} failed: {e}. Trying again in {wait}s...")
                 time.sleep(wait)
@@ -358,11 +358,13 @@ def translate_events(events, client, model, source="the spoken language", target
         pool = ThreadPoolExecutor(max_workers=parallel_calls(client))
         jobs = {b: pool.submit(one_batch, b) for b in starts}
         try:
-            for job in jobs.values():
+            # Stop at the first failure, wherever it is in the queue.
+            finished, _ = wait(jobs.values(), return_when=FIRST_EXCEPTION)
+            for job in finished:
                 job.result()
         except Exception as e:
             pool.shutdown(cancel_futures=True)
-            if not is_temporary(e):
+            if not _is_temporary(e):
                 raise
             # Too much at once for this provider: finish one request at a time.
             log("   ⏳ The AI provider is busy, sending one request at a time...")
