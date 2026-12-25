@@ -3,9 +3,12 @@ import time
 import cv2
 import subprocess
 import argparse
+import itertools
 import re
 import sys
 import threading
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from scenedetect import open_video, SceneManager
 from scenedetect.detectors import ContentDetector
 import os
@@ -841,6 +844,38 @@ def create_general_frame(frame, output_width, output_height):
 
     return final_frame
 
+def _eq_table(contrast, brightness_percent):
+    """Lookup table with the same integer maths as ffmpeg's eq filter."""
+    c = int(contrast * 4096)
+    b = brightness_percent * 511 // 200 - 128 - c // 32
+    return np.array([min(255, max(0, ((i * c) >> 12) + b)) for i in range(256)], np.uint8)
+
+
+# eq=brightness=0.06:contrast=1.1:saturation=1.15. ffmpeg keeps the 0.06 as a
+# float32 just under 0.06, so 100 + 6 truncates to 105; saturation has no
+# brightness part, hence the plain 100.
+_FINISH_LUMA = _eq_table(1.1, 105)
+_FINISH_CHROMA = _eq_table(1.15, 100)
+
+
+FINISH_QUEUE = 6  # finished frames held while the encoder catches up
+
+
+def finish_frame(frame):
+    """Sharpen and grade one BGR frame; returns the yuv420p bytes to encode.
+
+    Same result as ffmpeg's "unsharp=5:5:1.5,eq=brightness=0.06:contrast=1.1:
+    saturation=1.15", many times faster because OpenCV's versions are vectorized.
+    """
+    height = frame.shape[0]
+    yuv = cv2.cvtColor(frame, cv2.COLOR_BGR2YUV_I420)
+    luma = yuv[:height]
+    blurred = cv2.GaussianBlur(luma, (5, 5), 0, borderType=cv2.BORDER_REPLICATE)
+    # -0.25 makes the .5 cases round down, as ffmpeg's integer shift does.
+    luma = cv2.addWeighted(luma, 2.5, blurred, -1.5, -0.25)
+    return cv2.LUT(luma, _FINISH_LUMA).tobytes() + cv2.LUT(yuv[height:], _FINISH_CHROMA).tobytes()
+
+
 def analyze_scenes_strategy(video_path, scenes):
     """
     Analyzes each scene to determine if it should be TRACK (Single person) or GENERAL (Group/Wide).
@@ -899,8 +934,11 @@ def analyze_scenes_strategy(video_path, scenes):
     cap.release()
     return strategies
 
-def detect_scenes(video_path, start_frame=0, end_frame=None):
+def detect_scenes(video_path, start_frame=0, end_frame=None, on_frame=None):
     """Detect scenes, optionally over a frame window [start_frame, end_frame).
+
+    on_frame(frame_number, frame, position_ms) sees every frame as it is read,
+    so other work can share this decode.
 
     Returned scene boundaries are ALWAYS in absolute frame numbers of the
     input file (seeking before detection preserves the stream's timecodes).
@@ -915,9 +953,78 @@ def detect_scenes(video_path, start_frame=0, end_frame=None):
     if end_frame is not None:
         from scenedetect import FrameTimecode
         end_time = FrameTimecode(int(end_frame), fps)
+    if on_frame is not None:
+        read_frame = video.read
+        numbers = itertools.count(int(start_frame or 0))
+
+        def read_and_share(*args, **kwargs):
+            frame = read_frame(*args, **kwargs)
+            if isinstance(frame, np.ndarray):
+                on_frame(next(numbers), frame, video.position_ms)
+            return frame
+
+        video.read = read_and_share
     scene_manager.detect_scenes(video=video, end_time=end_time)
     scene_list = scene_manager.get_scene_list()
     return scene_list, fps
+
+def static_sample_step(span):
+    """Frames between face checks in plan_static_reframe (see the note there)."""
+    return max(1, min(span // 40, 15))
+
+
+class SharedFaceDetection:
+    """Finds faces on a second thread while scene detection decodes the clip, so
+    the later steps don't decode and search the same frames again.
+
+    `faces` maps frame number -> detect_face_candidates() result. It stays empty
+    (every later step then looks for itself, as before) if anything went wrong or
+    if scene detection's seek landed on a different frame than counting does.
+    """
+    def __init__(self, start_frame, end_frame):
+        self.start = start_frame
+        self.step = static_sample_step(end_frame - start_frame if end_frame else 600)
+        self.first = None  # (frame, position_ms) of the first frame seen
+        self.pending = {}
+        self.faces = {}
+        self.slots = threading.Semaphore(8)  # full-size frames waiting for detection
+        self.pool = ThreadPoolExecutor(max_workers=1)
+
+    def _detect(self, frame):
+        try:
+            return detect_face_candidates(frame)
+        finally:
+            self.slots.release()
+
+    def on_frame(self, number, frame, position_ms):
+        if self.first is None:
+            self.first = (frame, position_ms)
+        if number % DETECT_EVERY == 0 or (number - self.start) % self.step == 0:
+            self.slots.acquire()
+            self.pending[number] = self.pool.submit(self._detect, frame)
+
+    def finish(self, video_path):
+        try:
+            if self.first is not None and self._same_first_frame(video_path):
+                self.faces = {n: f.result() for n, f in self.pending.items()}
+        except Exception as e:
+            print(f"   ⚠️ Shared face detection failed ({e}); detecting per step instead.")
+        finally:
+            self.pool.shutdown(cancel_futures=True)
+            self.pending, self.first = {}, None
+
+    def _same_first_frame(self, video_path):
+        cap = cv2.VideoCapture(video_path)
+        try:
+            for _ in range(self.start):
+                if not cap.grab():
+                    return False
+            ok, frame = cap.read()
+            return (ok and abs(cap.get(cv2.CAP_PROP_POS_MSEC) - self.first[1]) < 1
+                    and np.array_equal(frame, self.first[0]))
+        finally:
+            cap.release()
+
 
 def get_video_resolution(video_path):
     cap = cv2.VideoCapture(video_path)
@@ -1283,7 +1390,7 @@ STATIC_FASTPATH = os.environ.get("OPENSHORTS_STATIC_FASTPATH", "1") != "0"
 
 def plan_static_reframe(input_video, scene_boundaries, scene_strategies,
                         original_width, original_height,
-                        output_width, output_height):
+                        output_width, output_height, known_faces=None):
     """Decide whether a single-speaker clip can be reframed with one fixed crop.
 
     Returns (crop_box, face_recorder, segment_votes, segment_keyframes) when the
@@ -1342,7 +1449,7 @@ def plan_static_reframe(input_video, scene_boundaries, scene_strategies,
     # long clips. 15 also stays under the recorder's 30-frame matching gap,
     # keeping each face one connected track. Still ~3x fewer detections than
     # the tracking loop's every-5-frames, with zero encode cost.
-    step = max(1, min(span // 40, 15))
+    step = static_sample_step(span)
     sample_frames = range(win_start, win_end, step)
     centers = []
     lowest, highest = float('inf'), float('-inf')
@@ -1358,18 +1465,20 @@ def plan_static_reframe(input_video, scene_boundaries, scene_strategies,
         # frames we don't sample.
         current_f = 0
         for f in sample_frames:
-            while current_f < f:
-                if not cap.grab():
+            candidates = (known_faces or {}).get(f)
+            if candidates is None:
+                while current_f < f:
+                    if not cap.grab():
+                        break
+                    current_f += 1
+                if current_f != f:
+                    break  # ran out of frames while skipping
+                ret, frame = cap.read()
+                if not ret:
                     break
                 current_f += 1
-            if current_f != f:
-                break  # ran out of frames while skipping
-            ret, frame = cap.read()
-            if not ret:
-                break
-            current_f += 1
+                candidates = detect_face_candidates(frame)
             sampled += 1
-            candidates = detect_face_candidates(frame)
             rec_ids = recorder.add(f, candidates)
             scene_idx = 0
             for i, (s, e) in enumerate(scene_boundaries):
@@ -1541,7 +1650,18 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
 
     print(f"🎬 Processing clip: {input_video}")
     print("   Step 1: Detecting scenes...")
-    scenes, fps = detect_scenes(input_video, start_frame=bake_in_frame, end_frame=bake_out_frame)
+    shared = SharedFaceDetection(bake_in_frame, bake_out_frame)
+    try:
+        scenes, fps = detect_scenes(input_video, start_frame=bake_in_frame,
+                                    end_frame=bake_out_frame, on_frame=shared.on_frame)
+    finally:
+        shared.finish(input_video)
+    known_faces = shared.faces
+
+    def faces_in(number, frame):
+        found = known_faces.get(number)
+        return detect_face_candidates(frame) if found is None else found
+
 
     if not scenes:
         print("   ❌ No scenes were detected. Using full video as one scene.")
@@ -1630,7 +1750,7 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
 
     static_plan = plan_static_reframe(
         input_video, scene_boundaries, scene_strategies,
-        original_width, original_height, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+        original_width, original_height, OUTPUT_WIDTH, OUTPUT_HEIGHT, known_faces)
     if static_plan is not None:
         # Single speaker, stable framing: one FFmpeg crop+scale pass instead of
         # the frame-by-frame tracking loop. Reuse the pre-pass's framing metadata.
@@ -1644,12 +1764,14 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
     else:
         command = [
             'ffmpeg', '-y', '-f', 'rawvideo', '-vcodec', 'rawvideo',
-            '-s', f'{OUTPUT_WIDTH}x{OUTPUT_HEIGHT}', '-pix_fmt', 'bgr24',
+            '-s', f'{OUTPUT_WIDTH}x{OUTPUT_HEIGHT}', '-pix_fmt', 'yuv420p',
             '-r', str(fps), '-i', '-',
-            '-vf', 'unsharp=5:5:1.5,eq=brightness=0.06:contrast=1.1:saturation=1.15',
             *video_codec_args('final'), '-an', temp_video_output
         ]
         ffmpeg_process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        # Sharpen and grade a few frames at a time, written strictly in order.
+        finish_pool = ThreadPoolExecutor(max_workers=2)
+        finishing = deque()
 
         # Skip decode up to the window start. cap.grab() frame-by-frame is the
         # reliable way — CAP_PROP_POS_FRAMES seeking is not frame-accurate.
@@ -1694,14 +1816,14 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                     # land here — the editor needs these tracks to offer split/three/four).
                     # Recorder only; never feeds speaker_tracker, so baked output is untouched.
                     if face_recorder is not None and (frame_number % DETECT_EVERY == 0 or is_scene_start):
-                        face_recorder.add(frame_number, detect_face_candidates(frame))
+                        face_recorder.add(frame_number, faces_in(frame_number, frame))
 
                 elif current_strategy == 'SPLIT':
                     # Stable two-person scene -> stacked panels, one per face.
                     # Always detect on scene-start so force_snap targets the new
                     # scene's faces, not stale positions from the previous scene.
                     if frame_number % DETECT_EVERY == 0 or is_scene_start:
-                        candidates = detect_face_candidates(frame)
+                        candidates = faces_in(frame_number, frame)
                         rec_ids = face_recorder.add(frame_number, candidates) if face_recorder is not None else []
                         # Two most prominent faces, ordered left -> right
                         top2 = sorted(candidates, key=lambda c: -c['score'])[:2]
@@ -1725,7 +1847,7 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                     # Detect every DETECT_EVERY frames for performance (env-tunable),
                     # plus on scene-start so the snap lands on the new speaker.
                     if frame_number % DETECT_EVERY == 0 or is_scene_start:
-                        candidates = detect_face_candidates(frame)
+                        candidates = faces_in(frame_number, frame)
                         rec_ids = face_recorder.add(frame_number, candidates) if face_recorder is not None else []
                         target_box = speaker_tracker.get_target(candidates, frame_number, original_width)
                         if target_box:
@@ -1771,7 +1893,9 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                 # If FFmpeg already died, stop and surface ITS error below instead of
                 # letting an opaque BrokenPipeError bubble up with no context.
                 try:
-                    ffmpeg_process.stdin.write(np.ascontiguousarray(output_frame).tobytes())
+                    finishing.append(finish_pool.submit(finish_frame, output_frame))
+                    if len(finishing) > FINISH_QUEUE:
+                        ffmpeg_process.stdin.write(finishing.popleft().result())
                 except BrokenPipeError:
                     pipe_broke = True
                     break
@@ -1780,9 +1904,12 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                 pbar.update(1)
 
         try:
+            while finishing and not pipe_broke:
+                ffmpeg_process.stdin.write(finishing.popleft().result())
             ffmpeg_process.stdin.close()
         except BrokenPipeError:
-            pass
+            pipe_broke = True
+        finish_pool.shutdown(cancel_futures=True)
         stderr_output = ffmpeg_process.stderr.read().decode(errors="replace")
         ffmpeg_process.wait()
         cap.release()
