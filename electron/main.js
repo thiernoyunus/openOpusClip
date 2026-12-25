@@ -461,7 +461,9 @@ function spawnStack() {
   console.log('Starting backend on ' + BACKEND_URL);
   const backend = spawn(plan.backend.command, plan.backend.args, {
     cwd: plan.backend.cwd,
-    env: plan.backend.env,
+    // Python on Windows otherwise writes to this pipe in an old alphabet without
+    // emoji, and the first log line that has one stops the backend.
+    env: { ...plan.backend.env, PYTHONUTF8: '1' },
     stdio: ['ignore', 'pipe', 'pipe'],
     ...groupOpts,
   });
