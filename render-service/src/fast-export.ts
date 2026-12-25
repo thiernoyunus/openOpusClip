@@ -507,10 +507,14 @@ const run = async (res: Resources, o: FastExportOptions, tmp: string, move: (fra
   console.log(`${LOG} ${total} frames in ${count} slices: ${((Date.now() - started) / 1000).toFixed(1)}s`);
 };
 
+/** What a slice's thread starts from. Under tsx (npm run dev) that needs a small step in between. */
+export const sliceWorker = new URL(
+  import.meta.url.endsWith(".ts") ? "./fast-slice.dev.mjs" : "./fast-slice.js", import.meta.url
+);
+
 /** Runs one slice on its own thread (fast-slice.ts) until its file is written. */
 const runSlice = (res: Resources, job: SliceJob, drawText: DrawText, tick: () => void): Promise<void> => {
-  // .ts under tsx (npm run dev), .js once built.
-  const worker = new Worker(new URL(`./fast-slice${path.extname(import.meta.url)}`, import.meta.url), { workerData: job });
+  const worker = new Worker(sliceWorker, { workerData: job });
   const send = (m: ToSlice) => worker.postMessage(m);
   const exited = new Promise<void>((resolve) => worker.once("exit", () => resolve()));
   res.add(async () => {
