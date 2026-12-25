@@ -2253,6 +2253,7 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
                     transcript, start_sec, end_sec, llm.make_client(ai), ai.model,
                     source=translation.get("source_language") or "auto",
                     target=translation.get("target_language") or "English",
+                    max_wait=translate_mod.INTERACTIVE_MAX_WAIT,
                 )
             except Exception as e:  # noqa: BLE001 — surface it; nothing changed yet
                 return _fail(f"Could not translate the added part: {str(e)[:200]}")
@@ -2724,7 +2725,8 @@ async def retranslate_cue(job_id: str, request: Request):
         translate_mod.translate_events(
             [event], client, ai.model, prior=context,
             source=data.get("source_language") or "the spoken language",
-            target=data.get("target_language") or "English", notes=notes, log=lambda *_: None)
+            target=data.get("target_language") or "English", notes=notes, log=lambda *_: None,
+            max_wait=translate_mod.INTERACTIVE_MAX_WAIT)
         return event.get("text", "")
 
     try:
