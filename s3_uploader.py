@@ -84,6 +84,9 @@ def upload_job_artifacts(directory, job_id):
         return
 
     for filename in os.listdir(directory):
+        # The full source video dwarfs everything else and is not a finished clip.
+        if filename == "original.mp4":
+            continue
         # Upload .mp4 clips and the metadata JSON
         if (filename.endswith(".mp4") or filename.endswith(".json")) and not filename.startswith("temp_"):
             file_path = os.path.join(directory, filename)
