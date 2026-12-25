@@ -5,7 +5,7 @@ import { captureError, track } from '../analytics';
 import RemotionPreview from './RemotionPreview';
 import { renderClipOnServer, applyRender } from '../lib/renderClip';
 import { outputDurationFrames } from '@remotion-src/lib/edl';
-import { defaultSubtitleConfig, loadDefaultCaptionStyle } from './editor/useEditorState';
+import { loadDefaultCaptionStyle } from './editor/useEditorState';
 
 const fmtTime = (s) => {
     s = Math.max(0, Math.floor(s || 0));
@@ -121,6 +121,9 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
     // engine the editor/export use, so the user sees captions WITHOUT opening
     // the editor. Only on an untouched clip (any applied edit is already baked
     // into currentVideoUrl).
+    // The default style can change in another clip's editor ("Set as default
+    // style"), so it is a dependency: untouched cards must follow it.
+    const defaultStyleKey = JSON.stringify(loadDefaultCaptionStyle());
     const previewSubtitles = React.useMemo(() => {
         if (captions.length === 0) return null;
         if (currentVideoUrl !== originalVideoUrl) return null;
@@ -132,9 +135,10 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
             if (framingCaptions.captionsInitialized) return null;
         }
         // Untouched clip → fall back to the user's default caption style, if on.
-        if (loadDefaultCaptionStyle()?.enabled !== true) return null;
-        return defaultSubtitleConfig(captions);
-    }, [captions, currentVideoUrl, originalVideoUrl, framingCaptions]);
+        const defaults = JSON.parse(defaultStyleKey);
+        if (defaults?.enabled !== true) return null;
+        return { captions, position: defaults.position, style: defaults.style };
+    }, [captions, currentVideoUrl, originalVideoUrl, framingCaptions, defaultStyleKey]);
 
     // Fetch clip duration from transcript endpoint
     // framingVersion: re-fetch after editor extends/edits so captions stay current

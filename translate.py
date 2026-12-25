@@ -266,6 +266,10 @@ def _generate(client, model, prompt):
 INTERACTIVE_MAX_WAIT = 5
 
 
+class Stopped(Exception):
+    """translate_events was told to stop (its `stop` event was set)."""
+
+
 def _is_temporary(error):
     """Provider errors worth waiting out: the shared rules, plus server errors
     and dropped connections."""
@@ -276,13 +280,15 @@ def _is_temporary(error):
 
 def translate_events(events, client, model, source="the spoken language", target="English",
                      notes="", batch=60, context_n=8, retries=3, log=print, prior=None,
-                     max_wait=240):
+                     max_wait=240, stop=None):
     """Fill events[i]['text'] with the translation, batch by batch.
 
     prior: already-translated events before these ({source, text}), shown to
     the model as context for the first batch.
     max_wait: most seconds to spend waiting on a busy provider, per batch. A
-    longer wait than that raises the provider's error straight away."""
+    longer wait than that raises the provider's error straight away.
+    stop: a threading.Event; once set, no further AI call is made, waits end
+    at once and Stopped is raised."""
     notes_block = f"\nUser instructions / glossary (follow these):\n{notes.strip()}\n" if notes and notes.strip() else ""
     for b in range(0, len(events), batch):
         chunk = events[b:b + batch]
@@ -297,6 +303,8 @@ def translate_events(events, client, model, source="the spoken language", target
         last = None
         waited = 0
         for attempt in range(1, retries + 1):
+            if stop and stop.is_set():
+                raise Stopped("Translation stopped")
             # Each try asks only for the events still missing, so a reply that
             # skips a line never turns into a silent gap in the subtitles.
             ask = [p for p in payload if not got.get(p["id"])]
@@ -320,7 +328,7 @@ def translate_events(events, client, model, source="the spoken language", target
                 if attempt == retries or not _is_temporary(e) or waited + wait > max_wait:
                     raise
                 log(f"   ⏳ Translation batch {b // batch + 1} attempt {attempt} failed: {e}. Trying again in {wait}s...")
-                time.sleep(wait)
+                stop.wait(wait) if stop else time.sleep(wait)
                 waited += wait
                 continue
             log(f"   ⚠️ Translation batch {b // batch + 1} attempt {attempt} failed: {last}")
@@ -513,8 +521,12 @@ def burn(video, cues, out_path, style="netflix", size=1.0, position="bottom", sh
         fd = fonts_dir.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
         sub += f":fontsdir='{fd}'"
     if target:
-        vf = (f"[0:v]split[a][b];[a]scale={w}:{h}:force_original_aspect_ratio=increase,"
-              f"crop={w}:{h},boxblur=24:2[bg];[b]scale={w}:{h}:force_original_aspect_ratio=decrease[fg];"
+        # Blur the fill at a third of the size, then enlarge it: same look, much
+        # faster. Every ASPECTS size divides by 3 into even numbers, so the
+        # pixel shape stays exact (a quarter would skew 4:5).
+        bw, bh = w // 3, h // 3
+        vf = (f"[0:v]split[a][b];[a]scale={bw}:{bh}:force_original_aspect_ratio=increase,"
+              f"crop={bw}:{bh},boxblur=8:2,scale={w}:{h}[bg];[b]scale={w}:{h}:force_original_aspect_ratio=decrease[fg];"
               f"[bg][fg]overlay=(W-w)/2:(H-h)/2,{sub}[v]")
     else:
         vf = f"[0:v]scale={w}:{h},{sub}[v]"
@@ -615,7 +627,7 @@ def clip_transcript(transcript, start, end):
 
 
 def translate_clip(transcript, start, end, client, model, source="auto", target="English",
-                   notes="", log=print, max_wait=240):
+                   notes="", log=print, max_wait=240, stop=None):
     """Translated subtitles for one clip, timed from the clip's start (seconds)."""
     events = segment_events(clip_transcript(transcript, start, end))
     if not events:
@@ -623,7 +635,7 @@ def translate_clip(transcript, start, end, client, model, source="auto", target=
     detected = transcript.get("language")
     src = source if source and source != "auto" else (detected or "the spoken language (detect it)")
     translate_events(events, client, model, source=src, target=target, notes=notes, log=log,
-                     max_wait=max_wait)
+                     max_wait=max_wait, stop=stop)
     for e in events:
         e["start"] = max(0.0, e["start"] - start)
         e["end"] = max(e["start"] + 0.2, min(end, e["end"]) - start)
