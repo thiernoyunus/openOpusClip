@@ -1,4 +1,5 @@
 import math
+import errno
 import time
 import cv2
 import subprocess
@@ -6,6 +7,7 @@ import argparse
 import re
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from scenedetect import open_video, SceneManager
 from scenedetect.detectors import ContentDetector
 import os
@@ -17,7 +19,7 @@ import yt_dlp
 from google.genai import types
 from dotenv import load_dotenv
 import json
-from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, resolve_backend, transcribe
+from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, release_models, resolve_backend, transcribe
 from ffmpeg_utils import video_codec_args
 from gemini_models import DEFAULT_GEMINI_MODEL
 import llm
@@ -299,6 +301,11 @@ def get_face_detection():
     return det
 
 
+def _check_ffmpeg_space(stderr, stage):
+    if re.search(r"No space left on device|There is not enough space on the disk|Disk quota exceeded", stderr, re.I):
+        raise PipelineFailure(stage, 'disk_full', f"FFmpeg details: {stderr[-2000:]}", provider='ffmpeg')
+
+
 def run_logged_command(command, label, output_path=None, check=False, interval=10,
                        failure_stage=None, failure_code=None,
                        failure_provider=None, failure_model=None):
@@ -309,8 +316,14 @@ def run_logged_command(command, label, output_path=None, check=False, interval=1
     # A temp file has no such limit and avoids spinning up a reader thread.
     with tempfile.TemporaryFile() as stderr_file:
         process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=stderr_file)
-        while process.poll() is None:
-            time.sleep(interval)
+        # wait() returns the moment ffmpeg exits; `interval` only paces the log
+        # line (sleeping it out held every short step for a full 10s).
+        while True:
+            try:
+                process.wait(timeout=interval)
+                break
+            except subprocess.TimeoutExpired:
+                pass
             message = f"   ⏳ {label} still running ({time.time() - start:.0f}s)"
             if output_path and os.path.exists(output_path):
                 message += f", output {os.path.getsize(output_path) / (1024 * 1024):.1f} MB"
@@ -320,6 +333,7 @@ def run_logged_command(command, label, output_path=None, check=False, interval=1
         stderr = stderr_file.read()
     if process.returncode != 0:
         print(f"   ❌ {label} failed (exit code {process.returncode}).")
+        _check_ffmpeg_space(stderr.decode(errors='replace'), failure_stage or 'extract')
         if check:
             if failure_stage:
                 raise PipelineFailure(
@@ -1507,9 +1521,73 @@ def render_static_crop(input_video, temp_video_output, crop_box, fps,
     )
 
 
+def add_audio_and_save(input_video, temp_video_output, temp_audio_output, final_output_video,
+                       fps, window_active, bake_in_frame, bake_end_frame):
+    """Steps 5-6 of the reframe: cut the clip's audio and join it to the silent video."""
+    print("\n   🔊 Step 5: Extracting audio...")
+    if window_active:
+        # Only the baked window's audio; re-encode so the cut is sample-accurate
+        # (stream copy can only cut on packet boundaries).
+        # float(): fps can be a Fraction (NTSC 30000/1001); str() on a Fraction
+        # yields "3003/1000", which ffmpeg -ss/-to reject -> silent clip.
+        in_seconds = bake_in_frame / float(fps)
+        out_seconds = bake_end_frame / float(fps)
+        audio_extract_command = [
+            'ffmpeg', '-y', '-ss', str(in_seconds), '-to', str(out_seconds),
+            '-i', input_video, '-vn', '-c:a', 'aac', temp_audio_output
+        ]
+    else:
+        audio_extract_command = [
+            'ffmpeg', '-y', '-i', input_video, '-vn', '-acodec', 'copy', temp_audio_output
+        ]
+    try:
+        run_logged_command(audio_extract_command, "Extracting audio", temp_audio_output, check=True)
+    except subprocess.CalledProcessError:
+        print("\n   ❌ Audio extraction failed (maybe no audio?). Proceeding without audio.")
+        pass
+
+    print("\n   ✨ Step 6: Merging...")
+    if os.path.exists(temp_audio_output):
+        merge_command = [
+            'ffmpeg', '-y', '-i', temp_video_output, '-i', temp_audio_output,
+            '-c:v', 'copy', '-c:a', 'copy', final_output_video
+        ]
+    else:
+         merge_command = [
+            'ffmpeg', '-y', '-i', temp_video_output,
+            '-c:v', 'copy', final_output_video
+        ]
+        
+    try:
+        run_logged_command(
+            merge_command,
+            "Merging audio/video",
+            final_output_video,
+            check=True,
+            failure_stage='finalize',
+            failure_code='ffmpeg_merge_error',
+            failure_provider='ffmpeg',
+            failure_model='ffmpeg',
+        )
+        print(f"   ✅ Clip saved to {final_output_video}")
+    except PipelineFailure:
+        print("\n   ❌ Final merge failed.")
+        raise
+    except subprocess.CalledProcessError as e:
+        print("\n   ❌ Final merge failed.")
+        print("   Stderr:", e.stderr.decode(errors="replace"))
+        raise PipelineFailure(
+            'finalize',
+            'ffmpeg_merge_error',
+            "Final merge failed. Stderr:\n" + (e.stderr.decode(errors="replace")[-2000:] or "(empty)"),
+            provider='ffmpeg',
+            model='ffmpeg',
+        ) from e
+
+
 def process_video_to_vertical(input_video, final_output_video, framing_output_path=None,
                               framing_source_override=None, aspect_ratio="9:16",
-                              bake_in_frame=0, bake_out_frame=None):
+                              bake_in_frame=0, bake_out_frame=None, analysis_only=False):
     """
     Core logic to convert horizontal video to vertical using scene detection and Active Speaker Tracking (MediaPipe).
 
@@ -1525,6 +1603,9 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
     recorded framing coordinates stay in ABSOLUTE input-file frames, so when
     the input is the padded source they are already padded-source coordinates
     (the framing writer applies no extra offset in that case).
+
+    analysis_only makes the same framing decisions and writes the same
+    framing.json, but builds no output video.
     """
     # Define temporary file paths based on the output name
     base_name = os.path.splitext(final_output_video)[0]
@@ -1638,9 +1719,10 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
         cap.release()
         print("   ⚡ Single speaker with stable framing → one-pass static crop "
               "(skipping per-frame tracking).")
-        render_static_crop(
-            input_video, temp_video_output, crop_box, fps,
-            OUTPUT_WIDTH, OUTPUT_HEIGHT, bake_in_frame, bake_end_frame, window_active)
+        if not analysis_only:
+            render_static_crop(
+                input_video, temp_video_output, crop_box, fps,
+                OUTPUT_WIDTH, OUTPUT_HEIGHT, bake_in_frame, bake_end_frame, window_active)
     else:
         command = [
             'ffmpeg', '-y', '-f', 'rawvideo', '-vcodec', 'rawvideo',
@@ -1649,7 +1731,9 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
             '-vf', 'unsharp=5:5:1.5,eq=brightness=0.06:contrast=1.1:saturation=1.15',
             *video_codec_args('final'), '-an', temp_video_output
         ]
-        ffmpeg_process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        ffmpeg_process = None if analysis_only else subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        scene_starts = {s for s, _ in scene_boundaries}
 
         # Skip decode up to the window start. cap.grab() frame-by-frame is the
         # reliable way — CAP_PROP_POS_FRAMES seeking is not frame-accurate.
@@ -1665,7 +1749,10 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
             while cap.isOpened():
                 if bake_out_frame is not None and frame_number >= bake_out_frame:
                     break
-                ret, frame = cap.read()
+                if analysis_only and frame_number % DETECT_EVERY and frame_number not in scene_starts:
+                    ret, frame = cap.grab(), None  # no face detection on this frame: pixels unused
+                else:
+                    ret, frame = cap.read()
                 if not ret:
                     break
 
@@ -1684,7 +1771,7 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                 # Apply Strategy
                 if current_strategy == 'GENERAL':
                     # "Plano General" -> Blur Background + Fit Width
-                    output_frame = create_general_frame(frame, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+                    output_frame = None if analysis_only else create_general_frame(frame, OUTPUT_WIDTH, OUTPUT_HEIGHT)
 
                     # Reset cameraman/tracker so they don't drift while inactive
                     cameraman.current_center_x = original_width / 2
@@ -1717,7 +1804,8 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                                         votes[key] = votes.get(key, 0) + 1
                                         break
 
-                    output_frame = compose_split_frame(frame, split_cameraman.get_crops(), OUTPUT_WIDTH, OUTPUT_HEIGHT)
+                    output_frame = None if analysis_only else compose_split_frame(
+                        frame, split_cameraman.get_crops(), OUTPUT_WIDTH, OUTPUT_HEIGHT)
 
                 else:
                     # "Single Speaker" -> Track & Crop
@@ -1756,11 +1844,18 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                         })
                 
                     # Crop
-                    if y2 > y1 and x2 > x1:
+                    if analysis_only:
+                        output_frame = None
+                    elif y2 > y1 and x2 > x1:
                         cropped = frame[y1:y2, x1:x2]
                         output_frame = cv2.resize(cropped, (OUTPUT_WIDTH, OUTPUT_HEIGHT), interpolation=cv2.INTER_LINEAR)
                     else:
                         output_frame = cv2.resize(frame, (OUTPUT_WIDTH, OUTPUT_HEIGHT), interpolation=cv2.INTER_LINEAR)
+
+                if analysis_only:
+                    frame_number += 1
+                    pbar.update(1)
+                    continue
 
                 # Guard against any wrong-sized/typed frame desyncing the raw stream.
                 if output_frame.shape[0] != OUTPUT_HEIGHT or output_frame.shape[1] != OUTPUT_WIDTH:
@@ -1779,17 +1874,19 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                 frame_number += 1
                 pbar.update(1)
 
-        try:
-            ffmpeg_process.stdin.close()
-        except BrokenPipeError:
-            pass
-        stderr_output = ffmpeg_process.stderr.read().decode(errors="replace")
-        ffmpeg_process.wait()
+        if ffmpeg_process is not None:
+            try:
+                ffmpeg_process.stdin.close()
+            except BrokenPipeError:
+                pass
+            stderr_output = ffmpeg_process.stderr.read().decode(errors="replace")
+            ffmpeg_process.wait()
         cap.release()
 
-        if pipe_broke or ffmpeg_process.returncode != 0:
+        if ffmpeg_process is not None and (pipe_broke or ffmpeg_process.returncode != 0):
             print(f"\n   ❌ FFmpeg frame processing failed (exit code {ffmpeg_process.returncode}).")
             print("   FFmpeg stderr:\n" + (stderr_output.strip() or "(empty)"))
+            _check_ffmpeg_space(stderr_output, 'reframe')
             # Raise with the real cause so it lands in the job log, instead of a bare
             # BrokenPipeError that hides why FFmpeg exited.
             raise PipelineFailure(
@@ -1801,65 +1898,9 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                 model='ffmpeg',
             )
 
-    print("\n   🔊 Step 5: Extracting audio...")
-    if window_active:
-        # Only the baked window's audio; re-encode so the cut is sample-accurate
-        # (stream copy can only cut on packet boundaries).
-        # float(): fps can be a Fraction (NTSC 30000/1001); str() on a Fraction
-        # yields "3003/1000", which ffmpeg -ss/-to reject -> silent clip.
-        in_seconds = bake_in_frame / float(fps)
-        out_seconds = bake_end_frame / float(fps)
-        audio_extract_command = [
-            'ffmpeg', '-y', '-ss', str(in_seconds), '-to', str(out_seconds),
-            '-i', input_video, '-vn', '-c:a', 'aac', temp_audio_output
-        ]
-    else:
-        audio_extract_command = [
-            'ffmpeg', '-y', '-i', input_video, '-vn', '-acodec', 'copy', temp_audio_output
-        ]
-    try:
-        run_logged_command(audio_extract_command, "Extracting audio", temp_audio_output, check=True)
-    except subprocess.CalledProcessError:
-        print("\n   ❌ Audio extraction failed (maybe no audio?). Proceeding without audio.")
-        pass
-
-    print("\n   ✨ Step 6: Merging...")
-    if os.path.exists(temp_audio_output):
-        merge_command = [
-            'ffmpeg', '-y', '-i', temp_video_output, '-i', temp_audio_output,
-            '-c:v', 'copy', '-c:a', 'copy', final_output_video
-        ]
-    else:
-         merge_command = [
-            'ffmpeg', '-y', '-i', temp_video_output,
-            '-c:v', 'copy', final_output_video
-        ]
-        
-    try:
-        run_logged_command(
-            merge_command,
-            "Merging audio/video",
-            final_output_video,
-            check=True,
-            failure_stage='finalize',
-            failure_code='ffmpeg_merge_error',
-            failure_provider='ffmpeg',
-            failure_model='ffmpeg',
-        )
-        print(f"   ✅ Clip saved to {final_output_video}")
-    except PipelineFailure:
-        print("\n   ❌ Final merge failed.")
-        raise
-    except subprocess.CalledProcessError as e:
-        print("\n   ❌ Final merge failed.")
-        print("   Stderr:", e.stderr.decode(errors="replace"))
-        raise PipelineFailure(
-            'finalize',
-            'ffmpeg_merge_error',
-            "Final merge failed. Stderr:\n" + (e.stderr.decode(errors="replace")[-2000:] or "(empty)"),
-            provider='ffmpeg',
-            model='ffmpeg',
-        ) from e
+    if not analysis_only:
+        add_audio_and_save(input_video, temp_video_output, temp_audio_output, final_output_video,
+                           fps, window_active, bake_in_frame, bake_end_frame)
 
     # Clean up temp files
     if os.path.exists(temp_video_output): os.remove(temp_video_output)
@@ -1960,23 +2001,21 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
     return True
 
 def analyze_framing_range(input_video, start_frame, end_frame, aspect_ratio, out_path):
-    """Framing analysis for one frame window of `input_video` without keeping
-    any video: run the normal reframe bake into throwaway files and keep only
-    the framing decisions. Writes {"segments": [...], "faceTracks": [...]} to
+    """Framing analysis for one frame window of `input_video`: run the normal
+    reframe without building any video. Writes {"segments": [...], "faceTracks": [...]} to
     out_path (frame numbers absolute in the input file). Used by the editor's
     "Extend a clip" so an appended section is reframed exactly like the
     original pipeline framed the clip."""
-    # ponytail: reuses the full bake (throwaway encode) instead of duplicating
-    # an analysis-only frame loop; extract one if Extend ever feels too slow.
     tmp_dir = tempfile.mkdtemp(prefix="openshorts_analyze_")
     try:
-        tmp_video = os.path.join(tmp_dir, "bake.mp4")
+        tmp_video = os.path.join(tmp_dir, "bake.mp4")  # never written
         tmp_framing = os.path.join(tmp_dir, "framing.json")
         ok = process_video_to_vertical(
             input_video, tmp_video,
             framing_output_path=tmp_framing,
             aspect_ratio=aspect_ratio,
             bake_in_frame=int(start_frame), bake_out_frame=int(end_frame),
+            analysis_only=True,
         )
         if not ok or not os.path.exists(tmp_framing):
             raise RuntimeError("Framing analysis failed")
@@ -1991,7 +2030,12 @@ def analyze_framing_range(input_video, start_frame, end_frame, aspect_ratio, out
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 def transcribe_video(video_path, whisper_model="base"):
-    return transcribe(video_path, whisper_model)
+    try:
+        return transcribe(video_path, whisper_model)
+    finally:
+        # The rest of the job is video work: don't hold 1-4 GB of speech
+        # models in memory while clips are being tracked and encoded.
+        release_models()
 
 
 def transcription_diagnostic_context(whisper_model):
@@ -2287,7 +2331,7 @@ def get_viral_clips(transcript_result, video_duration, max_retries=3,
                 usage = response.usage_metadata
                 if usage:
                     prompt_tokens = usage.prompt_token_count
-                    output_tokens = usage.candidates_token_count
+                    output_tokens = llm.output_tokens(usage)
                     input_cost, output_cost, total_cost, basis = llm.estimate_cost(model_name, usage)
 
                     cost_analysis = {
@@ -2656,7 +2700,7 @@ def _trailer_cost(response, model_name):
         if not usage:
             return None
         pt = usage.prompt_token_count
-        ot = usage.candidates_token_count
+        ot = llm.output_tokens(usage)
         input_cost, output_cost, total, basis = llm.estimate_cost(model_name, usage)
         cost_note = f" (${total:.6f})" if total is not None else ""
         print(f"💰 {model_name}: in={pt} out={ot}{cost_note}")
@@ -3400,6 +3444,10 @@ def clear_resume_checkpoint(output_dir):
             pass
 
 
+# Clips translated at the same time (--translate-clips).
+TRANSLATE_WORKERS = 3
+
+
 def translate_chosen_clips(clips_data, transcript, args):
     """Translate each chosen clip's speech (--translate-clips) into
     shorts[i]['translation'] = {target_language, cues}. Exits the job on failure."""
@@ -3415,23 +3463,61 @@ def translate_chosen_clips(clips_data, transcript, args):
         report_failure('translate', 'provider_missing_credentials', ai.provider, ai.model)
         print(f"❌ No API key for {ai.label}. Add it in Settings.")
         sys.exit(2)
-    client = llm.make_client(ai)
     shorts = clips_data['shorts']
-    print(f"🌐 Translating {len(shorts)} clip(s) into {args.target_language} with {ai.label} ({ai.model})...")
-    for i, clip in enumerate(shorts):
+    local = threading.local()  # one AI client per thread
+    stop = threading.Event()  # a clip failed for good: make no more AI calls
+    busy = threading.Event()  # rate limited despite waiting: start no more clips in parallel
+    failures = []  # (clip index, error), first failure first
+
+    def log(message):
+        # One write per line, so lines from different threads never mix.
+        print(f"{message}\n", end="", flush=True)
+
+    def translate_one(i):
+        """Clip i's subtitles. Raises on failure, after telling the others."""
         try:
-            cues = translate_mod.translate_clip(
-                transcript, float(clip['start']), float(clip['end']), client, ai.model,
+            if not hasattr(local, 'client'):
+                local.client = llm.make_client(ai)
+            return translate_mod.translate_clip(
+                transcript, float(shorts[i]['start']), float(shorts[i]['end']), local.client, ai.model,
                 source=args.source_language, target=args.target_language,
                 notes=args.translate_notes,
-                log=lambda m: print(f"   {m}"),
+                log=lambda m: log(f"   Clip {i+1}: {m.strip()}"), stop=stop,
             )
+        except translate_mod.Stopped:
+            raise
         except Exception as e:
-            report_failure('translate', classify_provider_error(e), ai.provider, ai.model)
-            print(f"❌ Translating clip {i+1} failed: {e}")
-            sys.exit(2)
-        clip['translation'] = {'target_language': args.target_language, 'cues': cues}
-        print(f"   ✅ Clip {i+1}: {len(cues)} subtitle(s)")
+            if classify_provider_error(e) == 'provider_rate_limited':
+                busy.set()
+            else:
+                failures.append((i, e))
+                stop.set()
+            raise
+
+    def translate_parallel(i):
+        if stop.is_set() or busy.is_set():
+            raise translate_mod.Stopped("Not started")
+        return translate_one(i)
+
+    log(f"🌐 Translating {len(shorts)} clip(s) into {args.target_language} with {ai.label} ({ai.model})...")
+    with ThreadPoolExecutor(max_workers=TRANSLATE_WORKERS) as pool:
+        futures = [pool.submit(translate_parallel, i) for i in range(len(shorts))]
+    for i, future in enumerate(futures):
+        if failures:
+            break
+        try:
+            # Clips the rate limit stopped are done here, one at a time.
+            cues = translate_one(i) if future.exception() else future.result()
+        except Exception as e:
+            failures.append((i, e))
+            break
+        shorts[i]['translation'] = {'target_language': args.target_language, 'cues': cues}
+        log(f"   ✅ Clip {i+1}: {len(cues)} subtitle(s)")
+    if failures:
+        i, e = failures[0]
+        report_failure('translate', classify_provider_error(e), ai.provider, ai.model)
+        log(f"❌ Translating clip {i+1} failed: {e}")
+        sys.exit(2)
     clips_data['translate_clips'] = {
         'target_language': args.target_language,
         'source_language': args.source_language,
@@ -3596,7 +3682,7 @@ if __name__ == '__main__':
         except Exception as exc:
             report_failure(
                 'transcribe',
-                getattr(exc, 'failure_code', 'transcription_error'),
+                'disk_full' if isinstance(exc, OSError) and exc.errno == errno.ENOSPC else getattr(exc, 'failure_code', 'transcription_error'),
                 transcription_provider,
                 transcription_model,
             )
@@ -3941,7 +4027,7 @@ if __name__ == '__main__':
             except Exception as e:
                 raise PipelineFailure(
                     'reframe',
-                    'reframe_error',
+                    'disk_full' if isinstance(e, OSError) and e.errno == errno.ENOSPC else 'reframe_error',
                     f"Reframe failed for clip {i+1}: {e}",
                     provider='opencv',
                     model='opencv',
@@ -3951,17 +4037,25 @@ if __name__ == '__main__':
                 print(f"   ✅ Clip {i+1} ready: {clip_final_path}")
             return bool(success)
 
+        disk_full = threading.Event()
+
         def process_one_clip_safe(i, clip):
+            if disk_full.is_set():
+                return False
             # One clip crashing must not take down its siblings (serially it
             # aborted the rest of the job; in parallel we finish the survivors).
             try:
                 return process_one_clip(i, clip)
             except PipelineFailure as e:
+                if e.code == 'disk_full':
+                    disk_full.set()
                 report_failure(e.stage, e.code, e.provider, e.model)
                 print(f"   ❌ Clip {i+1} failed: {e}")
                 return False
             except Exception as e:
-                report_failure('extract', 'clip_processing_error', 'python', 'pipeline')
+                if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+                    disk_full.set()
+                report_failure('extract', 'disk_full' if disk_full.is_set() else 'clip_processing_error', 'python', 'pipeline')
                 print(f"   ❌ Clip {i+1} failed: {e}")
                 return False
 
@@ -4020,6 +4114,9 @@ if __name__ == '__main__':
                 results = list(pool.map(lambda ic: process_one_clip_safe(*ic), enumerate(shorts)))
         else:
             results = [process_one_clip_safe(i, c) for i, c in enumerate(shorts)]
+        if disk_full.is_set():
+            report_failure('extract', 'disk_full')
+            sys.exit(2)
         ok = sum(results)
         report_stage("extract", "done")
         print(f"\n📊 Clips ready: {ok}/{len(shorts)}")
