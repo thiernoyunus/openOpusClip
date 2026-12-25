@@ -626,7 +626,7 @@ async function waitForBackendThenShowWindow() {
       createWindow();
       return;
     }
-    await wait(500);
+    await wait(100);
   }
 
   const tail = backendStderrTail.length
