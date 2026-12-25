@@ -150,3 +150,60 @@ def test_translation_fails_when_lines_stay_missing():
     except RuntimeError:
         return
     raise AssertionError("an empty reply must not pass as a translation")
+
+
+class _BusyClient:
+    """Answers every event; optionally fails the first `limited` calls with a 429."""
+    def __init__(self, limited=0, base_url=None):
+        import threading
+        from types import SimpleNamespace
+        self.lock, self.now, self.peak, self.calls, self.prompts = threading.Lock(), 0, 0, 0, []
+        self.limited, self.models = limited, self
+        self.settings = SimpleNamespace(base_url=base_url)
+
+    def generate_content(self, model, contents, config=None):
+        import time
+        from types import SimpleNamespace
+        with self.lock:
+            self.calls += 1
+            self.now += 1
+            self.peak = max(self.peak, self.now)
+            limited = self.calls <= self.limited
+            self.prompts.append(contents)
+        time.sleep(0.03)
+        with self.lock:
+            self.now -= 1
+        if limited:
+            raise RuntimeError("429 rate limit")
+        ids = [e["id"] for e in json.loads(contents.split("Events to translate (JSON):", 1)[1].strip().split("\n")[0])]
+        return SimpleNamespace(text=json.dumps({"events": [{"id": i, "text": f"T{i}"} for i in ids]}))
+
+
+def _events(n):
+    return [{"start": i, "end": i + 1, "source": f"s{i}"} for i in range(n)]
+
+
+def test_long_translation_runs_side_by_side_and_keeps_order():
+    client, ev = _BusyClient(), _events(1000)
+    tr.translate_events(ev, client, "m", log=lambda *_: None)
+    assert [e["text"] for e in ev] == [f"T{i}" for i in range(1000)]
+    assert 1 < client.peak <= tr.PARALLEL_CALLS
+    # Every later batch is shown finished translations, so terms stay the same.
+    assert all('"translation": "T' in p for p in client.prompts[1:])
+
+
+def test_local_model_gets_one_request_at_a_time():
+    client = _BusyClient(base_url="http://localhost:11434/v1")
+    tr.translate_events(_events(300), client, "m", log=lambda *_: None)
+    assert client.peak == 1
+
+
+def test_rate_limit_waits_instead_of_failing():
+    client, ev, slept, real = _BusyClient(limited=3), _events(10), [], tr.time
+    from types import SimpleNamespace
+    tr.time = SimpleNamespace(sleep=slept.append)
+    try:
+        tr.translate_events(ev, client, "m", log=lambda *_: None)
+    finally:
+        tr.time = real
+    assert ev[9]["text"] == "T9" and slept == list(tr.RATE_LIMIT_WAITS)

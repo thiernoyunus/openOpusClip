@@ -20,9 +20,14 @@ Subtitle Guidelines, the two references broadcast subtitlers use:
 import json
 import os
 import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import tempfile
 
+PARALLEL_CALLS = 6  # AI requests in flight at once
+RATE_LIMIT_WAITS = (5, 15, 45)  # seconds; together they outlast a per-minute limit
 MAX_LINE = 42
 MAX_LINES = 2
 MAX_CPS = 20.0
@@ -215,7 +220,7 @@ Rules:
 - Qur'an verses: give a faithful meaning translation; do not invent verse references.
 - Do not add a translation for words that were not said.
 {notes}
-Earlier events, already translated (for context only, do not return them):
+Earlier events (for context only, do not return them; reuse the wording of the translated ones for the same terms):
 {context}
 
 Events to translate (JSON):
@@ -256,6 +261,17 @@ def _generate(client, model, prompt):
     return resp.text
 
 
+def parallel_calls(client):
+    """Requests to send at once: one for a model running on this computer (it
+    answers one at a time, and queued requests could time out), else several."""
+    url = getattr(getattr(client, "settings", None), "base_url", None) or ""
+    return 1 if re.search(r"//(localhost|127\.|0\.0\.0\.0|\[::1\]|host\.docker\.internal)", url) else PARALLEL_CALLS
+
+
+def _rate_limited(error):
+    return re.search(r"\b(429|503|529)\b|rate.?limit|overloaded|resource_exhausted", str(error).lower())
+
+
 def translate_events(events, client, model, source="the spoken language", target="English",
                      notes="", batch=60, context_n=8, retries=3, log=print, prior=None):
     """Fill events[i]['text'] with the translation, batch by batch.
@@ -263,10 +279,18 @@ def translate_events(events, client, model, source="the spoken language", target
     prior: already-translated events before these ({source, text}), shown to
     the model as context for the first batch."""
     notes_block = f"\nUser instructions / glossary (follow these):\n{notes.strip()}\n" if notes and notes.strip() else ""
-    for b in range(0, len(events), batch):
+    done, lock = 0, threading.Lock()
+
+    def one_batch(b):
+        nonlocal done
         chunk = events[b:b + batch]
         before = (list(prior or []) + events[:b])[-context_n:]
         ctx = [{"source": e["source"], "translation": e.get("text", "")} for e in before]
+        if b and not ctx[-1]["translation"]:
+            # The batch before is still being translated: give its words, plus
+            # the end of the first batch so names, terms and tone stay the same.
+            ctx = [{"source": e["source"], "translation": e["text"]}
+                   for e in events[:batch][-context_n:]] + [{"source": c["source"]} for c in ctx]
         payload = [{
             "id": b + i,
             "source": e["source"],
@@ -274,7 +298,9 @@ def translate_events(events, client, model, source="the spoken language", target
         } for i, e in enumerate(chunk)]
         got = {}
         last = None
-        for attempt in range(1, retries + 1):
+        waits = iter(RATE_LIMIT_WAITS)
+        attempt = 1
+        while attempt <= retries:
             # Each try asks only for the events still missing, so a reply that
             # skips a line never turns into a silent gap in the subtitles.
             ask = [p for p in payload if not got.get(p["id"])]
@@ -293,12 +319,33 @@ def translate_events(events, client, model, source="the spoken language", target
                 last = ValueError(f"{len(missing)} subtitle(s) missing from the reply")
             except Exception as e:  # provider error or bad JSON: try again
                 last = e
+                pause = next(waits, None) if _rate_limited(e) else None
+                if pause:  # asked to slow down: not a failed try
+                    log(f"   ⏳ The AI provider asked us to slow down, waiting {pause} s")
+                    time.sleep(pause)
+                    continue
             log(f"   ⚠️ Translation batch {b // batch + 1} attempt {attempt} failed: {last}")
+            attempt += 1
         else:
             raise RuntimeError(f"Translation incomplete after {retries} tries: {last}")
         for i, e in enumerate(chunk):
             e["text"] = got.get(b + i, "")
-        log(f"🌐 Translated {min(b + batch, len(events))}/{len(events)} subtitles")
+        with lock:
+            done += len(chunk)
+            log(f"🌐 Translated {done}/{len(events)} subtitles")
+
+    if events:
+        one_batch(0)
+    starts = range(batch, len(events), batch)
+    if starts:
+        with ThreadPoolExecutor(max_workers=parallel_calls(client)) as pool:
+            futures = [pool.submit(one_batch, b) for b in starts]
+            try:
+                for f in futures:
+                    f.result()
+            except BaseException:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
     return events
 
 

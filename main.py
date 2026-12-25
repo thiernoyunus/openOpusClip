@@ -3410,7 +3410,7 @@ def translate_chosen_clips(clips_data, transcript, args):
     client = llm.make_client(ai)
     shorts = clips_data['shorts']
     print(f"🌐 Translating {len(shorts)} clip(s) into {args.target_language} with {ai.label} ({ai.model})...")
-    for i, clip in enumerate(shorts):
+    def translate_one(i, clip):
         try:
             cues = translate_mod.translate_clip(
                 transcript, float(clip['start']), float(clip['end']), client, ai.model,
@@ -3419,11 +3419,20 @@ def translate_chosen_clips(clips_data, transcript, args):
                 log=lambda m: print(f"   {m}"),
             )
         except Exception as e:
-            report_failure('translate', classify_provider_error(e), ai.provider, ai.model)
-            print(f"❌ Translating clip {i+1} failed: {e}")
-            sys.exit(2)
+            raise RuntimeError(f"Translating clip {i+1} failed: {e}") from e
         clip['translation'] = {'target_language': args.target_language, 'cues': cues}
         print(f"   ✅ Clip {i+1}: {len(cues)} subtitle(s)")
+
+    from concurrent.futures import ThreadPoolExecutor
+    pool = ThreadPoolExecutor(max_workers=translate_mod.parallel_calls(client))
+    try:
+        # Clips share no context, so their requests can go out together.
+        list(pool.map(translate_one, range(len(shorts)), shorts))
+    except Exception as e:
+        pool.shutdown(wait=False, cancel_futures=True)
+        report_failure('translate', classify_provider_error(e), ai.provider, ai.model)
+        print(f"❌ {e}")
+        sys.exit(2)
     clips_data['translate_clips'] = {
         'target_language': args.target_language,
         'source_language': args.source_language,
