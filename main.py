@@ -1158,6 +1158,9 @@ def download_youtube_video(url, output_dir="."):
     _COMMON_YDL_OPTS = {
         'quiet': False,
         'verbose': True,
+        # The bar redraws one line without line breaks, so the job log would get all
+        # of it as a single line of up to several hundred KB.
+        'noprogress': True,
         'no_warnings': False,
         'cookiefile': cookies_path if cookies_path else None,
         'cookiesfrombrowser': (cookies_from_browser,) if cookies_from_browser and not cookies_path else None,
