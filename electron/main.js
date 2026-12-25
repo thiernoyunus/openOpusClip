@@ -316,6 +316,9 @@ function buildDevPlan() {
       args: ['-m', 'uvicorn', 'app:app', '--host', '127.0.0.1', '--port', '8000'],
       cwd: ROOT,
       env: Object.assign({}, process.env, {
+        // Windows pipes default to the system code page, where an emoji in a log
+        // line stops the backend.
+        PYTHONUTF8: '1',
         OPENSHORTS_OUTPUT_DIR: outputDir,
         OPENSHORTS_UPLOAD_DIR: uploadsDir,
         YOUTUBE_COOKIES_FILE: youtubeAuth.cookieFilePath(DATA),

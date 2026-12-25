@@ -333,17 +333,14 @@ def test_start_whisper_worker_bounds_ready_wait():
     hangs before announcing READY (e.g. the same stuck-download class of bug
     the timeout/watchdog pair exists to catch) could freeze whoever called
     it -- including the watchdog, on the app's event loop -- forever. It
-    must now give up after WHISPER_WORKER_READY_TIMEOUT and kill the
+    must now give up after _WHISPER_WORKER_READY_TIMEOUT_S and kill the
     unresponsive process rather than hang."""
     import app  # noqa: F401 (imports FastAPI etc.)
 
     # A worker script that never prints READY.
     silent_script = ROOT / "_silent_worker_for_test.py"
     silent_script.write_text("import time\ntime.sleep(3600)\n")
-    env_saved = {
-        k: os.environ.get(k)
-        for k in ("OPENSHORTS_WHISPER_WORKER_PORT", "WHISPER_WORKER_READY_TIMEOUT")
-    }
+    port_saved = os.environ.get("OPENSHORTS_WHISPER_WORKER_PORT")
     orig_ready_timeout = app._WHISPER_WORKER_READY_TIMEOUT_S
     spawned = []
     try:
@@ -373,11 +370,10 @@ def test_start_whisper_worker_bounds_ready_wait():
         assert len(spawned) == 1
         assert spawned[0].wait(timeout=5) is not None, "silent worker was not reaped"
     finally:
-        for k, v in env_saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+        if port_saved is None:
+            os.environ.pop("OPENSHORTS_WHISPER_WORKER_PORT", None)
+        else:
+            os.environ["OPENSHORTS_WHISPER_WORKER_PORT"] = port_saved
         app._WHISPER_WORKER_READY_TIMEOUT_S = orig_ready_timeout
         silent_script.unlink(missing_ok=True)
         app._stop_whisper_worker()

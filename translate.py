@@ -503,8 +503,15 @@ def probe_size(path):
 ASPECTS = {"original": None, "9:16": (1080, 1920), "1:1": (1080, 1080), "16:9": (1920, 1080), "4:5": (1080, 1350)}
 
 
+def _filter_path(path):
+    """A file path for an ffmpeg filter option. ffmpeg unescapes it twice: as an
+    option value, then as part of the filter graph."""
+    path = re.sub(r"([\\':])", r"\\\1", path.replace("\\", "/"))
+    return re.sub(r"([\\'\[\],;])", r"\\\1", path)
+
+
 def burn(video, cues, out_path, style="netflix", size=1.0, position="bottom", show_source=False,
-         aspect="original", start=None, end=None, fonts_dir=None, on_progress=None):
+         aspect="original", start=None, end=None, on_progress=None):
     """Write an MP4 with the subtitles burned in. Other aspects fit the whole
     picture on a blurred fill of itself (nothing is cropped off a lecture).
     on_progress(fraction) is called as ffmpeg works through the video."""
@@ -515,11 +522,7 @@ def burn(video, cues, out_path, style="netflix", size=1.0, position="bottom", sh
     with open(ass_path, "w", encoding="utf-8") as f:
         f.write(to_ass(cues, w, h, style=style, size=size, position=position,
                        show_source=show_source, start=start, end=end))
-    esc = ass_path.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-    sub = f"subtitles='{esc}'"
-    if fonts_dir and os.path.isdir(fonts_dir):
-        fd = fonts_dir.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-        sub += f":fontsdir='{fd}'"
+    sub = f"subtitles={_filter_path(ass_path)}"
     if target:
         # Blur the fill at a third of the size, then enlarge it: same look, much
         # faster. Every ASPECTS size divides by 3 into even numbers, so the

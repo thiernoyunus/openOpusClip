@@ -256,9 +256,9 @@ export default function ScheduleWeekModal({ isOpen, onClose, clips, jobId, zerni
     // Clips already sent to the scheduler stay out of the list entirely —
     // seeing them again only invites double-posting.
     const doneSet = new Set(scheduledIndexes);
-    // Deleted clips keep their slot in the list, so skip the tombstones.
+    // Deleted clips keep their slot in the list, as do clips still being made; skip both.
     const openIndexes = (clips || [])
-        .map((clip, i) => (clip?.deleted ? -1 : i))
+        .map((clip, i) => (clip?.deleted || clip?.pending ? -1 : i))
         .filter((i) => i >= 0 && !doneSet.has(i));
     const clipIndexes = picked === null ? openIndexes : openIndexes.filter((i) => picked.includes(i));
     const clipCount = clipIndexes.length;

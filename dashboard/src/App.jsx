@@ -67,11 +67,7 @@ const ShortcutItem = ({ icon: Icon, color, label, onClick, active = false, ...re
   </button>
 );
 
-const isYouTubeAuthFailure = (data) => {
-  if (data?.failure_category === 'youtube_auth_required') return true;
-  const text = [...(data?.logs || []), data?.error || ''].join('\n').toLowerCase();
-  return text.includes('youtube_auth_required') || text.includes('sign in to confirm') || text.includes('http error 403');
-};
+const isYouTubeAuthFailure = (data) => data?.failure_category === 'youtube_auth_required';
 
 // Simple TikTok icon sine Lucide might not have it or it varies
 const TikTokIcon = ({ size = 16, className = "" }) => (
@@ -1303,9 +1299,9 @@ function App() {
     );
   };
 
-  // Deleted clips keep their slot in results.clips, so "how many are left"
-  // is a count of the living ones.
-  const liveClipCount = (results?.clips || []).filter((c) => !c.deleted).length;
+  // Deleted clips, and clips still being made, keep their slot in results.clips,
+  // so "how many are there" is a count of the ones that can be shown.
+  const liveClipCount = (results?.clips || []).filter((c) => !c.deleted && !c.pending).length;
 
   const activeProject = projects.find((p) => p.id === jobId);
   const activeDuration = formatJobDuration(
@@ -1714,7 +1710,7 @@ function App() {
                   <div className="grid gap-x-4 gap-y-6 pb-10 grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 2xl:grid-cols-5">
                     {results.clips
                       .map((clip, i) => ({ clip, i }))
-                      .filter(({ clip }) => !clip.deleted)
+                      .filter(({ clip }) => !clip.deleted && !clip.pending)
                       .sort((a, b) => (Number(b.clip.virality_score) || 0) - (Number(a.clip.virality_score) || 0))
                       .map(({ clip, i }, pos, arr) => (
                       <ResultCard

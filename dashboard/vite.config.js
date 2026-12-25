@@ -27,14 +27,18 @@ export default defineConfig(({ mode }) => {
         'openshorts.app',
         'www.openshorts.app'
       ],
+      // xfwd passes the page's own host and the visitor's address on; the backend
+      // checks both, and changeOrigin hides the host.
       proxy: {
         '/api': {
           target: backendTarget,
           changeOrigin: true,
+          xfwd: true,
         },
         '/videos': {
           target: backendTarget,
           changeOrigin: true,
+          xfwd: true,
         },
       }
     }

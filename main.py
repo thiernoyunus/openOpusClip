@@ -2061,13 +2061,12 @@ class ClipAnalysisError(Exception):
         self.model = _safe_diagnostic_value(model)
         super().__init__(message)
 
-def build_more_clips_prompt(exclude_ranges, num_clips=None, base_prompt=""):
+def build_more_clips_prompt(exclude_ranges, base_prompt=""):
     """Compose the moment_prompt for 'generate more clips'.
 
     Lists the already-used [start, end] ranges (mm:ss for readability + raw
-    seconds) and demands NEW, NON-OVERLAPPING moments. When num_clips is given
-    it acts as an upper bound; otherwise the model decides how many strong
-    moments remain — same 3–15 quality bar as a first pass, no padding.
+    seconds) and demands NEW, NON-OVERLAPPING moments. The model decides how
+    many strong moments remain — same 3–15 quality bar as a first pass, no padding.
     """
     def _fmt(t):
         t = max(0, int(round(float(t))))
@@ -2084,21 +2083,14 @@ def build_more_clips_prompt(exclude_ranges, num_clips=None, base_prompt=""):
         lines.append(f"  - {_fmt(s)}–{_fmt(e)} (seconds {s:.2f}–{e:.2f})")
     ranges_block = "\n".join(lines) if lines else "  (none)"
 
-    if num_clips:
-        cap = f"Return AT MOST {num_clips} new moment(s)."
-    else:
-        cap = (
-            "Find ALL remaining genuinely viral moments OUTSIDE those ranges. "
-            "Apply the same quality bar as a first pass — if only a few strong "
-            "moments remain, return fewer; do NOT pad with weak picks."
-        )
-
     instruction = (
         "GENERATE MORE CLIPS — the time ranges below were ALREADY turned into "
         "clips and MUST NOT be reused. Choose only NEW moments that do NOT "
         "overlap any of them:\n"
         f"{ranges_block}\n"
-        f"{cap}"
+        "Find ALL remaining genuinely viral moments OUTSIDE those ranges. "
+        "Apply the same quality bar as a first pass — if only a few strong "
+        "moments remain, return fewer; do NOT pad with weak picks."
     )
 
     if base_prompt and base_prompt.strip():
@@ -3572,7 +3564,6 @@ if __name__ == '__main__':
     parser.add_argument('--exclude-ranges', type=str, default=None, help="More-clips mode: path to a JSON file holding [[start,end],...] ranges already turned into clips. New moments must not overlap these.")
     parser.add_argument('--video-title', type=str, default=None, help="Retry mode: name to give the clips instead of deriving it from the -i file name.")
     parser.add_argument('--input-owned', action='store_true', help="Retry mode: the -i video belongs to this job (an earlier download), so move it into place on success instead of copying.")
-    parser.add_argument('--num-clips', type=int, default=None, help="More-clips mode: OPTIONAL cap on how many new moments to request. Default: the AI decides (like the normal pipeline).")
 
     parser.add_argument('--analyze-start', type=int, default=None, help="Analysis-only mode: first frame of the window to reframe (requires -i, --analyze-end, --analysis-out).")
     parser.add_argument('--analyze-end', type=int, default=None, help="Analysis-only mode: end frame (exclusive) of the window.")
@@ -3823,7 +3814,7 @@ if __name__ == '__main__':
         # 4. Model analysis
         moment_prompt = args.moment_prompt or ""
         if exclude_ranges:
-            moment_prompt = build_more_clips_prompt(exclude_ranges, args.num_clips, moment_prompt)
+            moment_prompt = build_more_clips_prompt(exclude_ranges, moment_prompt)
         if translate_clips:
             # The clips will be watched in the target language, so their
             # titles, hooks and descriptions should be too.
@@ -3888,17 +3879,6 @@ if __name__ == '__main__':
                     VIRAL_ANALYSIS_MODEL,
                 )
                 sys.exit(2)
-
-        # --num-clips is a hard cap, not a suggestion. The prompt asks for at
-        # most N, but we don't trust prompt obedience (same reason the overlap
-        # filter exists) — enforce it here so we never cut/reframe more clips
-        # than the caller asked for. Keep the strongest picks.
-        if args.num_clips and len(clips_data['shorts']) > args.num_clips:
-            over = len(clips_data['shorts'])
-            clips_data['shorts'].sort(
-                key=lambda s: s.get('virality_score') or 0, reverse=True)
-            clips_data['shorts'] = clips_data['shorts'][:args.num_clips]
-            print(f"✂️  Capped {over} returned moment(s) to the {args.num_clips} requested (kept the highest-scoring).")
 
         print(f"🔥 Found {len(clips_data['shorts'])} viral clips!")
         if not args.skip_analysis:

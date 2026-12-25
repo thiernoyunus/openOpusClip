@@ -122,6 +122,7 @@ Async job queue with semaphore-based concurrency control. Configure via `MAX_CON
 - `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_S3_BUCKET` - For S3 backup
 - `MAX_CONCURRENT_JOBS` - Concurrent processing limit (default: 5)
 - `VITE_API_URL` - Production API URL override
+- `ALLOWED_ORIGINS` - Address(es) of a dashboard hosted apart from the backend (needed with `VITE_API_URL`; other websites are refused)
 
 **Client-side (localStorage, encrypted):**
 - `GEMINI_API_KEY` - Google Gemini API key (default AI provider)

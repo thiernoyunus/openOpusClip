@@ -102,7 +102,8 @@ def test_srt_vtt_and_range():
 
 
 def test_burn_writes_video():
-    with tempfile.TemporaryDirectory() as d:
+    # A Windows user folder can hold any of these characters.
+    with tempfile.TemporaryDirectory(prefix="O'Brien, [a]; ") as d:
         src = os.path.join(d, "in.mp4")
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=640x360:d=1",
                         "-f", "lavfi", "-i", "sine=d=1", "-shortest", "-pix_fmt", "yuv420p", src], check=True)

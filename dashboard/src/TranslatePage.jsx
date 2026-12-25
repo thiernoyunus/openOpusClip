@@ -27,11 +27,7 @@ import { SOURCE_LANGUAGES, TARGET_LANGUAGES } from './lib/translateLanguages';
 const MAX_POLL_FAILURES = 5;
 const OTHER = '__other__';
 
-const isYouTubeAuthFailure = (data) => {
-  if (data?.failure_category === 'youtube_auth_required') return true;
-  const text = [...(data?.logs || []), data?.error || ''].join('\n').toLowerCase();
-  return text.includes('youtube_auth_required') || text.includes('sign in to confirm') || text.includes('http error 403');
-};
+const isYouTubeAuthFailure = (data) => data?.failure_category === 'youtube_auth_required';
 
 // Open a finished translation in the subtitle editor (main.jsx routes it).
 const openTranslation = (id) => {

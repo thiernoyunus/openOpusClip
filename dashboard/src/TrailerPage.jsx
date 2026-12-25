@@ -65,11 +65,7 @@ const decrypt = (text) => {
 
 const MAX_POLL_FAILURES = 5;
 
-const isYouTubeAuthFailure = (data) => {
-  if (data?.failure_category === 'youtube_auth_required') return true;
-  const text = [...(data?.logs || []), data?.error || ''].join('\n').toLowerCase();
-  return text.includes('youtube_auth_required') || text.includes('sign in to confirm') || text.includes('http error 403');
-};
+const isYouTubeAuthFailure = (data) => data?.failure_category === 'youtube_auth_required';
 
 // Same "3m 12s" shaping the Clip Generator's project cards use.
 const formatJobDuration = (seconds) => {
