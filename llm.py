@@ -11,6 +11,7 @@ Model lists come live from each provider, so new models show up without an app
 update. RECOMMENDED only orders/stars the list; a stale entry is harmless.
 """
 
+import errno
 import json
 import os
 import re
@@ -416,6 +417,8 @@ def is_retryable_provider_error(error):
 
 def classify_provider_error(error):
     """Map provider exceptions to stable, provider-neutral failure labels."""
+    if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+        return "disk_full"
     error_text = str(error).lower()
     if any(marker in error_text for marker in ("429", "rate limit", "resource_exhausted")):
         return 'provider_rate_limited'

@@ -1,4 +1,5 @@
 import math
+import errno
 import time
 import cv2
 import subprocess
@@ -299,6 +300,11 @@ def get_face_detection():
     return det
 
 
+def _check_ffmpeg_space(stderr, stage):
+    if re.search(r"No space left on device|There is not enough space on the disk|Disk quota exceeded", stderr, re.I):
+        raise PipelineFailure(stage, 'disk_full', f"FFmpeg details: {stderr[-2000:]}", provider='ffmpeg')
+
+
 def run_logged_command(command, label, output_path=None, check=False, interval=10,
                        failure_stage=None, failure_code=None,
                        failure_provider=None, failure_model=None):
@@ -320,6 +326,7 @@ def run_logged_command(command, label, output_path=None, check=False, interval=1
         stderr = stderr_file.read()
     if process.returncode != 0:
         print(f"   ❌ {label} failed (exit code {process.returncode}).")
+        _check_ffmpeg_space(stderr.decode(errors='replace'), failure_stage or 'extract')
         if check:
             if failure_stage:
                 raise PipelineFailure(
@@ -1790,6 +1797,7 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
         if pipe_broke or ffmpeg_process.returncode != 0:
             print(f"\n   ❌ FFmpeg frame processing failed (exit code {ffmpeg_process.returncode}).")
             print("   FFmpeg stderr:\n" + (stderr_output.strip() or "(empty)"))
+            _check_ffmpeg_space(stderr_output, 'reframe')
             # Raise with the real cause so it lands in the job log, instead of a bare
             # BrokenPipeError that hides why FFmpeg exited.
             raise PipelineFailure(
@@ -3596,7 +3604,7 @@ if __name__ == '__main__':
         except Exception as exc:
             report_failure(
                 'transcribe',
-                getattr(exc, 'failure_code', 'transcription_error'),
+                'disk_full' if isinstance(exc, OSError) and exc.errno == errno.ENOSPC else getattr(exc, 'failure_code', 'transcription_error'),
                 transcription_provider,
                 transcription_model,
             )
@@ -3941,7 +3949,7 @@ if __name__ == '__main__':
             except Exception as e:
                 raise PipelineFailure(
                     'reframe',
-                    'reframe_error',
+                    'disk_full' if isinstance(e, OSError) and e.errno == errno.ENOSPC else 'reframe_error',
                     f"Reframe failed for clip {i+1}: {e}",
                     provider='opencv',
                     model='opencv',
@@ -3951,17 +3959,25 @@ if __name__ == '__main__':
                 print(f"   ✅ Clip {i+1} ready: {clip_final_path}")
             return bool(success)
 
+        disk_full = threading.Event()
+
         def process_one_clip_safe(i, clip):
+            if disk_full.is_set():
+                return False
             # One clip crashing must not take down its siblings (serially it
             # aborted the rest of the job; in parallel we finish the survivors).
             try:
                 return process_one_clip(i, clip)
             except PipelineFailure as e:
+                if e.code == 'disk_full':
+                    disk_full.set()
                 report_failure(e.stage, e.code, e.provider, e.model)
                 print(f"   ❌ Clip {i+1} failed: {e}")
                 return False
             except Exception as e:
-                report_failure('extract', 'clip_processing_error', 'python', 'pipeline')
+                if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+                    disk_full.set()
+                report_failure('extract', 'disk_full' if disk_full.is_set() else 'clip_processing_error', 'python', 'pipeline')
                 print(f"   ❌ Clip {i+1} failed: {e}")
                 return False
 
@@ -4020,6 +4036,9 @@ if __name__ == '__main__':
                 results = list(pool.map(lambda ic: process_one_clip_safe(*ic), enumerate(shorts)))
         else:
             results = [process_one_clip_safe(i, c) for i, c in enumerate(shorts)]
+        if disk_full.is_set():
+            report_failure('extract', 'disk_full')
+            sys.exit(2)
         ok = sum(results)
         report_stage("extract", "done")
         print(f"\n📊 Clips ready: {ok}/{len(shorts)}")

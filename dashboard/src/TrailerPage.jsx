@@ -1,3 +1,4 @@
+import { startProcessing, startFailureLogs } from './lib/startProcessing';
 import { useState, useEffect, useRef } from 'react';
 import { Youtube, Upload, FileVideo, X, Film, KeyRound, Trash2, AlertTriangle } from 'lucide-react';
 import ProcessingModal from './components/ProcessingModal';
@@ -235,7 +236,7 @@ export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGem
     setStatus('processing');
     setYoutubeAuthRequired(false);
     setYoutubeAuthError(null);
-    setLogs(['Queued podcast trailer…']);
+    setLogs([mode === 'file' ? 'Preparing upload…' : 'Starting video…']);
     setShowModal(true);
 
     try {
@@ -271,7 +272,7 @@ export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGem
         body = formData;
       }
 
-      const res = await fetch(getApiUrl('/api/process'), {
+      const resData = await startProcessing(getApiUrl('/api/process'), {
         method: 'POST',
         // For file uploads the browser sets Content-Type (multipart boundary),
         // so only forward the auth headers — including X-Soniox-Key when present.
@@ -281,9 +282,6 @@ export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGem
             : { ...authHeaders, ...(headers['X-Soniox-Key'] ? { 'X-Soniox-Key': headers['X-Soniox-Key'] } : {}) },
         body,
       });
-
-      if (!res.ok) throw new Error(await res.text());
-      const resData = await res.json();
       setJobId(resData.job_id);
       // Register in the shared project history (localStorage) so the trailer
       // shows up on the dashboard and App's poller picks it up. Mirrors
@@ -312,7 +310,7 @@ export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGem
       setLogs([`Queued ${mode === 'url' ? url : file?.name || 'video'}…`]);
     } catch (e) {
       setStatus('error');
-      setLogs((l) => [...l, `Error starting job: ${e.message}`]);
+      setLogs(startFailureLogs(e));
     } finally {
       setSubmitting(false);
     }
