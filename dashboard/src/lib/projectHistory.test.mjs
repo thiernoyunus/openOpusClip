@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
-import { deleteProject, getProjects } from './projectHistory.js';
+import { deleteProject, getProjects, phaseFromLogs, stagesFromLogs } from './projectHistory.js';
 
 const key = 'openshorts_projects';
 const originalFetch = globalThis.fetch;
@@ -11,10 +11,7 @@ const projects = [
 ];
 
 beforeEach(() => {
-  const values = new Map([
-    [key, JSON.stringify(projects)],
-    ['openshorts_projects_migrated_v1', '1'],
-  ]);
+  const values = new Map([[key, JSON.stringify(projects)]]);
   globalThis.localStorage = {
     getItem: (name) => values.get(name) ?? null,
     setItem: (name, value) => values.set(name, String(value)),
@@ -88,4 +85,16 @@ test('a folder that exists but could not be removed is never treated as missing'
   await assert.rejects(deleteProject((path) => path, 'clip-1', { onMissing: () => { asked = true; return true; } }));
   assert.equal(asked, false);
   assert.deepEqual(getProjects(), projects);
+});
+
+test('a generate-more run is not credited with the first run\'s finished steps', () => {
+  const run = (...names) => names.flatMap((n) => [`OPENSHORTS_STAGE:${n}:start`, `OPENSHORTS_STAGE:${n}:done`]);
+  const logs = [...run('download', 'transcribe', 'analyze', 'extract', 'finalize'), 'Generating more clips...'];
+  assert.ok(stagesFromLogs(logs).every((r) => r.state === 'pending'));
+  assert.equal(phaseFromLogs([...logs, 'OPENSHORTS_STAGE:analyze:start']), 'Finding the best moments');
+});
+
+test('log lines before the first stage marker do not move the checklist', () => {
+  assert.ok(stagesFromLogs(['Queued best clip ever.mp4...']).every((r) => r.state === 'pending'));
+  assert.ok(stagesFromLogs([], 'complete').every((r) => r.state === 'done'));
 });

@@ -40,7 +40,6 @@ async function openProject({ editedClips = [], failRenderOf = null } = {}) {
     timezoneId: 'Asia/Kolkata', // Chromium reports it under its old name, Asia/Calcutta
     storageState: { cookies: [], origins: [{ origin: base.origin, localStorage: [
       { name: 'openshorts_projects', value: JSON.stringify([{ id: 'job-1', title: 'Saved clips', status: 'complete', clipCount: 3, createdAt: Date.now() - 3600000 }]) },
-      { name: 'openshorts_projects_migrated_v1', value: '1' },
       { name: styleKey, value: captionStyle('#FFFFFF') },
     ] }] },
   });

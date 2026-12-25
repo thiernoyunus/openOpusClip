@@ -7,29 +7,12 @@
 
 const KEY = 'openshorts_projects';
 const MAX = 30;
-// One-time migration flag: browsers that used the app before the fix above
-// could have projects PERMANENTLY saved as 'expired' by the old buggy
-// getProjects() (e.g. via a later updateProject() call baking that guess
-// into storage). Downgrade those back to 'processing' exactly once so a
-// click re-validates them for real, instead of trusting a stale guess forever.
-const MIGRATION_KEY = 'openshorts_projects_migrated_v1';
-
-function migrateStaleExpired(list) {
-  if (localStorage.getItem(MIGRATION_KEY)) return list;
-  try { localStorage.setItem(MIGRATION_KEY, '1'); } catch { /* ignore */ }
-  let changed = false;
-  const migrated = list.map((p) => {
-    if (p.status === 'expired') { changed = true; return { ...p, status: 'processing' }; }
-    return p;
-  });
-  return changed ? save(migrated) : list;
-}
 
 export function getProjects() {
   try {
     const raw = localStorage.getItem(KEY);
     const list = raw ? JSON.parse(raw) : [];
-    return migrateStaleExpired(Array.isArray(list) ? list : []);
+    return Array.isArray(list) ? list : [];
   } catch {
     return [];
   }
@@ -120,31 +103,35 @@ export async function deleteProject(apiUrl, id, { onMissing } = {}) {
 // follow the order the pipeline really runs in. Cutting and reframing happen
 // per clip, interleaved, so they share one row. Model download only shows up
 // when transcription.py has to fetch a model ("OPENSHORTS_MODEL_DOWNLOAD").
+// Before the first marker every row is pending.
 const STAGES = [
-  { key: 'download', label: 'Loading video', re: /(download|fetch|yt-dlp|ingest)/i },
+  { key: 'download', label: 'Loading video' },
   { key: 'model', label: 'Downloading transcription model (first use only)', optional: true },
-  { key: 'transcribe', label: 'Transcribing audio', re: /(transcrib|whisper|cohere|word-level)/i },
-  { key: 'analyze', label: 'Finding the best moments', re: /(gemini|analy|viral|moment|curation)/i, clipsOnly: true },
-  { key: 'translate', label: 'Translating subtitles', re: /(translat)/i, translateOnly: true },
-  { key: 'extract', label: 'Cutting and reframing clips', re: /(ffmpeg|extract|cut|clip|crop|reframe|track|mediapipe|yolo|scene)/i, clipsOnly: true },
-  { key: 'finalize', label: 'Finalizing', re: /(subtitle|caption|render|compil|upload|s3|total execution)/i },
+  { key: 'transcribe', label: 'Transcribing audio' },
+  { key: 'analyze', label: 'Finding the best moments', clipsOnly: true },
+  { key: 'translate', label: 'Translating subtitles', translateOnly: true },
+  { key: 'extract', label: 'Cutting and reframing clips', clipsOnly: true },
+  { key: 'finalize', label: 'Finalizing' },
 ];
 const STAGE_RE = /OPENSHORTS_STAGE:([a-z]+):(start|done)/i;
 const MODEL_RE = /OPENSHORTS_MODEL_DOWNLOAD:(start|done)/i;
 const DISK_FULL_RE = /^💾\s*((?:Not enough free disk space|OpenShorts ran out of disk space|Saving this video needs).*)$/u;
 
-function scanLogs(logs) {
+// app.py appends a "Generate more clips" run to the first run's log, so the
+// earlier stages must not count towards it.
+const MORE_CLIPS_LINE = 'Generating more clips...';
+
+function scanLogs(allLogs) {
+  const logs = (allLogs || []).slice((allLogs || []).lastIndexOf(MORE_CLIPS_LINE) + 1);
   const started = new Set();
   const done = new Set();
   let reframed = 0;
   let openReframes = 0;
-  let explicit = false;
-  for (const raw of logs || []) {
+  for (const raw of logs) {
     const line = String(raw || '');
     const m = line.match(STAGE_RE);
     if (m) {
-      explicit = true;
-      let key = m[1].toLowerCase();
+      const key = m[1].toLowerCase();
       const state = m[2].toLowerCase();
       if (key === 'reframe') {
         // Reframing runs once per clip inside the cutting step (trailers
@@ -163,7 +150,6 @@ function scanLogs(logs) {
     }
     const mm = line.match(MODEL_RE);
     if (mm) {
-      explicit = true;
       (mm[1].toLowerCase() === 'done' ? done : started).add('model');
     }
   }
@@ -171,13 +157,13 @@ function scanLogs(logs) {
   // The model download runs inside the transcribe step (after its start
   // marker): until it finishes, it is the step in progress.
   if (started.has('model') && !done.has('model')) started.delete('transcribe');
-  return { started, done, reframed, explicit };
+  return { started, done, reframed };
 }
 
 // The rows to show, each with a state: done | active | pending | skipped |
 // failed. `status` is the job status ('complete' | 'error' | anything else).
 export function stagesFromLogs(logs, status) {
-  const { started, done, reframed, explicit } = scanLogs(logs);
+  const { started, done, reframed } = scanLogs(logs);
   // Translate jobs announce themselves (OPENSHORTS_MODE:translate): they have
   // no clip steps, and a translate step instead.
   const translating = (logs || []).some((l) => String(l || '').includes('OPENSHORTS_MODE:translate'));
@@ -187,25 +173,12 @@ export function stagesFromLogs(logs, status) {
     .filter((s) => (translating ? !s.clipsOnly : !s.translateOnly || started.has(s.key)))
     .map((s) => ({ ...s }));
 
-  if (!explicit) {
-    // Old jobs without markers: fall back to keyword matching on log lines.
-    let reached = -1;
-    for (const line of logs || []) {
-      rows.forEach((r, i) => { if (r.re && r.re.test(line || '') && i > reached) reached = i; });
-    }
-    rows.forEach((r, i) => {
-      r.state = status === 'complete' || i < reached ? 'done'
-        : i === reached ? (status === 'error' ? 'failed' : 'active') : 'pending';
-    });
-    return rows;
-  }
-
   // The furthest row the job has touched.
   let reached = -1;
   rows.forEach((r, i) => { if (started.has(r.key) || done.has(r.key)) reached = i; });
   rows.forEach((r, i) => {
     const touched = started.has(r.key) || done.has(r.key);
-    if (status === 'complete') r.state = touched ? 'done' : 'skipped';
+    if (status === 'complete') r.state = touched || reached < 0 ? 'done' : 'skipped';
     else if (done.has(r.key)) r.state = 'done';
     else if (i < reached) r.state = touched ? 'done' : 'skipped';
     else if (i === reached) r.state = status === 'error' ? 'failed' : 'active';
@@ -241,6 +214,18 @@ export function friendlyFailureFromLogs(logs) {
   return null;
 }
 
+// "1h 4m", "3m 12s" or "45s"; null when the time is unknown.
+export function formatJobDuration(seconds) {
+  if (seconds == null || Number.isNaN(Number(seconds))) return null;
+  const total = Math.max(0, Math.round(Number(seconds)));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h) return `${h}h ${m}m`;
+  if (m) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
 // Short label for the step in progress (project cards, Trailer page).
 export function phaseFromLogs(logs) {
   if (!logs || logs.length === 0) return 'Starting up';
@@ -264,7 +249,7 @@ export function titleFromPayload(data) {
 // Extract a YouTube video id from any common URL/string form.
 export function youtubeId(str) {
   if (!str) return null;
-  const m = String(str).match(/(?:youtu\.be\/|[?&]v=|\/shorts\/|\/embed\/)([A-Za-z0-9_-]{11})/);
+  const m = String(str).match(/(?:youtu\.be\/|[?&]v=|\/shorts\/|\/embed\/|\/live\/)([A-Za-z0-9_-]{11})/);
   return m ? m[1] : null;
 }
 
