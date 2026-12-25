@@ -117,11 +117,33 @@ export interface PlacedClip {
   outDuration: number; // output frames
 }
 
-/** Clips placed back-to-back on the output timeline, in array order. */
+// The editor asks for the layout once per transcript word, so remember it per
+// clip list. Clip lists are never changed in place: every edit makes a new one.
+const placedCache = new WeakMap<
+  TimelineClip[],
+  { srcFps: number; fps: number; placed: PlacedClip[] }
+>();
+
+/**
+ * Clips placed back-to-back on the output timeline, in array order. The result
+ * is shared between callers: copy it before changing it.
+ */
 export const placedClips = (
   framing: FramingConfig,
   fps: number
 ): PlacedClip[] => {
+  const clips = framing.clips;
+  // v1/v2 configs have no clip list to remember the layout by.
+  if (!Array.isArray(clips) || clips.length === 0) return placeClips(framing, fps);
+  const srcFps = framing.source.fps;
+  const hit = placedCache.get(clips);
+  if (hit && hit.srcFps === srcFps && hit.fps === fps) return hit.placed;
+  const placed = placeClips(framing, fps);
+  placedCache.set(clips, { srcFps, fps, placed });
+  return placed;
+};
+
+const placeClips = (framing: FramingConfig, fps: number): PlacedClip[] => {
   const out: PlacedClip[] = [];
   let cursor = 0;
   framingToClips(framing).forEach((clip, i) => {

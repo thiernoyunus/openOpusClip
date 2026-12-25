@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { Scissors, Smile, Wand2, X, Plus, Loader2, Pencil, EyeOff, Eye, RotateCcw, ChevronDown, ChevronUp } from 'lucide-react';
 import { EDITOR_FPS } from './EditorCanvas';
 import { wordSourceToOutput, sourceToOutputAll } from '@remotion-src/lib/edl';
@@ -126,7 +126,6 @@ const PauseChip = React.memo(function PauseChip({ pause, selected, isCut, inSel,
  * render struck through; use Undo to bring them back.
  */
 export default function TranscriptPanel({ captions, framing, playerRef, onEditWord, onSetCaptionHidden, onUpdateCaptions, dispatch, onOpenExtend, extending, clipStartSec }) {
-    const [currentMs, setCurrentMs] = useState(0);
     const [editingIndex, setEditingIndex] = useState(null);
     const [draft, setDraft] = useState('');
     const [sel, setSel] = useState(null); // {anchor, focus} word indices
@@ -235,14 +234,6 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
             return sourceToOutputAll(framing, mid, EDITOR_FPS).length === 0;
         });
     }, [captions, framing, wordToSource]);
-
-    useEffect(() => {
-        const p = playerRef.current;
-        if (!p) return;
-        const onFrame = (e) => setCurrentMs((e.detail.frame / EDITOR_FPS) * 1000);
-        p.addEventListener('frameupdate', onFrame);
-        return () => p.removeEventListener('frameupdate', onFrame);
-    }, [playerRef]);
 
     // Per-clip info in PLAYBACK order (framing.clips array order == play order).
     // origSec / origEndSec = where this clip's content lives in the ORIGINAL
@@ -361,7 +352,7 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
         return keys;
     }, [pauses, framing, pauseToSource]);
 
-    const activeIndex = useMemo(() => {
+    const activeIndexAt = useCallback((currentMs) => {
         // currentMs is on the OUTPUT timeline. Binary-search the kept (non-cut)
         // words — whose output start times are monotonic — for the last one
         // that has started, then apply the same +150ms grace window the linear
@@ -382,7 +373,23 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
         if (candidate === -1) return -1;
         const w = kept[candidate];
         return currentMs <= w.endMs + 150 ? w.index : -1;
-    }, [kept, currentMs]);
+    }, [kept]);
+
+    // Only the resulting word is state, so frames that stay on the same word
+    // don't re-render the panel.
+    const currentMsRef = useRef(0);
+    const [activeIndex, setActiveIndex] = useState(-1);
+    useEffect(() => {
+        setActiveIndex(activeIndexAt(currentMsRef.current));
+        const p = playerRef.current;
+        if (!p) return;
+        const onFrame = (e) => {
+            currentMsRef.current = (e.detail.frame / EDITOR_FPS) * 1000;
+            setActiveIndex(activeIndexAt(currentMsRef.current));
+        };
+        p.addEventListener('frameupdate', onFrame);
+        return () => p.removeEventListener('frameupdate', onFrame);
+    }, [playerRef, activeIndexAt]);
 
     useEffect(() => {
         containerRef.current
@@ -479,9 +486,12 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
         emojiInteractingRef.current = true;
     }, []);
 
-    // Stable identity so memoized <Word> children don't re-render on every
-    // frame just because the parent re-rendered. Reads sel via the functional
-    // updater so it needn't be a dependency.
+    // The latest values for onWordClick, which has to keep one identity: a new
+    // one after every edit would re-render every <Word>.
+    const wordClickRef = useRef(null);
+    useLayoutEffect(() => {
+        wordClickRef.current = { isCutByWord, seekToWord };
+    }, [isCutByWord, seekToWord]);
     const onWordClick = useCallback(
         (index, word, e) => {
             // The click that ends a drag-select: the drag already set the range.
@@ -497,10 +507,11 @@ export default function TranscriptPanel({ captions, framing, playerRef, onEditWo
                 // A removed word is selectable too (the toolbar offers
                 // Restore), but has no spot on the timeline to seek to.
                 setSel({ anchor: index, focus: index });
-                if (!isCutByWord[index]) seekToWord(word);
+                const latest = wordClickRef.current;
+                if (!latest.isCutByWord[index]) latest.seekToWord(word);
             }
         },
-        [isCutByWord, seekToWord]
+        []
     );
 
     // Stable double-click -> edit handler for memoized <Word> children.
