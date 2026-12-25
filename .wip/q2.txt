@@ -1,9 +1,0 @@
-base 10s: wall 49.597 user 58.765 sys 1.914
-pat 10s: wall 9.946 user 20.131 sys 1.264
-base 30s: wall 85.050 user 208.826 sys 8.271
-pat 30s: wall 23.546 user 54.636 sys 2.900
-video 37MB full              200 first    190.7 med    181.3 ms  worst other-req     4.2 ms cpu 0.177s  0KB rss 124MB
-video 1MB range              206 first      9.9 med      8.3 ms  worst other-req     1.8 ms cpu 0.004s  0KB rss 124MB
-music upload 60MB            200 first    284.2 med    267.7 ms  worst other-req    33.4 ms cpu 0.243s  0KB rss 124MB
-asset upload 60MB            200 first    331.9 med    257.3 ms  worst other-req    84.9 ms cpu 0.257s  0KB rss 128MB
-move 993MB across Docker-style mounts: 0.97s cpu 0.89
