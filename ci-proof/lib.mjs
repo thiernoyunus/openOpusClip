@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+const { pythonCacheEnv } = createRequire(import.meta.url)('../electron/python-cache.js');
 
 export const WIN = process.platform === 'win32';
 export const APP = process.env.PROOF_APP; // install folder (.app on macOS)
@@ -47,27 +49,35 @@ export const changed = (a, b) => [
 ];
 export const isUp = async (url) => { try { return (await fetch(url, { signal: AbortSignal.timeout(2000) })).ok; } catch { return false; } };
 
-/** Starts the installed app the way a user does and hands back its window. */
-export async function launch(userData, env = {}) {
-  const { _electron } = await import('playwright');
-  const t = Date.now();
-  const app = await _electron.launch({
-    executablePath: EXE, args: ['--user-data-dir=' + userData], timeout: 120000,
-    env: { ...process.env, OPENSHORTS_WHISPER_WORKER: '0', ...env },
-  });
+const portFree = async (url) => { for (let i = 0; i < 100 && (await isUp(url)); i++) await wait(200); };
+const stop = async (p) => {
+  const gone = p.exitCode !== null || p.signalCode ? null : new Promise((r) => p.once('exit', r));
+  if (WIN) spawnSync('taskkill', ['/T', '/F', '/PID', String(p.pid)]);
+  else { try { process.kill(-p.pid, 'SIGKILL'); } catch { p.kill('SIGKILL'); } }
+  await gone;
+};
+/** One of the installed app's two services, started with the command and settings electron/main.js uses. */
+export async function service(kind, data, env = {}) {
+  for (const d of ['output', 'uploads', 'hf-cache', 'bin']) fs.mkdirSync(path.join(data, d), { recursive: true });
+  const chrome = path.join(RES, 'chrome-headless-shell');
+  const shell = path.join(chrome, fs.readdirSync(chrome).find((n) => n.startsWith('chrome-headless-shell-')), 'chrome-headless-shell' + (WIN ? '.exe' : ''));
+  const s = kind === 'backend'
+    ? { url: 'http://127.0.0.1:8000/api/config', cmd: PY, args: ['-m', 'uvicorn', 'app:app', '--host', '127.0.0.1', '--port', '8000'], cwd: path.join(RES, 'backend'), env: {
+        PATH: [path.join(RES, 'bin'), path.join(data, 'bin'), process.env.PATH].join(path.delimiter),
+        ...pythonCacheEnv({ userData: data, version: '9.9.9', resources: RES }),
+        OPENSHORTS_OUTPUT_DIR: path.join(data, 'output'), OPENSHORTS_UPLOAD_DIR: path.join(data, 'uploads'), HF_HOME: path.join(data, 'hf-cache'),
+        RENDER_SERVICE_URL: 'http://127.0.0.1:3100', OPENSHORTS_WHISPER_WORKER: '0' } }
+    : { url: 'http://127.0.0.1:3100/health', cmd: EXE, args: [path.join(RES, 'render-service', 'dist', 'server.js')], cwd: path.join(RES, 'render-service'), env: {
+        ELECTRON_RUN_AS_NODE: '1', PORT: '3100', OUTPUT_DIR: path.join(data, 'output'),
+        REMOTION_PREBUILT_BUNDLE: path.join(RES, 'remotion-bundle'), REMOTION_BROWSER_EXECUTABLE: shell } };
+  const p = spawn(s.cmd, s.args, { cwd: s.cwd, env: { ...process.env, ...s.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, detached: !WIN });
   let log = '';
-  app.process().stdout.on('data', (d) => (log += d));
-  app.process().stderr.on('data', (d) => (log += d));
-  const page = await app.firstWindow({ timeout: 120000 });
-  const opened = (Date.now() - t) / 1000;
-  await page.waitForLoadState();
-  return {
-    app, page, opened, log: () => log,
-    async close() {
-      await Promise.race([app.close(), wait(20000)]);
-      for (let i = 0; i < 100 && ((await isUp('http://127.0.0.1:8000/api/config')) || (await isUp('http://127.0.0.1:3100/health'))); i++) await wait(200);
-    },
-  };
+  p.stdout.on('data', (d) => (log += d));
+  p.stderr.on('data', (d) => (log += d));
+  for (const t = Date.now(); !(await isUp(s.url)); await wait(50)) {
+    if (p.exitCode !== null || Date.now() - t > 180000) { console.log(log.slice(-5000)); await stop(p); throw new Error(`${kind} did not start: ${p.exitCode}`); }
+  }
+  return { log: () => log, async close() { await stop(p); await portFree(s.url); } };
 }
 export const median = (a) => [...a].sort((x, y) => x - y)[a.length >> 1];
-export { fs, path, os, execFileSync, spawnSync };
+export { fs, path, os, execFileSync, spawn, spawnSync, stop };

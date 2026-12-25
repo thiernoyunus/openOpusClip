@@ -1,7 +1,7 @@
 // #243: start of the backend and of a job, before/after, with the installed app's own Python.
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { APP, RES, PY, WIN, WORK, check, say, end, snapshot, changed, isUp, wait, median, launch, fs, path, execFileSync, spawnSync } from './lib.mjs';
+import { APP, RES, PY, WIN, WORK, check, say, end, snapshot, changed, isUp, wait, median, fs, path, execFileSync, spawnSync } from './lib.mjs';
 const { pythonCacheEnv, clearPythonCache } = createRequire(import.meta.url)('../electron/python-cache.js');
 
 const userData = path.join(WORK, 'données démarrage');
@@ -9,7 +9,8 @@ const cache = path.join(userData, 'pycache');
 const NEW = path.join(RES, 'backend');
 // The same backend with main's Python files, kept outside the app.
 const OLD = path.join(WORK, 'backend-avant');
-fs.cpSync(NEW, OLD, { recursive: true });
+// Not cpSync: on Windows it kills Node 22 (exit code 127) when a path has non-English letters.
+await fs.promises.cp(NEW, OLD, { recursive: true });
 for (const f of fs.readdirSync(OLD).filter((f) => f.endsWith('.py')))
   fs.writeFileSync(path.join(OLD, f), execFileSync('git', ['show', `origin/main:${f}`], { maxBuffer: 1e8 }));
 
@@ -85,20 +86,5 @@ check('two starts at once on an empty cache', (await Promise.all([backend(NEW, a
 let diff = changed(start, snapshot(APP));
 check('nothing written inside the installed app', diff.length === 0, diff.slice(0, 3).join());
 
-// The real installed app: first start, then again.
-const appData = path.join(WORK, 'Profil Zoë 日本');
-fs.mkdirSync(path.join(appData, 'pycache', '0.0.1', 'vieux'), { recursive: true });
-const opens = [];
-for (let i = 0; i < 3; i++) {
-  const a = await launch(appData);
-  opens.push(a.opened);
-  check(`app start ${i + 1} shows the page`, (await a.page.title()).length > 0, a.opened.toFixed(2) + ' s');
-  await a.close();
-}
-const kept = fs.readdirSync(path.join(appData, 'pycache'));
-check('cache of another version removed, own one kept', kept.length === 1 && kept[0] !== '0.0.1', kept.join());
-say(`Installed app, start to window: ${f1(opens)} s`);
-diff = changed(start, snapshot(APP));
-check('nothing written inside the installed app after real starts', diff.length === 0, diff.slice(0, 3).join());
 if (!WIN) check('macOS signature still valid', spawnSync('codesign', ['--verify', '--deep', '--strict', APP]).status === 0);
 end();

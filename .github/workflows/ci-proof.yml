@@ -71,8 +71,11 @@ jobs:
           echo "PROOF_WORK=$HOME/Vidéos de Zoë 日本" >> "$GITHUB_ENV"
       - name: Tools for the checks
         run: |
-          (cd ci-proof && npm init -y >/dev/null && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm i --no-audit --no-fund playwright)
           mkdir -p "$PROOF_WORK"
+      - name: Whole installed app
+        if: ${{ !cancelled() && env.PROOF_WORK }}
+        timeout-minutes: 10
+        run: node ci-proof/app.mjs
       - name: "#243 start times"
         if: ${{ !cancelled() && env.PROOF_WORK }}
         timeout-minutes: 20

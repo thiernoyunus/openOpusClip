@@ -1,5 +1,5 @@
 // #252: hand-over of a big local file in the installed app.
-import { WIN, WORK, check, say, end, launch, sha, wait, median, bin, fs, path, execFileSync, spawnSync } from './lib.mjs';
+import { WIN, WORK, check, say, end, service, sha, wait, median, bin, fs, path, execFileSync, spawnSync } from './lib.mjs';
 
 const D = path.join(WORK, 'Profil upload 日本');
 const up = path.join(D, 'uploads');
@@ -9,46 +9,38 @@ const mk = (f, mb) => {
   return f;
 };
 const big = mk(path.join(WORK, "Épisode 日本 🎬 'n°1' & 100%.mp4"), 1024);
-const a = await launch(D);
-const { page } = a;
-await page.evaluate(() => document.body.insertAdjacentHTML('beforeend', '<input type=file id=zz>'));
+const URL8 = 'http://127.0.0.1:8000', SECRET = 'a'.repeat(64);
+const a = await service('backend', D, { OPENSHORTS_LOCAL_FILE_SECRET: SECRET });
+// What the desktop app does when the page hands over a picked file (electron/main.js).
+const handOver = async (file, secret = SECRET) => {
+  const res = await fetch(URL8 + '/api/local-file', { method: 'POST', headers: { 'content-type': 'application/json', 'x-local-file-secret': secret }, body: JSON.stringify({ path: file }) });
+  return { status: res.status, token: res.ok ? (await res.json()).token : null };
+};
 const free = () => { const s = fs.statfsSync(D); return (s.bavail * s.bsize) / 1e6; };
 const clear = () => { for (const n of fs.readdirSync(up)) fs.rmSync(path.join(up, n), { force: true }); };
 const settle = async (id) => {
   for (let i = 0; i < 120; i++) {
-    const s = await page.evaluate(async (id) => (await fetch('/api/status/' + id)).json(), id);
+    const s = await (await fetch(URL8 + '/api/status/' + id)).json();
     if (!['queued', 'processing'].includes(s.status)) return s;
     await wait(500);
   }
   return { status: 'still running' };
 };
 const go = async (file, how) => {
-  await page.setInputFiles('#zz', file);
-  const f0 = free();
-  const r = await page.evaluate(async (how) => {
-    const f = document.getElementById('zz').files[0], t = performance.now();
-    const token = how === 'upload' ? null : await window.openOpusFiles.handOver(f);
-    const copied = performance.now() - t;
-    const b = new FormData();
-    b.append(token ? 'local_file' : 'file', token || f);
-    b.append('acknowledged', 'true');
-    const res = await fetch('/api/process', { method: 'POST', headers: { 'X-Gemini-Key': 'x' }, body: b });
-    return { token: !!token, status: res.status, s: (performance.now() - t) / 1000, copied, job: (await res.json()).job_id };
-  }, how);
+  const f0 = free(), t = performance.now();
+  const token = how === 'upload' ? null : (await handOver(file)).token;
+  const b = new FormData();
+  if (token) b.append('local_file', token);
+  else b.append('file', await fs.openAsBlob(file), path.basename(file));
+  b.append('acknowledged', 'true');
+  const res = await fetch(URL8 + '/api/process', { method: 'POST', headers: { 'X-Gemini-Key': 'x' }, body: b });
+  const r = { token: !!token, status: res.status, s: (performance.now() - t) / 1000, job: (await res.json()).job_id };
   r.used = f0 - free();
   r.name = fs.readdirSync(up).find((n) => n.startsWith(r.job));
   return r;
 };
 
-const safe = await page.evaluate(async () => {
-  const h = (x) => window.openOpusFiles.handOver(x).catch(() => 'refused');
-  return {
-    fake: await h(new File(['x'], '/etc/passwd')), path: await h('/etc/passwd'),
-    noSecret: (await fetch('/api/local-file', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path: '/etc/passwd' }) })).status,
-  };
-});
-check('page cannot name files itself', (safe.fake === null || safe.fake === 'refused') && safe.path === 'refused' && safe.noSecret === 403, JSON.stringify(safe));
-
+check('refused without the secret', (await handOver(big, '')).status === 403 && (await handOver(big, 'b'.repeat(64))).status === 403);
 const want = sha(big);
 const t = { upload: [], copy: [] }, disk = { upload: [], copy: [] };
 for (let i = 0; i < 3; i++) for (const how of ['upload', 'copy']) {
@@ -90,11 +82,9 @@ for (const [name, f] of places) {
   check(name + ': our copy can be deleted, original stays', !fs.existsSync(mine) && fs.existsSync(f));
 }
 // A file that disappears after it was picked.
-const gone = mk(path.join(WORK, 'parti.mp4'), 8);
-await page.setInputFiles('#zz', gone);
-fs.rmSync(gone);
+const gone = path.join(WORK, 'parti.mp4');
 clear();
-check('deleted after picking: no hand-over, nothing left', (await page.evaluate(() => window.openOpusFiles.handOver(document.getElementById('zz').files[0]))) === null && fs.readdirSync(up).length === 0);
+check('deleted after picking: no hand-over, nothing left', (await handOver(gone)).token === null && fs.readdirSync(up).length === 0);
 
 // A real video: the job really starts on the copy.
 const vid = path.join(WORK, 'vidéo réelle 日本.mp4');
@@ -104,5 +94,6 @@ const s = await settle(r.job);
 const text = JSON.stringify(s);
 console.log('   real video job:', s.status, text.slice(-1500));
 check('job got past loading and read the copied video', r.token && !/ModuleNotFound|No such file|UnicodeEncode/.test(text) && /ranscri/.test(text));
+if (s.status === 'still running') console.log(a.log().slice(-3000));
 await a.close();
 end();

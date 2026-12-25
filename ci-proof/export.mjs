@@ -1,5 +1,5 @@
 // #261: the same clips exported by the installed app, old way and new way.
-import { WIN, WORK, check, say, end, launch, wait, bin, fs, path, os, execFileSync, spawnSync } from './lib.mjs';
+import { WIN, WORK, check, say, end, service, wait, bin, fs, path, os, execFileSync, spawnSync } from './lib.mjs';
 
 const D = path.join(WORK, 'Profil export 日本');
 const job = path.join(D, 'output', 'job');
@@ -71,9 +71,8 @@ const ssim = (a, b) => {
   return { mean: all.reduce((x, y) => x + y) / all.length, min: Math.min(...all), at: all.indexOf(Math.min(...all)) };
 };
 const session = async (env, work) => {
-  const a = await launch(D, env);
-  while (!(await fetch('http://127.0.0.1:3100/health').then((r) => r.ok, () => false))) await wait(200);
-  try { await work(a); } finally { await a.close(); }
+  const a = await service('renderer', D, env);
+  try { await work(a); } catch (e) { console.log(a.log().slice(-5000)); throw e; } finally { await a.close(); }
 };
 const old = {}, fast = {};
 const first = Object.keys(CLIPS)[0];
