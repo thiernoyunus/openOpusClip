@@ -106,6 +106,8 @@ const formatJobDuration = (seconds) => {
   return `${s}s`;
 };
 
+const secondsSince = (time) => (time ? (Date.now() - time) / 1000 : null);
+
 class JobExpiredError extends Error {
   constructor(message = 'Job expired') {
     super(message);
@@ -247,7 +249,7 @@ function App() {
   const generateMoreRun = useRef(0);
   const fallbackDurationSeconds = (id) => {
     const project = getProjects().find((p) => p.id === id);
-    return project?.createdAt ? (Date.now() - project.createdAt) / 1000 : null;
+    return secondsSince(project?.createdAt);
   };
 
   useEffect(() => {
@@ -1309,7 +1311,7 @@ function App() {
   const activeDuration = formatJobDuration(
     activeProject?.durationSeconds ??
     activeProject?.elapsedSeconds ??
-    (activeProject?.createdAt ? (Date.now() - activeProject.createdAt) / 1000 : null)
+    secondsSince(activeProject?.createdAt)
   );
 
   // Is the currently-open job still doing work in the background (an original
