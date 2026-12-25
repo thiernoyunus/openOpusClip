@@ -1452,6 +1452,8 @@ def refine_word_times(video_path, transcript, ranges):
 
 def copy_word_times(source, target, ranges):
     """Carry refined word times over to another copy of the same transcript."""
+    if source.get("word_times") != "rough":
+        return
     src, dst = _timed_words(source), _timed_words(target)
     if [w.get("word") for w in src] != [w.get("word") for w in dst]:
         return
