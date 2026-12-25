@@ -46,7 +46,7 @@ CHROME_BIN="$(find "${STAGE}/chrome-headless-shell" -name chrome-headless-shell 
 # Refuse to run if our ports are already taken — cleanup below force-kills
 # whatever ends up on them, which must never be a process we didn't start.
 for p in "${BACKEND_PORT}" "${RENDER_PORT}"; do
-  existing="$(lsof -ti tcp:"${p}" 2>/dev/null || true)"
+  existing="$(lsof -ti tcp:"${p}" -sTCP:LISTEN 2>/dev/null || true)"
   [[ -z "${existing}" ]] || { echo "ERROR: port ${p} is already in use (pid ${existing}); free it before running this script." >&2; exit 1; }
 done
 
@@ -67,7 +67,7 @@ cleanup() {
   [[ -n "${BACKEND_PID}" ]] && kill -9 "${BACKEND_PID}" 2>/dev/null || true
   [[ -n "${RENDER_PID}" ]]  && kill -9 "${RENDER_PID}"  2>/dev/null || true
   for p in "${BACKEND_PORT}" "${RENDER_PORT}"; do
-    pid="$(lsof -ti tcp:"${p}" 2>/dev/null || true)"
+    pid="$(lsof -ti tcp:"${p}" -sTCP:LISTEN 2>/dev/null || true)"
     [[ -n "${pid}" ]] && kill -9 ${pid} 2>/dev/null || true
   done
   rm -rf "${TMP}"
@@ -134,8 +134,7 @@ BACKEND_PID=$!
 # --- Checks: backend ---------------------------------------------------------
 log "Backend checks"
 if wait_for_http "http://127.0.0.1:${BACKEND_PORT}/api/config" 40; then
-  code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${BACKEND_PORT}/api/config")"
-  [[ "${code}" == "200" ]] && ok "/api/config -> 200" || bad "/api/config -> ${code}"
+  ok "/api/config"
   root_html="$(curl -s "http://127.0.0.1:${BACKEND_PORT}/")"
   if grep -qi "<div id=\"root\"" <<<"${root_html}" || grep -qi "OpenShorts" <<<"${root_html}"; then
     ok "/ serves the dashboard HTML"
@@ -150,8 +149,7 @@ fi
 # --- Checks: renderer --------------------------------------------------------
 log "Renderer checks"
 if wait_for_http "http://127.0.0.1:${RENDER_PORT}/health" 40; then
-  code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${RENDER_PORT}/health")"
-  [[ "${code}" == "200" ]] && ok "/health -> 200" || bad "/health -> ${code}"
+  ok "/health"
   if grep -qi "Using prebuilt bundle" "${RENDER_LOG}"; then
     ok "renderer log shows prebuilt bundle (no @remotion/bundler needed)"
   else

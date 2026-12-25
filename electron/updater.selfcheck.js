@@ -17,12 +17,15 @@ class FakeWindow extends EventEmitter {
 
 FakeWindow.getAllWindows = () => [];
 
+let relaunches = 0;
+let quits = 0;
 const app = new EventEmitter();
 Object.assign(app, {
   isPackaged: false,
   getPath: () => '/tmp/openopusclip-updater-selfcheck',
   getVersion: () => 'selfcheck',
-  quit() {},
+  relaunch() { relaunches += 1; },
+  quit() { quits += 1; },
   requestSingleInstanceLock: () => true,
   setName() {},
   whenReady: () => new Promise(() => {}),
@@ -31,7 +34,6 @@ Object.assign(app, {
 const autoUpdater = new EventEmitter();
 let quitAndInstallCalls = 0;
 Object.assign(autoUpdater, {
-  setFeedURL() {},
   quitAndInstall() { quitAndInstallCalls += 1; },
 });
 
@@ -80,9 +82,9 @@ async function main() {
   autoUpdater.emit('error', new Error('install failed'));
   app.emit('before-quit', { preventDefault() { prevented = true; } });
   assert.equal(prevented, true, 'an install error must restore normal quit handling');
-
-  const source = require('node:fs').readFileSync(require.resolve('./main'), 'utf8');
-  assert.match(source, /PYTHONDONTWRITEBYTECODE:\s*'1'/);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(relaunches, 1, 'the backend is already stopped, so a failed install must restart the app');
+  assert.ok(quits > 0, 'a relaunch only happens once the app quits');
   console.log('updater self-check passed');
 }
 

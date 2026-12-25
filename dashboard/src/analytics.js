@@ -53,7 +53,7 @@ const DIAGNOSTIC_EXCEPTION_KEYS = new Set([
   '$exception_fingerprint',
 ]);
 const SENSITIVE_INPUT = /(?:api[\s_-]?(?:key|token)|password|secret|credential)/i;
-const API_KEY_VALUE = /\b(?:phc|sk|zern|soniox)[_-][A-Za-z0-9_-]{12,}\b|\bAIza[A-Za-z0-9_-]{30,}\b/i;
+const API_KEY_VALUE = /\b(?:phc|sk|xai|zern|soniox)[_-][A-Za-z0-9_-]{12,}\b|\bAIza[A-Za-z0-9_-]{30,}\b/i;
 
 let initialized = false;
 let desktopRuntime = false;

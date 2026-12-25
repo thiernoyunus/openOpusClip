@@ -329,7 +329,7 @@ function EditorCanvasControls({ framing, selectedIds, trackerOn, onToggleTracker
 }
 
 /**
- * Full-screen clip editor (docs/video-editor-plan.md Phases 3-6).
+ * Full-screen clip editor.
  * Loads the clip's framing.json, transcript, and 16:9 source; previews the
  * reframe + captions live in a Remotion Player; per-segment layout editing,
  * caption styling, transcript-based seeking and word editing.

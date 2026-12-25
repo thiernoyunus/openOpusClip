@@ -12,33 +12,22 @@
 // Credentials come from electron/.env (git-ignored) or the environment:
 //   APPLE_ID="you@example.com"
 //   APP_SPECIFIC_PASSWORD="xxxx-xxxx-xxxx-xxxx"   # appleid.apple.com
-//   APPLE_TEAM_ID="..."                            # optional, defaults below
+//   APPLE_TEAM_ID="..."                            # optional, default in load-env.js
 
 const { execFileSync } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
+const loadEnv = require('./load-env');
 
 const ELECTRON_DIR = path.join(__dirname, '..');
 const DIST_DIR = path.join(ELECTRON_DIR, 'dist');
-const DEFAULT_TEAM_ID = '257JN3YM2Y';
 
-// Minimal .env reader: KEY=value / KEY="value", skipping blanks and comments.
-// Real env vars win so CI can override without editing the file.
-const envPath = path.join(ELECTRON_DIR, '.env');
-if (fs.existsSync(envPath)) {
-  for (const line of fs.readFileSync(envPath, 'utf8').split('\n')) {
-    const match = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
-    if (!match || line.trim().startsWith('#')) continue;
-    const [, key, rawValue] = match;
-    if (process.env[key]) continue;
-    process.env[key] = rawValue.replace(/^["']|["']$/g, '');
-  }
-}
+loadEnv();
 
 const appleId = process.env.APPLE_ID;
 const password = process.env.APP_SPECIFIC_PASSWORD;
-const teamId = process.env.APPLE_TEAM_ID || DEFAULT_TEAM_ID;
+const teamId = process.env.APPLE_TEAM_ID;
 
 if (!appleId || !password) {
   // Exit 0, not 1: a missing credential should leave you with a signed (if not

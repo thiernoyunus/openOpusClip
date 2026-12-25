@@ -9,7 +9,6 @@ services:
     volumes:
       - .:/app
       - /app/__pycache__
-      - ./output:/app/output
     environment:
       - RENDER_SERVICE_URL=http://renderer:3100
       - CHATGPT_CALLBACK_HOST=0.0.0.0
@@ -27,6 +26,8 @@ services:
       - ./dashboard:/app
       - ./remotion:/remotion:ro
       - /app/node_modules
+    environment:
+      - VITE_PROXY_BACKEND=http://backend:8000
     restart: unless-stopped
     depends_on:
       - backend

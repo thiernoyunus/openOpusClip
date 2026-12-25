@@ -9,7 +9,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy and install Python dependencies
-# Copy and install Python dependencies
 COPY requirements.txt requirements-runtime.txt ./
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
@@ -45,8 +44,9 @@ RUN pip install --upgrade --no-cache-dir yt-dlp
 # Copy application code
 COPY . .
 
-# Create a non-root user (Moved up)
-RUN groupadd -r appuser && useradd -r -g appuser -d /app -s /sbin/nologin appuser
+# Create a non-root user. docker-compose mounts the checkout over /app, and on
+# Linux only the checkout's owner can write there: normally user 1000.
+RUN groupadd -g 1000 appuser && useradd -u 1000 -g appuser -d /app -s /sbin/nologin appuser
 
 # Create directories including Ultralytics cache config
 RUN mkdir -p /app/uploads /app/output /tmp/Ultralytics
@@ -55,9 +55,6 @@ RUN chown -R appuser:appuser /app /tmp/Ultralytics
 
 # Switch to non-root user
 USER appuser
-
-# Pre-download YOLO model on build (now running as appuser)
-RUN python -c "from ultralytics import YOLO; YOLO('yolov8n.pt')"
 
 # Expose FastAPI port
 EXPOSE 8000

@@ -162,8 +162,8 @@ The virality_score MUST be consistent with the ordering (higher score = earlier 
 # cold-open script from verbatim transcript spans, THEN maps each line to
 # timestamps. This is what real Diary-of-a-CEO intros do — complete thoughts,
 # question->answer pairs, a spoken identity card, and exactly one open loop at
-# the very end. (The old "rapid 2-4s fragment montage" prompt produced
-# unintelligible word-salad; see docs/trailer-doac-alignment-plan.md.)
+# the very end. (A "rapid 2-4s fragment montage" prompt produces
+# unintelligible word-salad; see docs/decisions.md.)
 # Format placeholders: {transcript} {duration} {min_moments} {max_moments}
 # {target_seconds} {speaker_context}. speaker_context is the diarization-aware
 # SPEAKERS block from _trailer_speaker_context ('' when the transcript has no
@@ -1906,8 +1906,8 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
     if os.path.exists(temp_video_output): os.remove(temp_video_output)
     if os.path.exists(temp_audio_output): os.remove(temp_audio_output)
 
-    # Write framing metadata for the web editor (schema v2:
-    # docs/video-editor-plan-2.md §1).
+    # Write framing metadata for the web editor (schema:
+    # remotion/src/lib/types.ts).
     # - Windowed bake (bake_in/out set): the input IS the padded source and
     #   frame_number ran in absolute input-file frames, so every recorded
     #   coordinate is already in padded-source frames — apply NO extra offset;
@@ -2470,7 +2470,7 @@ def _trailer_speaker_context(sentences):
     (the host is reliably the low-talk-share, high-question voice), plus
     conversation-shape rules keyed to the speaker count. The 1- and 2-speaker
     rules are grounded in real DOAC intro analysis
-    (docs/trailer-doac-alignment-plan.md); the 3+ panel rule is our own
+    (docs/decisions.md); the 3+ panel rule is our own
     extrapolation — no published breakdown of panel cold-opens exists.
     """
     talk = {}
