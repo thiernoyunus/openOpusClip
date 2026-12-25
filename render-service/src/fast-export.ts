@@ -126,8 +126,8 @@ export interface FastExportOptions {
   gl: OpenGlRenderer | null;
   /** Parts of the clip to work on side by side. */
   slices: number;
-  x264Preset: string;
-  crf: number;
+  /** Speed and quality settings for the x264 encoder. */
+  encoderArgs: string[];
   onProgress: (fraction: number) => void;
 }
 
@@ -651,7 +651,7 @@ export async function fastExport(o: FastExportOptions): Promise<void> {
 }
 
 const run = async (res: Resources, o: FastExportOptions, tmp: string, move: (fraction: number) => void) => {
-  const started = Date.now();
+  const started = Date.now();const L=(k:string)=>console.log('T',k,Date.now()-started);
   const { width: W, height: H, fps } = o.props;
   const src = await readSource(o.sourcePath);
   const wanted = o.props.framing.source;
@@ -671,7 +671,7 @@ const run = async (res: Resources, o: FastExportOptions, tmp: string, move: (fra
     inputProps: o.props,
     puppeteerInstance: browser,
   });
-  const { plan, ...props } = composition.props as { plan: Plan };
+  L('select');const { plan, ...props } = composition.props as { plan: Plan };
   if (plan.unsupported) throw new Error(plan.unsupported);
   const total = composition.durationInFrames;
   for (const p of plan.clips.flatMap((c) => c.panels)) {
@@ -690,15 +690,15 @@ const run = async (res: Resources, o: FastExportOptions, tmp: string, move: (fra
     to: Math.round((total * (i + 1)) / count),
   }));
   const drawText = await textDrawer(res, browser, o, props, total);
-  let done = 0;
-  const tick = () => move(++done / total);
+  L('server');let done = 0;
+  const tick = () => {if(!done||done==total-1)L('frame'+done); move(++done / total)};
   const audio = path.join(tmp, "audio.wav");
   await Promise.all([
     writeAudio(res, src, plan, fps, audio),
     ...slices.map((s) => renderSlice(res, o, src, plan, drawText, s, count, tick)),
   ]);
 
-  const list = path.join(tmp, "list.txt");
+  L('slices done');const list = path.join(tmp, "list.txt");
   fs.writeFileSync(
     list,
     slices.map((p) => `file '${path.basename(p.file)}'\nduration ${((p.to - p.from) / fps).toFixed(6)}\n`).join("")
@@ -737,7 +737,7 @@ const renderSlice = async (
     "-y", "-f", "image2pipe", "-frame_size", String(frameBytes(W, H)), "-c:v", "rawvideo",
     "-pixel_format", "yuvj420p", "-video_size", `${W}x${H}`, "-framerate", String(fps), "-i", "-",
     // Same colour labels as the normal export.
-    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", o.x264Preset, "-crf", String(o.crf),
+    "-c:v", "libx264", "-pix_fmt", "yuv420p", ...o.encoderArgs,
     "-threads", String(threadsEach(slices)),
     "-colorspace", "bt470bg", "-color_range", "pc", "-f", "mpegts", file,
   ]);
