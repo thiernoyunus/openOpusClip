@@ -28,6 +28,7 @@ const { autoUpdater } = require('electron-updater');
 const { createTelemetry } = require('./telemetry');
 const { categorizeUpdaterError } = require('./updater-categories');
 const youtubeAuth = require('./youtube-auth');
+const { pythonCacheEnv, removeOldPythonCaches, clearPythonCache } = require('./python-cache');
 
 const ROOT = path.resolve(__dirname, '..');
 const BACKEND_URL = 'http://127.0.0.1:8000';
@@ -411,9 +412,8 @@ function buildPackagedPlan() {
         // inherited PATH.
         PATH: packagedPath,
         // The app bundle is signed and must stay byte-for-byte unchanged after
-        // installation. Python may read the bundled bytecode cache, but must
-        // never rewrite it inside Contents/Resources.
-        PYTHONDONTWRITEBYTECODE: '1',
+        // installation, so Python saves its compiled files in DATA instead.
+        ...pythonCacheEnv({ userData: DATA, version: app.getVersion(), resources: RES }),
         OPENSHORTS_OUTPUT_DIR: outputDir,
         OPENSHORTS_UPLOAD_DIR: uploadsDir,
         YOUTUBE_COOKIES_FILE: youtubeAuth.cookieFilePath(DATA),
@@ -501,6 +501,7 @@ function spawnStack() {
     // killing the app.
     checkUrlIsUp(BACKEND_URL + '/api/config', 2000).then((up) => {
       if (up) { spawned.backend = null; return; }
+      if (PACKAGED) clearPythonCache({ userData: DATA });
       const pending = telemetry.capture('desktop_backend_exited', {
         stage: 'backend_runtime',
         errorCategory: signal ? 'fault_signal' : 'nonzero_exit',
@@ -625,7 +626,7 @@ async function waitForBackendThenShowWindow() {
       createWindow();
       return;
     }
-    await wait(500);
+    await wait(100);
   }
 
   const tail = backendStderrTail.length
@@ -1089,6 +1090,7 @@ app.whenReady().then(async () => {
   if (!runPreflightChecks()) return;
 
   telemetry.capture('desktop_app_started', { stage: 'application' });
+  if (PACKAGED) removeOldPythonCaches({ userData: DATA, version: app.getVersion() });
 
   // --- application menu with "Check for Updates…" -----------------------
   // Where this item belongs is a per-platform convention, and putting it in
