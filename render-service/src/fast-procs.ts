@@ -28,15 +28,20 @@ export class Resources {
     });
     proc.catch(() => {}); // failures are reported by finished()
     this.procs.add(proc);
-    proc.once("close", () => this.procs.delete(proc));
+    proc.once("exit", () => this.procs.delete(proc));
+    proc.once("error", () => this.procs.delete(proc)); // never started
     proc.stdin?.on("error", () => {}); // reported through the exit code
     return proc;
   }
 
   async close() {
     this.closed = true;
+    // Wait until they are really gone: files are free again (Windows), and a
+    // thread that ends sooner would leave dead processes behind.
+    // ("exit", because "close" never comes while there is unread output.)
+    const gone = [...this.procs].map((p) => new Promise((r) => p.once("exit", r)));
     for (const p of this.procs) p.kill("SIGKILL");
-    await Promise.allSettled(this.closers.map(async (c) => c()));
+    await Promise.allSettled([...gone, ...this.closers.map(async (c) => c())]);
   }
 }
 
