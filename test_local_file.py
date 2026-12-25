@@ -145,7 +145,7 @@ def test_mac_uses_an_instant_clone(monkeypatch, video, tmp_path):
     os.utime(video, (1000, 1000))
     monkeypatch.setattr(server.sys, "platform", "darwin")
     monkeypatch.setattr(server.subprocess, "run", fake_cp)
-    monkeypatch.setattr(server.os, "chflags", lambda *a: None, raising=False)
+    monkeypatch.setattr(server.os, "chflags", lambda *a, **k: None, raising=False)
     server._copy_local_file(str(video), dest)
     assert ran == [["/bin/cp", "-c", str(video), dest]]
     assert os.path.getmtime(dest) > server.time.time() - 60
