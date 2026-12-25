@@ -25,8 +25,8 @@ const ICON_SHADOW = 'drop-shadow(0 0.5px 1.2px rgba(0,0,0,0.35))';
 // ---------------------------------------------------------------------------
 
 /** Centre a child at (cx, cy). */
-const At = ({ cx, cy, children, style }) => (
-    <div style={{ position: 'absolute', left: cx, top: cy, transform: 'translate(-50%, -50%)', ...style }}>{children}</div>
+const At = ({ cx, cy, children }) => (
+    <div style={{ position: 'absolute', left: cx, top: cy, transform: 'translate(-50%, -50%)' }}>{children}</div>
 );
 
 /** A line of text whose vertical centre sits at cy. */
@@ -57,12 +57,12 @@ const Text = ({ x, cy, size, weight = 400, color = '#fff', font = SYS, children,
 );
 
 /** An SVG icon whose glyph box (viewBox) is drawn at w x h, centred on (cx, cy). */
-const Icon = ({ cx, cy, w, h, viewBox, children, shadow = true, style }) => (
+const Icon = ({ cx, cy, w, h, viewBox, children, shadow = true }) => (
     <svg
         viewBox={viewBox}
         width={w}
         height={h}
-        style={{ position: 'absolute', left: cx - w / 2, top: cy - h / 2, overflow: 'visible', filter: shadow ? ICON_SHADOW : undefined, ...style }}
+        style={{ position: 'absolute', left: cx - w / 2, top: cy - h / 2, overflow: 'visible', filter: shadow ? ICON_SHADOW : undefined }}
     >
         {children}
     </svg>
@@ -121,7 +121,7 @@ function TabBarBase({ children, color = '#000' }) {
 const slot = (i) => (PHONE.width / 5) * (i + 0.5);
 
 /** A generic round profile picture placeholder. */
-function Avatar({ size, ring = 0, ringColor = '#fff', style }) {
+function Avatar({ size, ring = 0, style }) {
     return (
         <div
             style={{
@@ -129,7 +129,7 @@ function Avatar({ size, ring = 0, ringColor = '#fff', style }) {
                 height: size,
                 borderRadius: '50%',
                 boxSizing: 'border-box',
-                border: ring ? `${ring}px solid ${ringColor}` : undefined,
+                border: ring ? `${ring}px solid #fff` : undefined,
                 background: 'linear-gradient(145deg, #9aa3ad 0%, #5d6670 100%)',
                 overflow: 'hidden',
                 position: 'relative',

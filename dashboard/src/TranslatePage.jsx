@@ -20,7 +20,7 @@ import {
 } from './lib/projectHistory';
 import { getApiUrl } from './config';
 import { aiHeaders, hasAiKey } from './lib/aiSettings';
-import { decrypt } from './lib/secretBox';
+import { readSecret } from './lib/secretBox';
 import { DEFAULT_ENGINE, transcriptionValue, parseTranscriptionValue } from './lib/transcriptionModels';
 import { SOURCE_LANGUAGES, TARGET_LANGUAGES } from './lib/translateLanguages';
 
@@ -41,10 +41,7 @@ const projectsHere = () => getProjects().filter(isTranslateProject);
 // The Translate tab: a whole lecture in, translated TV-style subtitles out.
 // No moment finding and no reframing, unlike the Clip Generator and Trailer.
 export default function TranslatePage({ onGoToSettings }) {
-  const sonioxKey = (() => {
-    const stored = localStorage.getItem('soniox_key_v1');
-    return stored ? decrypt(stored) : '';
-  })();
+  const sonioxKey = readSecret('soniox_key_v1');
 
   const [mode, setMode] = useState('url');
   const [url, setUrl] = useState('');

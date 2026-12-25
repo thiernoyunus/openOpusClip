@@ -1,7 +1,14 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { Calendar, ChevronLeft, ChevronRight, RotateCcw, Loader2, X, Trash2, Clock, ExternalLink, AlertCircle, Eye, Heart, MessageCircle, Share2, TrendingUp, Users } from 'lucide-react';
 import { getApiUrl } from '../config';
+import { readErrorMessage } from '../lib/readErrorMessage';
+import { parseZernioError } from '../lib/zernioError';
 import { PlatformIcon } from './social';
+
+const failure = async (res) => {
+  const detail = await readErrorMessage(res, `the server answered ${res.status}`);
+  return new Error(parseZernioError(detail)?.error || detail);
+};
 
 const STATUS_STYLES = {
   scheduled: 'bg-purple-500/15 border-purple-500/30 text-purple-300',
@@ -81,7 +88,7 @@ export default function SocialCalendar({ zernioKey, accounts = [], onGoToSetting
       do { // ask again if a post was changed while waiting
         askedWith = rememberedPosts;
         const res = await fetch(getApiUrl(`/api/social/posts?dateFrom=${dateFrom}&dateTo=${dateTo}&limit=100`), { headers });
-        if (!res.ok) throw new Error(await res.text());
+        if (!res.ok) throw await failure(res);
         data = await res.json();
         if (request !== postsRequest.current) return;
       } while (askedWith !== rememberedPosts);
@@ -110,7 +117,7 @@ export default function SocialCalendar({ zernioKey, accounts = [], onGoToSetting
     try {
       const qs = statsAccountId !== 'all' ? `?accountId=${statsAccountId}` : '';
       const res = await fetch(getApiUrl(`/api/social/analytics${qs}`), { headers });
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) throw await failure(res);
       const fresh = await res.json();
       if (request !== statsRequest.current) return;
       remember(rememberedStats, key, fresh);
@@ -145,7 +152,7 @@ export default function SocialCalendar({ zernioKey, accounts = [], onGoToSetting
           timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         }),
       });
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) throw await failure(res);
       afterPostChanged(selectedPost._id);
     } catch (e) {
       alert(`Reschedule failed: ${e.message}`);
@@ -160,7 +167,7 @@ export default function SocialCalendar({ zernioKey, accounts = [], onGoToSetting
     setBusy(true);
     try {
       const res = await fetch(getApiUrl(`/api/social/posts/${selectedPost._id}`), { method: 'DELETE', headers });
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) throw await failure(res);
       afterPostChanged(selectedPost._id);
     } catch (e) {
       alert(`Delete failed: ${e.message}`);

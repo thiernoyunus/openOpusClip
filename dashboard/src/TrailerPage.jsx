@@ -15,9 +15,11 @@ import {
   progressFromLogs,
   repairDarkThumbnails,
   MISSING_FOLDER_PROMPT,
+  formatJobDuration,
 } from './lib/projectHistory';
 import ProjectThumb from './components/ProjectThumb';
 import { getApiUrl } from './config';
+import { readSecret } from './lib/secretBox';
 import { getStoredGeminiModel } from './lib/geminiModels';
 import { aiHeaders, hasAiKey } from './lib/aiSettings';
 import { DEFAULT_ENGINE, transcriptionValue, parseTranscriptionValue } from './lib/transcriptionModels';
@@ -42,52 +44,16 @@ const PACES = [
   { value: 'extended', label: 'Extended · ~90s' },
 ];
 
-// Same decryption used by App.jsx to read the Soniox key out of localStorage,
-// so a key saved in the main app's Settings works here too.
-const SECRET_KEY = import.meta.env.VITE_ENCRYPTION_KEY || 'OpenShorts-Static-Salt-Change-Me';
-const ENCRYPTION_PREFIX = 'ENC:';
-const decrypt = (text) => {
-  if (!text) return '';
-  if (text.startsWith(ENCRYPTION_PREFIX)) {
-    try {
-      const raw = text.slice(ENCRYPTION_PREFIX.length);
-      const xor = atob(raw);
-      return xor
-        .split('')
-        .map((c, i) => String.fromCharCode(c.charCodeAt(0) ^ SECRET_KEY.charCodeAt(i % SECRET_KEY.length)))
-        .join('');
-    } catch (e) {
-      return '';
-    }
-  }
-  return text;
-};
-
 const MAX_POLL_FAILURES = 5;
 
 const isYouTubeAuthFailure = (data) => data?.failure_category === 'youtube_auth_required';
-
-// Same "3m 12s" shaping the Clip Generator's project cards use.
-const formatJobDuration = (seconds) => {
-  if (seconds == null || Number.isNaN(Number(seconds))) return null;
-  const total = Math.max(0, Math.round(Number(seconds)));
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  if (h) return `${h}h ${m}m`;
-  if (m) return `${m}m ${s}s`;
-  return `${s}s`;
-};
 
 // Rendered as a tab inside App (like SocialCalendar), not a standalone page —
 // onGoToSettings lets it hand off to the Settings tab in the same shell,
 // mirroring SocialCalendar's onGoToSettings prop.
 export default function TrailerPage({ onGoToSettings, geminiModel = getStoredGeminiModel() }) {
   // Reuse the exact same localStorage keys the main app uses.
-  const sonioxKey = (() => {
-    const stored = localStorage.getItem('soniox_key_v1');
-    return stored ? decrypt(stored) : '';
-  })();
+  const sonioxKey = readSecret('soniox_key_v1');
 
   const [mode, setMode] = useState('url'); // 'url' | 'file'
   const [url, setUrl] = useState('');

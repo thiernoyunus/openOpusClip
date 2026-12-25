@@ -856,6 +856,19 @@ async def save_mcp_credentials(x_gemini_key: Optional[str] = Header(None, alias=
         raise HTTPException(status_code=503, detail="Local credential storage is unavailable")
     return {"saved": True}
 
+@app.delete("/api/mcp/credentials")
+async def delete_mcp_credentials():
+    """Forget the key the local MCP uses, when the user removes it in Settings."""
+    if keyring is None:
+        return {"removed": False}
+    try:
+        keyring.delete_password(MCP_KEYRING_SERVICE, MCP_KEYRING_USERNAME)
+    except keyring.errors.PasswordDeleteError:
+        return {"removed": False}
+    except Exception:
+        raise HTTPException(status_code=503, detail="Local credential storage is unavailable")
+    return {"removed": True}
+
 def _job_env(ai, transcription_engine, soniox_key=None):
     """Subprocess env for a main.py run: AI key/model, cookies, transcriber."""
     env = os.environ.copy()

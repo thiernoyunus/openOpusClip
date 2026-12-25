@@ -239,7 +239,7 @@ function applyDrag(clips, drag, totalSrc) {
  * Bottom-anchored waveform as one SVG path (cheap to draw, crisp at any zoom).
  * `peaks` are 0..1. Stretches to fill its box.
  */
-const Wave = React.memo(function Wave({ peaks, color = C.wave, className = '' }) {
+const Wave = React.memo(function Wave({ peaks, color = C.wave }) {
     const d = useMemo(() => {
         if (!peaks || peaks.length === 0) return '';
         let s = '';
@@ -252,7 +252,7 @@ const Wave = React.memo(function Wave({ peaks, color = C.wave, className = '' })
     if (!d) return null;
     return (
         <svg
-            className={`absolute inset-0 w-full h-full pointer-events-none ${className}`}
+            className="absolute inset-0 w-full h-full pointer-events-none"
             viewBox={`0 0 ${peaks.length} 100`}
             preserveAspectRatio="none"
             aria-hidden="true"

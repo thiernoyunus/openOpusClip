@@ -42,7 +42,7 @@ async function openCalendar() {
       const { fail } = state;
       const json = structuredClone(body); // the answer as it was when asked
       await sleep(state.delay(request.method(), key));
-      return route.fulfill(fail ? { status: 500, body: 'Zernio is down' } : { json }).catch(() => {});
+      return route.fulfill(fail ? { status: 500, json: { detail: 'Zernio is down' } } : { json }).catch(() => {});
     };
     if (url.pathname === '/api/social/accounts') return route.fulfill({ json: { accounts: [{ id: 'acc1', platform: 'tiktok', displayName: 'Account one' }] } });
     if (url.pathname === '/api/social/analytics') {
