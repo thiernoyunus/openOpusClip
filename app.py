@@ -50,6 +50,7 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 # Configuration
 # One job at a time by default — safe for laptops. Set higher (e.g. 4-5) on
 # servers with plenty of RAM/cores; each job is a full main.py subprocess.
+JOB_POLL_SECONDS = 2.0  # how often run_job checks on a running job
 MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "1"))
 MAX_FILE_SIZE_MB = 2048  # 2GB limit
 # Output projects are kept until the user deletes them by default. Set
@@ -817,9 +818,9 @@ async def run_job(job_id, job_data):
         
         # Async wait for process with incremental updates
         while process.poll() is None:
-            await asyncio.sleep(2)
+            await asyncio.sleep(JOB_POLL_SECONDS)
             
-            # Check for partial results every 2 seconds
+            # Check for partial results on every pass
             # Look for metadata file
             try:
                 json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))

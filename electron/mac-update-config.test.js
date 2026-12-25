@@ -7,6 +7,9 @@ const os = require('node:os');
 const path = require('node:path');
 const Module = require('node:module');
 const { test } = require('node:test');
+// The build hooks print progress. Under `node --test` that shares a pipe with the
+// runner's own messages and sometimes corrupts them, failing the file at random.
+console.log = () => {};
 const config = require('./electron-builder');
 const { validateMacUpdateConfig, updateFeed } = require('./scripts/mac-update-config');
 const { Arch } = require('builder-util');

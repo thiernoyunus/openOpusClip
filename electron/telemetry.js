@@ -251,16 +251,19 @@ function createTelemetry({ userData, appVersion, platform, arch, packaged }) {
       if (typeof client.flush === 'function') {
         // Bound best-effort telemetry so a dead PostHog endpoint cannot hold
         // a fatal startup exit for the SDK's full retry window.
+        let timer;
         try {
           return await Promise.race([
             client.flush().then(() => true, () => false),
-            new Promise((resolve) => setTimeout(
+            new Promise((resolve) => { timer = setTimeout(
               () => resolve(false),
               event === 'feedback_submitted' || event === 'survey sent' ? 5000 : 750
-            )),
+            ); }),
           ]);
         } catch (_) {
           return false;
+        } finally {
+          clearTimeout(timer); // otherwise it keeps the process alive for up to 5 s
         }
       }
       return true;

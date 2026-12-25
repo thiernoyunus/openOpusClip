@@ -13,6 +13,8 @@ from unittest.mock import patch
 import app
 import main
 
+app.JOB_POLL_SECONDS = 0.05  # don't wait out the real 2 s poll in tests
+
 
 def _run_job_with_output(job_id, output):
     temp_dir = tempfile.TemporaryDirectory()
