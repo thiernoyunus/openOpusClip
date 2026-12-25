@@ -3,10 +3,19 @@ from google.genai import types
 import llm
 
 
+def _parse_json(text, opening, closing):
+    """Parse the JSON between the first opening and the last closing bracket."""
+    start, end = text.find(opening), text.rfind(closing)
+    if start != -1 and end != -1:
+        text = text[start:end + 1]
+    try:
+        return json.loads(text)
+    except ValueError as e:
+        raise RuntimeError("The AI's answer couldn't be read. Try again.") from e
+
+
 class VideoEditor:
-    def __init__(self, api_key=None, model_name=None, ai=None):
-        """Create an editor client for the chosen AI provider (Gemini by default)."""
-        ai = ai or llm.build_settings(api_key=api_key, model=model_name)
+    def __init__(self, ai):
         self.client = llm.make_client(ai)
         self.text_model_name = ai.model
 
@@ -17,7 +26,7 @@ class VideoEditor:
         indices, and the keyword word indices worth highlighting.
 
         Returns {"emojis": {index: "🔥", ...}, "highlights": [index, ...]}.
-        Robust to malformed responses — returns empty enhancements on any error.
+        Raises when the AI call fails or its reply can't be read.
         """
         empty = {"emojis": {}, "highlights": []}
         if not words:
@@ -51,64 +60,43 @@ Return ONLY JSON of this exact shape:
   "highlights": [3, 7, 10]
 }}"""
 
-        try:
-            response = self.client.models.generate_content(
-                model=self.text_model_name,
-                contents=[prompt],
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    # emojis is an array of {index, emoji} (NOT a free-form map):
-                    # Gemini's structured-output validator can reject objects that
-                    # rely on additionalProperties. Mapped back to a dict below.
-                    response_schema={
-                        "type": "object",
-                        "properties": {
-                            "emojis": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "index": {"type": "integer"},
-                                        "emoji": {"type": "string"},
-                                    },
-                                    "required": ["index", "emoji"],
+        response = self.client.models.generate_content(
+            model=self.text_model_name,
+            contents=[prompt],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                # emojis is an array of {index, emoji} (NOT a free-form map):
+                # Gemini's structured-output validator can reject objects that
+                # rely on additionalProperties. Mapped back to a dict below.
+                response_schema={
+                    "type": "object",
+                    "properties": {
+                        "emojis": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "index": {"type": "integer"},
+                                    "emoji": {"type": "string"},
                                 },
-                            },
-                            "highlights": {
-                                "type": "array",
-                                "items": {"type": "integer"},
+                                "required": ["index", "emoji"],
                             },
                         },
-                        "required": ["emojis", "highlights"],
+                        "highlights": {
+                            "type": "array",
+                            "items": {"type": "integer"},
+                        },
                     },
-                ),
-            )
-        except Exception as e:
-            print(f"❌ Caption enhancement request failed: {e}")
-            return empty
+                    "required": ["emojis", "highlights"],
+                },
+            ),
+        )
 
         text = response.text if response and getattr(response, "text", None) else ""
         if not text:
             return empty
 
-        # Defensive cleanup: strip markdown fences / trailing junk, then parse.
-        try:
-            if text.startswith("```json"):
-                text = text[7:]
-            elif text.startswith("```"):
-                text = text[3:]
-            if text.endswith("```"):
-                text = text[:-3]
-            text = text.strip()
-            start_idx = text.find("{")
-            end_idx = text.rfind("}")
-            if start_idx != -1 and end_idx != -1:
-                text = text[start_idx:end_idx + 1]
-            data = json.loads(text)
-        except (json.JSONDecodeError, TypeError) as e:
-            print(f"❌ Failed to parse caption enhancements JSON: {e}")
-            return empty
-
+        data = _parse_json(text, "{", "}")
         if not isinstance(data, dict):
             return empty
 
@@ -152,30 +140,15 @@ Return ONLY JSON of this exact shape:
         and a durationMs between 2000 and 5000.
 
         Returns [{"keyword": str, "startMs": int, "durationMs": int}, ...].
-        Robust to malformed responses — returns [] on any error/empty input.
+        Raises when the AI call fails or its reply can't be read.
         """
         if not words_with_ms:
             return []
 
         # Build the numbered, time-stamped transcript and the set of valid
         # startMs values the model is allowed to snap to.
-        lines: list[str] = []
-        valid_ms: set[int] = set()
-        for w in words_with_ms:
-            if not isinstance(w, dict):
-                continue
-            text = str(w.get("text", "")).strip()
-            try:
-                ms = int(w.get("startMs"))
-            except (ValueError, TypeError):
-                continue
-            valid_ms.add(ms)
-            lines.append(f"{ms}: {text}")
-
-        if not lines:
-            return []
-
-        numbered = "\n".join(lines)
+        valid_ms = {w["startMs"] for w in words_with_ms}
+        numbered = "\n".join(f"{w['startMs']}: {w['text'].strip()}" for w in words_with_ms)
 
         prompt = f"""You are a short-form video editor choosing B-ROLL inserts. You are given the spoken words of a vertical (9:16) short, one per line as "START_MS: WORD", where START_MS is the millisecond offset from the start of the clip.
 
@@ -199,52 +172,31 @@ Return ONLY a JSON array of this exact shape:
   {{ "keyword": "city skyline", "startMs": 1200, "durationMs": 3000 }}
 ]"""
 
-        try:
-            response = self.client.models.generate_content(
-                model=self.text_model_name,
-                contents=[prompt],
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema={
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "keyword": {"type": "string"},
-                                "startMs": {"type": "integer"},
-                                "durationMs": {"type": "integer"},
-                            },
-                            "required": ["keyword", "startMs", "durationMs"],
+        response = self.client.models.generate_content(
+            model=self.text_model_name,
+            contents=[prompt],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema={
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "keyword": {"type": "string"},
+                            "startMs": {"type": "integer"},
+                            "durationMs": {"type": "integer"},
                         },
+                        "required": ["keyword", "startMs", "durationMs"],
                     },
-                ),
-            )
-        except Exception as e:
-            print(f"❌ B-roll suggestion request failed: {e}")
-            return []
+                },
+            ),
+        )
 
         text = response.text if response and getattr(response, "text", None) else ""
         if not text:
             return []
 
-        # Defensive cleanup: strip markdown fences / trailing junk, then parse.
-        try:
-            if text.startswith("```json"):
-                text = text[7:]
-            elif text.startswith("```"):
-                text = text[3:]
-            if text.endswith("```"):
-                text = text[:-3]
-            text = text.strip()
-            start_idx = text.find("[")
-            end_idx = text.rfind("]")
-            if start_idx != -1 and end_idx != -1:
-                text = text[start_idx:end_idx + 1]
-            data = json.loads(text)
-        except (json.JSONDecodeError, TypeError) as e:
-            print(f"❌ Failed to parse b-roll suggestions JSON: {e}")
-            return []
-
+        data = _parse_json(text, "[", "]")
         if not isinstance(data, list):
             return []
 

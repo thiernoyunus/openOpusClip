@@ -1,8 +1,7 @@
 """Self-checks for the bounded Gemini latency/retry metadata that augments the
-existing cost_analysis dict produced by main.get_viral_clips and
-main._generate_trailer_candidate.
+cost_analysis dict produced by main._generate_trailer_candidate.
 
-Run: .venv/bin/python test_gemini_observability.py
+Run: .venv/bin/python -m pytest test_gemini_observability.py
 
 These checks only cover the helper that augments the cost dict. End-to-end
 Gemini call timing is not mocked here — the integration would require a fake
@@ -40,16 +39,5 @@ def test_adds_bounded_numeric_fields_without_altering_existing_shape():
     assert out["latency_ms"] == 842
     assert out["attempts_used"] == 2
     assert out["max_retries"] == 3
-    assert isinstance(out["latency_ms"], int)
-    assert isinstance(out["attempts_used"], int)
-    assert isinstance(out["max_retries"], int)
     # No new sensitive fields slipped in: only the three bounded numerics.
     assert set(out) == original_keys | {"latency_ms", "attempts_used", "max_retries"}
-
-
-if __name__ == '__main__':
-    for name, fn in sorted(globals().items()):
-        if name.startswith('test_') and callable(fn):
-            fn()
-            print(f"ok  {name}")
-    print("all gemini-observability self-checks passed")

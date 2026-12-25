@@ -27,6 +27,7 @@ import time
 import httpx
 
 import llm
+from ffmpeg_utils import ffprobe_json, media_duration
 
 MAX_LINE = 42
 MAX_LINES = 2
@@ -63,11 +64,6 @@ _BREAK_BEFORE = {
 
 def _clean(text):
     return re.sub(r"\s+", " ", str(text or "")).strip()
-
-
-def _plain(text):
-    """The text with line breaks turned back into spaces."""
-    return _clean(str(text or "").replace("\n", " "))
 
 
 # --- 1. Cut the speech into subtitle events -----------------------------------
@@ -166,7 +162,7 @@ def _break_score(left, right):
 
 def wrap(text, max_line=MAX_LINE):
     """Split a subtitle into at most two lines the way broadcast subtitles do."""
-    text = _plain(text)
+    text = _clean(text)
     if len(text) <= max_line:
         return text
     words = text.split(" ")
@@ -193,7 +189,7 @@ def fix_timing(cues, duration=None):
         if 0 < nxt - c["end"] < CLOSE_GAP:
             c["end"] = limit
         # Give fast subtitles a little longer to read, into the pause after them.
-        need = max(MIN_DURATION, len(_plain(c.get("text", ""))) / MAX_CPS)
+        need = max(MIN_DURATION, len(_clean(c.get("text", ""))) / MAX_CPS)
         if c["end"] - c["start"] < need:
             c["end"] = min(c["start"] + need, limit)
         c["end"] = min(c["end"], c["start"] + MAX_DURATION, max(limit, c["start"] + 0.2))
@@ -246,7 +242,7 @@ def _parse_reply(text):
     for it in items:
         if isinstance(it, dict) and "id" in it:
             try:
-                out[int(it["id"])] = _plain(it.get("text"))
+                out[int(it["id"])] = _clean(it.get("text"))
             except (TypeError, ValueError):
                 continue
     return out
@@ -390,7 +386,7 @@ def _range(cues, start=None, end=None):
 def to_srt(cues, include_source=False, start=None, end=None):
     parts = []
     for i, c in enumerate(_range(cues, start, end), 1):
-        if not _plain(c.get("text")) and include_source != "only":
+        if not _clean(c.get("text")) and include_source != "only":
             continue
         parts.append(f"{i}\n{_ts(c['start'])} --> {_ts(c['end'])}\n{_cue_lines(c, include_source)}\n")
     return "\n".join(parts)
@@ -399,7 +395,7 @@ def to_srt(cues, include_source=False, start=None, end=None):
 def to_vtt(cues, include_source=False, start=None, end=None):
     parts = ["WEBVTT\n"]
     for c in _range(cues, start, end):
-        if not _plain(c.get("text")) and include_source != "only":
+        if not _clean(c.get("text")) and include_source != "only":
             continue
         parts.append(f"{_ts(c['start'], '.')} --> {_ts(c['end'], '.')}\n{_cue_lines(c, include_source)}\n")
     return "\n".join(parts)
@@ -472,7 +468,7 @@ def to_ass(cues, width, height, style="netflix", size=1.0, position="bottom",
     lines = []
     for c in _range(cues, start, end):
         text = c.get("text", "")
-        if not _plain(text):
+        if not _clean(text):
             continue
         if any(len(line) > MAX_LINE for line in str(text).split("\n")):
             text = wrap(text)  # a hand-typed long line: break it like the rest
@@ -485,12 +481,10 @@ def to_ass(cues, width, height, style="netflix", size=1.0, position="bottom",
 
 
 def probe_size(path):
-    out = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-         "stream=width,height:stream_side_data=rotation", "-of", "json", path],
-        capture_output=True, text=True, check=True,
-    ).stdout
-    st = (json.loads(out).get("streams") or [{}])[0]
+    info = ffprobe_json(path)
+    if not info:
+        raise RuntimeError(f"Couldn't read the video file {os.path.basename(path)}.")
+    st = next((x for x in info.get("streams", []) if x.get("codec_type") == "video"), {})
     w, h = int(st.get("width") or 1920), int(st.get("height") or 1080)
     rot = 0
     for sd in st.get("side_data_list") or []:
@@ -565,12 +559,8 @@ def burn(video, cues, out_path, style="netflix", size=1.0, position="bottom", sh
 
 def _span_seconds(video, start, end):
     """Length of the part being exported, or None when it can't be read."""
-    try:
-        dur = float(subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", video],
-            capture_output=True, text=True, check=True,
-        ).stdout.strip())
-    except (subprocess.CalledProcessError, ValueError, OSError):
+    dur = media_duration(video)
+    if dur is None:
         return None
     s = float(start) if start is not None else 0.0
     e = min(float(end), dur) if end is not None else dur

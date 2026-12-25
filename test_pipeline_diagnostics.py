@@ -1,6 +1,6 @@
 """Self-checks for stage-aware processing failure diagnostics.
 
-Run: .venv/bin/python test_pipeline_diagnostics.py
+Run: .venv/bin/python -m pytest test_pipeline_diagnostics.py
 """
 import asyncio
 import os
@@ -166,11 +166,3 @@ def test_failure_snapshot_survives_rehydration():
         finally:
             app.jobs.pop(job_id, None)
             app.OUTPUT_DIR = previous_output_dir
-
-
-if __name__ == "__main__":
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print(f"  ok  {name}")
-    print("test_pipeline_diagnostics: all assertions passed")

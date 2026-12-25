@@ -2,6 +2,7 @@
 
 import base64
 import json
+import threading
 import time
 from contextlib import contextmanager
 from urllib.parse import parse_qs, urlparse
@@ -117,13 +118,43 @@ def test_expiring_token_refreshes_and_keeps_the_rotated_refresh_token(auth, monk
     assert chatgpt_auth.access_token() == "new" and len(sent) == 1  # still fresh: no second refresh
 
 
-def test_dead_refresh_signs_out_but_keeps_registration(auth, monkeypatch):
+@pytest.mark.parametrize("error", ["refresh_token_reused", {"code": "refresh_token_reused", "message": "used"}])
+def test_dead_refresh_signs_out_but_keeps_registration(auth, monkeypatch, error):
     chatgpt_auth._save({"client_id": "oaiapp_1", "host_id": "h", "access_token": "old",
                         "refresh_token": "rt", "expires_at": 0, "scope": chatgpt_auth.SCOPES})
-    monkeypatch.setattr(httpx, "post", lambda url, data=None, timeout=None: _Resp(400, {"error": "refresh_token_reused"}))
+    monkeypatch.setattr(httpx, "post", lambda url, data=None, timeout=None: _Resp(400, {"error": error}))
     with pytest.raises(chatgpt_auth.NotSignedIn):
         chatgpt_auth.access_token()
     assert chatgpt_auth._load() == {"client_id": "oaiapp_1", "host_id": "h"}
+
+
+def test_sign_in_stays_pending_until_the_tokens_are_saved(auth, monkeypatch):
+    params = _start()
+    seen = []
+
+    def post(url, data=None, timeout=None):
+        seen.append(chatgpt_auth.status()["pending"])
+        return _token_reply("oaiapp_1", params["nonce"])
+    monkeypatch.setattr(httpx, "post", post)
+    chatgpt_auth.finish_login({"state": params["state"], "code": "c", "client_id": "oaiapp_1"})
+    assert seen == [True]
+    assert not chatgpt_auth.status()["pending"]
+
+
+def test_sign_out_during_a_refresh_stays_signed_out(auth, monkeypatch):
+    chatgpt_auth._save({"client_id": "oaiapp_1", "access_token": "old", "refresh_token": "rt",
+                        "expires_at": 0, "scope": chatgpt_auth.SCOPES})
+    monkeypatch.setattr(httpx, "get", lambda *a, **kw: _Resp(200, {}))
+    sign_out = threading.Thread(target=chatgpt_auth.logout)
+
+    def post(url, data=None, timeout=None):
+        sign_out.start()
+        sign_out.join(0.5)  # it must wait for the refresh, then clear its tokens
+        return _Resp(200, {"access_token": "new", "refresh_token": "rt-2", "expires_in": 3600})
+    monkeypatch.setattr(httpx, "post", post)
+    chatgpt_auth.access_token()
+    sign_out.join(5)
+    assert chatgpt_auth._load() == {"client_id": "oaiapp_1"}
 
 
 # --- the ChatGPT provider -----------------------------------------------------

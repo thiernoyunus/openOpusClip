@@ -204,7 +204,10 @@ def estimate_cost(model, usage):
         return None, None, float(reported), "provider_reported"
     if getattr(usage, "provider", "gemini") != "gemini":
         return None, None, None, "unknown"
-    in_rate, out_rate = get_gemini_pricing(model)
+    rates = get_gemini_pricing(model)
+    if rates is None:
+        return None, None, None, "unknown"
+    in_rate, out_rate = rates
     input_cost = usage.prompt_token_count / 1_000_000 * in_rate
     output_cost = output_tokens(usage) / 1_000_000 * out_rate
     return input_cost, output_cost, input_cost + output_cost, "paid_standard"
@@ -392,8 +395,11 @@ def _responses_text(response):
 def _anthropic_headers(settings):
     # Anthropic-format gateways (Z.ai, MiniMax, Kimi...) take x-api-key; some
     # only read a Bearer token, so send both.
-    return {"x-api-key": settings.api_key, "Authorization": f"Bearer {settings.api_key}",
-            "anthropic-version": "2023-06-01"}
+    # An empty Bearer is invalid, so a local server without a key gets neither.
+    headers = {"anthropic-version": "2023-06-01"}
+    if settings.api_key:
+        headers.update({"x-api-key": settings.api_key, "Authorization": f"Bearer {settings.api_key}"})
+    return headers
 
 
 def _json_or_raise(resp, settings):

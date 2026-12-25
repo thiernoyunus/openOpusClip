@@ -1,5 +1,7 @@
+import json
 import os
 import platform
+import subprocess
 
 
 def video_codec_args(quality='intermediate', keyframe_interval=None):
@@ -30,3 +32,23 @@ def video_codec_args(quality='intermediate', keyframe_interval=None):
     if keyframe_interval:
         args += ['-g', str(keyframe_interval), '-keyint_min', str(keyframe_interval), '-sc_threshold', '0']
     return args
+
+
+def ffprobe_json(path):
+    """Run ffprobe and return the parsed JSON (streams + format), or {} on error."""
+    try:
+        out = subprocess.check_output([
+            "ffprobe", "-v", "quiet", "-print_format", "json",
+            "-show_streams", "-show_format", path,
+        ], stderr=subprocess.DEVNULL)
+        return json.loads(out.decode("utf-8", "replace"))
+    except (subprocess.CalledProcessError, OSError, ValueError):
+        return {}
+
+
+def media_duration(path):
+    """Length in seconds, or None when it can't be read."""
+    try:
+        return float(ffprobe_json(path)["format"]["duration"])
+    except (KeyError, TypeError, ValueError):
+        return None

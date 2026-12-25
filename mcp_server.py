@@ -82,12 +82,8 @@ def _json(r):
 def process_video(
     url: str,
     acknowledged: bool = True,
-    num_clips: int = 5,
     api_key: str = "",
-    language: str = "",
     aspect_ratio: str = "9:16",
-    caption_style: str = "",
-    framing: str = "auto",
 ) -> str:
     """Submit a YouTube URL for processing into short clips.
 
@@ -102,16 +98,9 @@ def process_video(
     data = {
         "url": url,
         "acknowledged": True,
-        "numClips": num_clips,
         "aspect_ratio": aspect_ratio,
-        "framingMode": framing,
     }
     headers = {"X-Gemini-Key": api_key}
-    if language:
-        data["language"] = language
-    if caption_style:
-        data["captionStyle"] = caption_style
-
     with _client(headers=headers) as c:
         r = c.post(_url("/api/process"), json=data)
         return _json(r)
@@ -120,9 +109,7 @@ def process_video(
 def upload_and_process(
     file_path: str,
     acknowledged: bool = True,
-    num_clips: int = 5,
     api_key: str = "",
-    language: str = "",
 ) -> str:
     """Upload a local video file and process it into short clips.
 
@@ -136,19 +123,12 @@ def upload_and_process(
     if not os.path.isfile(file_path):
         return f"Error: file not found: {file_path}"
 
-    data = {
-        "numClips": num_clips,
-        "acknowledged": "true",
-    }
-    if language:
-        data["language"] = language
-
     headers = {"X-Gemini-Key": api_key}
     with _client(headers=headers) as c:
         with open(file_path, "rb") as f:
             r = c.post(
                 _url("/api/process"),
-                data=data,
+                data={"acknowledged": "true"},
                 files={"file": (os.path.basename(file_path), f)},
             )
             return _json(r)
