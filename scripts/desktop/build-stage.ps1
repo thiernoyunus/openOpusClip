@@ -154,6 +154,33 @@ function Get-FolderSizeMB {
 # =============================================================================
 Write-Log "Staging into: $Stage"
 
+# --- Portable Python: start pip in the background ----------------------------
+# pip mostly waits on disk and network, so it runs alongside the npm builds in
+# steps a-c instead of after them. Step d waits for it and checks the result.
+Write-Log "Staging portable CPython $PyVersion + starting pip in the background"
+$PyCached = Join-Path $Cache $PyTarball
+Get-Pinned -Url $PyUrl -Destination $PyCached -Sha256 $PySha256
+
+$PyExe = Join-Path $Stage 'python\python.exe'
+if ((-not (Test-Path $PyExe)) -or (Test-Path (Join-Path $Stage 'python\Lib\site-packages\mcp'))) {
+    Write-Info 'extracting Python ...'
+    $PyDir = Join-Path $Stage 'python'
+    if (Test-Path $PyDir) { Remove-Item -Recurse -Force $PyDir }
+    # Windows 10+ ships bsdtar as tar.exe, which reads .tar.gz natively.
+    # The tarball extracts to a top-level "python\" dir.
+    Invoke-Native { tar -xzf $PyCached -C $Stage } 'python tar extract'
+}
+if (-not (Test-Path $PyExe)) { Die "portable python missing at $PyExe" }
+Write-Info "python: $(& $PyExe --version)"
+Invoke-Native { & $PyExe -m pip install --upgrade pip --quiet --no-compile } 'pip self-upgrade'
+
+$PipLog = Join-Path $env:TEMP 'openopusclip-pip.log'
+$PipErrorLog = Join-Path $env:TEMP 'openopusclip-pip-errors.log'
+$PipInstall = Start-Process -FilePath $PyExe -PassThru -NoNewWindow `
+    -RedirectStandardOutput $PipLog -RedirectStandardError $PipErrorLog `
+    -ArgumentList @('-m', 'pip', 'install', '--no-compile', '-r', "`"$(Join-Path $RepoRoot 'requirements-runtime.txt')`"")
+$null = $PipInstall.Handle   # without this, .NET loses the exit code
+
 # --- a. Dashboard build ------------------------------------------------------
 Write-Log 'a. Building dashboard (Vite)'
 Push-Location (Join-Path $RepoRoot 'dashboard')
@@ -227,26 +254,21 @@ if (-not (Get-ChildItem -Recurse -File -Filter '*.exe' $Compositor | Select-Obje
 }
 Write-Info 'prod node_modules OK: renderer + win32 compositor + express, no bundler/rspack'
 
-# --- d. Portable Python + pip install requirements ---------------------------
-Write-Log "d. Staging portable CPython $PyVersion + pip deps"
-$PyCached = Join-Path $Cache $PyTarball
-Get-Pinned -Url $PyUrl -Destination $PyCached -Sha256 $PySha256
-
-$PyExe = Join-Path $Stage 'python\python.exe'
-if ((-not (Test-Path $PyExe)) -or (Test-Path (Join-Path $Stage 'python\Lib\site-packages\mcp'))) {
-    Write-Info 'extracting Python ...'
-    $PyDir = Join-Path $Stage 'python'
-    if (Test-Path $PyDir) { Remove-Item -Recurse -Force $PyDir }
-    # Windows 10+ ships bsdtar as tar.exe, which reads .tar.gz natively.
-    # The tarball extracts to a top-level "python\" dir.
-    Invoke-Native { tar -xzf $PyCached -C $Stage } 'python tar extract'
-}
-if (-not (Test-Path $PyExe)) { Die "portable python missing at $PyExe" }
-Write-Info "python: $(& $PyExe --version)"
-
-Write-Info 'pip install -r requirements-runtime.txt (all Python runtime dependencies; may be slow) ...'
-Invoke-Native { & $PyExe -m pip install --upgrade pip --quiet } 'pip self-upgrade'
-Invoke-Native { & $PyExe -m pip install -r (Join-Path $RepoRoot 'requirements-runtime.txt') } 'pip install requirements'
+# --- d. Finish the Python install started above ------------------------------
+Write-Log 'd. Waiting for pip, then compiling bytecode on every core'
+$PipInstall.WaitForExit()
+Get-Content $PipLog, $PipErrorLog | Write-Host
+if ($PipInstall.ExitCode -ne 0) { Die "pip install requirements failed (exit $($PipInstall.ExitCode))" }
+# pip compiles .pyc files one at a time, which took longer than the download
+# and install together. The packaged app never writes bytecode itself
+# (PYTHONDONTWRITEBYTECODE in electron/main.js), so the files must ship.
+# Exit code ignored, as pip does: some packages carry templates that are not
+# valid Python on their own.
+$SitePackages = Join-Path $Stage 'python\Lib\site-packages'
+& $PyExe -m compileall -q -j 0 $SitePackages | Out-Null
+$PycCount = @(Get-ChildItem -Recurse -File -Filter '*.pyc' $SitePackages).Count
+if ($PycCount -lt 1000) { Die "bytecode compile produced only $PycCount .pyc files" }
+Write-Info "compiled $PycCount .pyc files"
 
 # Keep the complete pip-resolved runtime. These packages are not optional from
 # the installer's point of view: faster-whisper, mediapipe, ultralytics and
