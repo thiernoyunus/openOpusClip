@@ -1029,7 +1029,9 @@ def _download_reusing_lookup(ydl, url, info):
     if (
         info.get("_type", "video") != "video"
         or "entries" in info
-        # Just-ended livestreams carry live generators, which can't be copied.
+        # Just-ended livestreams list their pieces on demand, for the chosen format
+        # only. Copying would fetch that list for every format, or fail outright.
+        or info.get("live_status") == "post_live"
         or any(callable(f.get("fragments")) for f in formats)
     ):
         return ydl.extract_info(url, download=True)

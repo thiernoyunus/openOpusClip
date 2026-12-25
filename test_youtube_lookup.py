@@ -12,6 +12,7 @@ import threading
 import pytest
 import yt_dlp
 from yt_dlp.extractor.common import InfoExtractor
+from yt_dlp.utils import LazyList
 
 import main
 
@@ -159,7 +160,8 @@ class _RecordingYDL:
 @pytest.mark.parametrize("info", [
     {"_type": "playlist", "entries": []},
     {"entries": []},
-    {"_type": "video", "formats": [{"fragments": lambda ctx: []}]},  # just-ended livestream
+    {"_type": "video", "formats": [{"fragments": lambda ctx: []}]},  # live generator
+    {"_type": "video", "live_status": "post_live", "formats": [{"fragments": LazyList(iter([]))}]},
 ])
 def test_playlists_and_live_generators_keep_the_full_lookup(info):
     ydl = _RecordingYDL()
