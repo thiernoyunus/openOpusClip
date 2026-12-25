@@ -1461,8 +1461,11 @@ def render_static_crop(input_video, temp_video_output, crop_box, fps,
 
 def process_video_to_vertical(input_video, final_output_video, framing_output_path=None,
                               framing_source_override=None, aspect_ratio="9:16",
-                              bake_in_frame=0, bake_out_frame=None):
+                              bake_in_frame=0, bake_out_frame=None, analysis_only=False):
     """
+    analysis_only: make the same framing decisions and write framing.json, but
+    never build, encode or mux any output picture.
+
     Core logic to convert horizontal video to vertical using scene detection and Active Speaker Tracking (MediaPipe).
 
     When framing_output_path is provided, also writes a framing.json describing
@@ -1590,9 +1593,10 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
         cap.release()
         print("   ⚡ Single speaker with stable framing → one-pass static crop "
               "(skipping per-frame tracking).")
-        render_static_crop(
-            input_video, temp_video_output, crop_box, fps,
-            OUTPUT_WIDTH, OUTPUT_HEIGHT, bake_in_frame, bake_end_frame, window_active)
+        if not analysis_only:
+            render_static_crop(
+                input_video, temp_video_output, crop_box, fps,
+                OUTPUT_WIDTH, OUTPUT_HEIGHT, bake_in_frame, bake_end_frame, window_active)
     else:
         command = [
             'ffmpeg', '-y', '-f', 'rawvideo', '-vcodec', 'rawvideo',
@@ -1601,7 +1605,8 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
             '-vf', 'unsharp=5:5:1.5,eq=brightness=0.06:contrast=1.1:saturation=1.15',
             *video_codec_args('final'), '-an', temp_video_output
         ]
-        ffmpeg_process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        ffmpeg_process = None if analysis_only else subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
         # Skip decode up to the window start. cap.grab() frame-by-frame is the
         # reliable way — CAP_PROP_POS_FRAMES seeking is not frame-accurate.
@@ -1611,13 +1616,19 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
             if not cap.grab():
                 break
 
+        scene_starts = {s for s, _ in scene_boundaries}
         # Bar off outside the main thread (see analyze_scenes_strategy note).
         with tqdm(total=window_frames, desc="   Processing", file=sys.stdout,
                   disable=threading.current_thread() is not threading.main_thread()) as pbar:
             while cap.isOpened():
                 if bake_out_frame is not None and frame_number >= bake_out_frame:
                     break
-                ret, frame = cap.read()
+                if analysis_only and frame_number % DETECT_EVERY and frame_number not in scene_starts:
+                    # No detection on this frame and no picture to build: skip
+                    # the decoded frame's colour conversion.
+                    ret, frame = cap.grab(), None
+                else:
+                    ret, frame = cap.read()
                 if not ret:
                     break
 
@@ -1636,7 +1647,8 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                 # Apply Strategy
                 if current_strategy == 'GENERAL':
                     # "Plano General" -> Blur Background + Fit Width
-                    output_frame = create_general_frame(frame, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+                    if not analysis_only:
+                        output_frame = create_general_frame(frame, OUTPUT_WIDTH, OUTPUT_HEIGHT)
 
                     # Reset cameraman/tracker so they don't drift while inactive
                     cameraman.current_center_x = original_width / 2
@@ -1669,7 +1681,8 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                                         votes[key] = votes.get(key, 0) + 1
                                         break
 
-                    output_frame = compose_split_frame(frame, split_cameraman.get_crops(), OUTPUT_WIDTH, OUTPUT_HEIGHT)
+                    if not analysis_only:
+                        output_frame = compose_split_frame(frame, split_cameraman.get_crops(), OUTPUT_WIDTH, OUTPUT_HEIGHT)
 
                 else:
                     # "Single Speaker" -> Track & Crop
@@ -1708,11 +1721,18 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                         })
                 
                     # Crop
-                    if y2 > y1 and x2 > x1:
+                    if analysis_only:
+                        pass
+                    elif y2 > y1 and x2 > x1:
                         cropped = frame[y1:y2, x1:x2]
                         output_frame = cv2.resize(cropped, (OUTPUT_WIDTH, OUTPUT_HEIGHT), interpolation=cv2.INTER_LINEAR)
                     else:
                         output_frame = cv2.resize(frame, (OUTPUT_WIDTH, OUTPUT_HEIGHT), interpolation=cv2.INTER_LINEAR)
+
+                if analysis_only:
+                    frame_number += 1
+                    pbar.update(1)
+                    continue
 
                 # Guard against any wrong-sized/typed frame desyncing the raw stream.
                 if output_frame.shape[0] != OUTPUT_HEIGHT or output_frame.shape[1] != OUTPUT_WIDTH:
@@ -1731,15 +1751,17 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                 frame_number += 1
                 pbar.update(1)
 
-        try:
-            ffmpeg_process.stdin.close()
-        except BrokenPipeError:
-            pass
-        stderr_output = ffmpeg_process.stderr.read().decode(errors="replace")
-        ffmpeg_process.wait()
+        stderr_output = ""
+        if ffmpeg_process is not None:
+            try:
+                ffmpeg_process.stdin.close()
+            except BrokenPipeError:
+                pass
+            stderr_output = ffmpeg_process.stderr.read().decode(errors="replace")
+            ffmpeg_process.wait()
         cap.release()
 
-        if pipe_broke or ffmpeg_process.returncode != 0:
+        if ffmpeg_process is not None and (pipe_broke or ffmpeg_process.returncode != 0):
             print(f"\n   ❌ FFmpeg frame processing failed (exit code {ffmpeg_process.returncode}).")
             print("   FFmpeg stderr:\n" + (stderr_output.strip() or "(empty)"))
             # Raise with the real cause so it lands in the job log, instead of a bare
@@ -1753,65 +1775,66 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                 model='ffmpeg',
             )
 
-    print("\n   🔊 Step 5: Extracting audio...")
-    if window_active:
-        # Only the baked window's audio; re-encode so the cut is sample-accurate
-        # (stream copy can only cut on packet boundaries).
-        # float(): fps can be a Fraction (NTSC 30000/1001); str() on a Fraction
-        # yields "3003/1000", which ffmpeg -ss/-to reject -> silent clip.
-        in_seconds = bake_in_frame / float(fps)
-        out_seconds = bake_end_frame / float(fps)
-        audio_extract_command = [
-            'ffmpeg', '-y', '-ss', str(in_seconds), '-to', str(out_seconds),
-            '-i', input_video, '-vn', '-c:a', 'aac', temp_audio_output
-        ]
-    else:
-        audio_extract_command = [
-            'ffmpeg', '-y', '-i', input_video, '-vn', '-acodec', 'copy', temp_audio_output
-        ]
-    try:
-        run_logged_command(audio_extract_command, "Extracting audio", temp_audio_output, check=True)
-    except subprocess.CalledProcessError:
-        print("\n   ❌ Audio extraction failed (maybe no audio?). Proceeding without audio.")
-        pass
+    if not analysis_only:
+        print("\n   🔊 Step 5: Extracting audio...")
+        if window_active:
+            # Only the baked window's audio; re-encode so the cut is sample-accurate
+            # (stream copy can only cut on packet boundaries).
+            # float(): fps can be a Fraction (NTSC 30000/1001); str() on a Fraction
+            # yields "3003/1000", which ffmpeg -ss/-to reject -> silent clip.
+            in_seconds = bake_in_frame / float(fps)
+            out_seconds = bake_end_frame / float(fps)
+            audio_extract_command = [
+                'ffmpeg', '-y', '-ss', str(in_seconds), '-to', str(out_seconds),
+                '-i', input_video, '-vn', '-c:a', 'aac', temp_audio_output
+            ]
+        else:
+            audio_extract_command = [
+                'ffmpeg', '-y', '-i', input_video, '-vn', '-acodec', 'copy', temp_audio_output
+            ]
+        try:
+            run_logged_command(audio_extract_command, "Extracting audio", temp_audio_output, check=True)
+        except subprocess.CalledProcessError:
+            print("\n   ❌ Audio extraction failed (maybe no audio?). Proceeding without audio.")
+            pass
 
-    print("\n   ✨ Step 6: Merging...")
-    if os.path.exists(temp_audio_output):
-        merge_command = [
-            'ffmpeg', '-y', '-i', temp_video_output, '-i', temp_audio_output,
-            '-c:v', 'copy', '-c:a', 'copy', final_output_video
-        ]
-    else:
-         merge_command = [
-            'ffmpeg', '-y', '-i', temp_video_output,
-            '-c:v', 'copy', final_output_video
-        ]
+        print("\n   ✨ Step 6: Merging...")
+        if os.path.exists(temp_audio_output):
+            merge_command = [
+                'ffmpeg', '-y', '-i', temp_video_output, '-i', temp_audio_output,
+                '-c:v', 'copy', '-c:a', 'copy', final_output_video
+            ]
+        else:
+             merge_command = [
+                'ffmpeg', '-y', '-i', temp_video_output,
+                '-c:v', 'copy', final_output_video
+            ]
         
-    try:
-        run_logged_command(
-            merge_command,
-            "Merging audio/video",
-            final_output_video,
-            check=True,
-            failure_stage='finalize',
-            failure_code='ffmpeg_merge_error',
-            failure_provider='ffmpeg',
-            failure_model='ffmpeg',
-        )
-        print(f"   ✅ Clip saved to {final_output_video}")
-    except PipelineFailure:
-        print("\n   ❌ Final merge failed.")
-        raise
-    except subprocess.CalledProcessError as e:
-        print("\n   ❌ Final merge failed.")
-        print("   Stderr:", e.stderr.decode(errors="replace"))
-        raise PipelineFailure(
-            'finalize',
-            'ffmpeg_merge_error',
-            "Final merge failed. Stderr:\n" + (e.stderr.decode(errors="replace")[-2000:] or "(empty)"),
-            provider='ffmpeg',
-            model='ffmpeg',
-        ) from e
+        try:
+            run_logged_command(
+                merge_command,
+                "Merging audio/video",
+                final_output_video,
+                check=True,
+                failure_stage='finalize',
+                failure_code='ffmpeg_merge_error',
+                failure_provider='ffmpeg',
+                failure_model='ffmpeg',
+            )
+            print(f"   ✅ Clip saved to {final_output_video}")
+        except PipelineFailure:
+            print("\n   ❌ Final merge failed.")
+            raise
+        except subprocess.CalledProcessError as e:
+            print("\n   ❌ Final merge failed.")
+            print("   Stderr:", e.stderr.decode(errors="replace"))
+            raise PipelineFailure(
+                'finalize',
+                'ffmpeg_merge_error',
+                "Final merge failed. Stderr:\n" + (e.stderr.decode(errors="replace")[-2000:] or "(empty)"),
+                provider='ffmpeg',
+                model='ffmpeg',
+            ) from e
 
     # Clean up temp files
     if os.path.exists(temp_video_output): os.remove(temp_video_output)
@@ -1918,8 +1941,6 @@ def analyze_framing_range(input_video, start_frame, end_frame, aspect_ratio, out
     out_path (frame numbers absolute in the input file). Used by the editor's
     "Extend a clip" so an appended section is reframed exactly like the
     original pipeline framed the clip."""
-    # ponytail: reuses the full bake (throwaway encode) instead of duplicating
-    # an analysis-only frame loop; extract one if Extend ever feels too slow.
     tmp_dir = tempfile.mkdtemp(prefix="openshorts_analyze_")
     try:
         tmp_video = os.path.join(tmp_dir, "bake.mp4")
@@ -1929,6 +1950,7 @@ def analyze_framing_range(input_video, start_frame, end_frame, aspect_ratio, out
             framing_output_path=tmp_framing,
             aspect_ratio=aspect_ratio,
             bake_in_frame=int(start_frame), bake_out_frame=int(end_frame),
+            analysis_only=True,
         )
         if not ok or not os.path.exists(tmp_framing):
             raise RuntimeError("Framing analysis failed")
