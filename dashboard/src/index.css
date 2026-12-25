@@ -1,4 +1,4 @@
-@import url('https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Poppins:wght@500;600;700&family=Noto+Serif:wght@700&display=swap');
+@import './fonts/geist.css';
 @tailwind base;
 @tailwind components;
 @tailwind utilities;

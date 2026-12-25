@@ -147,6 +147,12 @@ def _load():
     return _session
 
 
+def unload():
+    """Forget the loaded model so its memory can be freed."""
+    global _session
+    _session = None
+
+
 def emissions(audio):
     """Log-probabilities [frames, 32] of each letter every 20 ms."""
     x = np.asarray(audio, dtype=np.float32)

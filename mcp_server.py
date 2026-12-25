@@ -64,10 +64,14 @@ def _gemini_key(explicit: str = "") -> str:
     return ""
 
 
+def _dumps(data) -> str:
+    return json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+
+
 def _json(r):
-    """Return pretty JSON if possible, else plain text."""
+    """Return compact JSON if possible, else plain text. An AI reads (and pays for) every space."""
     try:
-        return json.dumps(r.json(), indent=2)
+        return _dumps(r.json())
     except Exception:
         return r.text
 
@@ -150,11 +154,19 @@ def upload_and_process(
             return _json(r)
 
 
+STATUS_LOG_LINES = 20
+
+
 def check_status(job_id: str) -> str:
-    """Check processing progress for a job. Returns phase, percentage, logs."""
+    """Check processing progress for a job. Returns the stage and the latest log lines."""
     with _client(timeout=10) as c:
         r = c.get(_url(f"/api/status/{job_id}"))
-        return _json(r)
+        try:
+            data = r.json()
+            data["logs"] = [line[-300:] for line in (data.get("logs") or [])[-STATUS_LOG_LINES:]]
+        except (ValueError, AttributeError, TypeError):
+            return _json(r)
+        return _dumps(data)
 
 
 def get_results(job_id: str) -> str:
@@ -165,7 +177,7 @@ def get_results(job_id: str) -> str:
         result = data.get("result")
         if not result:
             return f"Job not finished yet. Status: {data.get('status', 'unknown')}"
-        return json.dumps(result, indent=2)
+        return _dumps(result)
 
 
 def list_jobs() -> str:
@@ -182,11 +194,21 @@ def delete_job(job_id: str) -> str:
         return _json(r)
 
 
-def get_transcript(job_id: str) -> str:
-    """Get the full transcript for a processed video."""
+def get_transcript(job_id: str, word_timings: bool = False) -> str:
+    """Get the full transcript for a processed video, with start/end seconds per segment.
+
+    Set word_timings=True only if you need the time of every single word (about 10x longer).
+    """
     with _client(timeout=10) as c:
         r = c.get(_url(f"/api/source-transcript/{job_id}"))
-        return _json(r)
+        try:
+            data = r.json()
+            if not word_timings:
+                for segment in data.get("segments") or []:
+                    segment["text"] = " ".join(w["text"] for w in segment.pop("words"))
+        except (ValueError, AttributeError, TypeError, KeyError):
+            return _json(r)
+        return _dumps(data)
 
 
 def extend_clip(

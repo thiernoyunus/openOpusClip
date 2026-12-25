@@ -30,7 +30,6 @@ test("slice temp folder never contains an apostrophe", () => {
 
 test("last slice is never tiny and slices stay under the cap", () => {
   // 361 frames with 8 slices of 90 used to end in a 1-frame slice.
-  assert.notEqual(361 % pickSliceFrames(361, 90), 1);
   for (let total = 90; total <= 4000; total++) {
     for (const target of [90, 120, 240, 451]) {
       const f = pickSliceFrames(total, target);

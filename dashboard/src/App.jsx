@@ -1,3 +1,4 @@
+import { startProcessing, startFailureLogs } from './lib/startProcessing';
 import { useState, useEffect, useRef } from 'react';
 import { Scissors, Youtube, Instagram, Check, Settings, ArrowLeft, X, Terminal, Shield, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, Trash2, Film, Captions, Compass, Languages } from 'lucide-react';
 import KeyInput from './components/KeyInput';
@@ -104,6 +105,8 @@ const formatJobDuration = (seconds) => {
   if (m) return `${m}m ${s}s`;
   return `${s}s`;
 };
+
+const secondsSince = (time) => (time ? (Date.now() - time) / 1000 : null);
 
 class JobExpiredError extends Error {
   constructor(message = 'Job expired') {
@@ -230,7 +233,7 @@ function App() {
   }, [moreClipsNotice]);
   const [openClip, setOpenClip] = useState(null);
   const [editingClip, setEditingClip] = useState(null); // clip index being edited in EditorView
-  const [framingVersion, setFramingVersion] = useState(0); // bumped on editor close so cards refetch framing
+  const [framingVersions, setFramingVersions] = useState({}); // `${jobId}:${clip index}` -> count, bumped on editor close so only that card refetches
   // Homescreen quick tools: focus the submit card on one job (captions / editor)
   // instead of full AI clipping. quickToolJobId remembers which job to auto-open
   // in the editor when it finishes (session-scoped — recovered jobs won't auto-open).
@@ -246,7 +249,7 @@ function App() {
   const generateMoreRun = useRef(0);
   const fallbackDurationSeconds = (id) => {
     const project = getProjects().find((p) => p.id === id);
-    return project?.createdAt ? (Date.now() - project.createdAt) / 1000 : null;
+    return secondsSince(project?.createdAt);
   };
 
   useEffect(() => {
@@ -843,16 +846,13 @@ function App() {
       body = formData;
     }
 
-    const res = await fetch(getApiUrl('/api/process'), {
+    const resData = await startProcessing(getApiUrl('/api/process'), {
       method: 'POST',
       // For file uploads the browser sets Content-Type (multipart boundary), so
       // only forward the auth headers — including X-Soniox-Key when present.
       headers: data.type === 'url' ? headers : { ...authHeaders, ...(headers['X-Soniox-Key'] ? { 'X-Soniox-Key': headers['X-Soniox-Key'] } : {}) },
       body
     });
-
-    if (!res.ok) throw new Error(await res.text());
-    const resData = await res.json();
     const newId = resData.job_id;
     processingOperations.current.set(newId, { type: 'initial', run: newId });
     track('process_queued', {
@@ -990,7 +990,7 @@ function App() {
         failure_code: 'queueing_error',
       });
       captureError(e, { area: 'process_start' });
-      setLogs(l => [...l, `Error starting job: ${e.message}`]);
+      setLogs(startFailureLogs(e));
       return false;
     }
   };
@@ -1311,7 +1311,7 @@ function App() {
   const activeDuration = formatJobDuration(
     activeProject?.durationSeconds ??
     activeProject?.elapsedSeconds ??
-    (activeProject?.createdAt ? (Date.now() - activeProject.createdAt) / 1000 : null)
+    secondsSince(activeProject?.createdAt)
   );
 
   // Is the currently-open job still doing work in the background (an original
@@ -1742,7 +1742,7 @@ function App() {
                           }
                           setEditingClip(clipIndex);
                         }}
-                        framingVersion={framingVersion}
+                        framingVersion={framingVersions[`${jobId}:${i}`] || 0}
                       />
                     ))}
                     {/* Trailing tiles — rendered AFTER the sorted real cards and
@@ -1895,7 +1895,11 @@ function App() {
           clip={results.clips[editingClip]}
           index={editingClip}
           jobId={jobId}
-          onClose={() => { setEditingClip(null); setFramingVersion((v) => v + 1); }}
+          onClose={() => {
+            const key = `${jobId}:${editingClip}`;
+            setEditingClip(null);
+            setFramingVersions((v) => ({ ...v, [key]: (v[key] || 0) + 1 }));
+          }}
           onExported={(newVideoUrl, renderedEditedAt) => {
             setResults((prev) => {
               if (!prev?.clips?.[editingClip]) return prev;

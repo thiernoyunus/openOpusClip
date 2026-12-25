@@ -104,6 +104,10 @@ module.exports = {
   ],
 
   mac: {
+    // `false` is the only thing that stops electron-builder notarizing. Without
+    // it, a Mac with credentials in electron/.env still uploads the whole app
+    // to Apple and waits, even though OPENSHORTS_SKIP_NOTARIZE=1 was set.
+    ...(notarizeSkipped ? { notarize: false } : {}),
     category: 'public.app-category.video',
     // The bundled MLX libraries require macOS 14 or later.
     minimumSystemVersion: '14.0.0',

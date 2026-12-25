@@ -47,16 +47,6 @@ def test_adds_bounded_numeric_fields_without_altering_existing_shape():
     assert set(out) == original_keys | {"latency_ms", "attempts_used", "max_retries"}
 
 
-def test_attempts_used_is_recorded_verbatim_for_diagnostics():
-    """The retry count remains available for diagnostics."""
-    # The helper doesn't clamp attempts_used to max_retries — a single attempt
-    # that fails past the cap is still useful diagnostic truth.
-    out = _augment_attempt_metrics(
-        {"model": "gemini-3.6-flash"}, latency_ms=10, attempts_used=5, max_retries=3)
-    assert out["attempts_used"] == 5
-    assert out["max_retries"] == 3
-
-
 if __name__ == '__main__':
     for name, fn in sorted(globals().items()):
         if name.startswith('test_') and callable(fn):

@@ -1,12 +1,14 @@
 import importlib.util
 import json
 import re
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 import threading
 import os
 import platform
 import socket as _socket
 import subprocess
+import sys
 import uuid
 from functools import lru_cache
 
@@ -234,6 +236,42 @@ def _load_faster_whisper(model_size, device, compute_type):
         return model
 
 
+def release_models():
+    """Drop every loaded speech model and give the memory back to the system.
+    A model is 1-4 GB and useless once the words are known, but it used to sit
+    in memory through the whole reframing/encoding stage. The next transcribe()
+    simply loads it again (seconds)."""
+    import ctypes
+    import gc
+
+    _load_cohere_mlx.cache_clear()
+    _load_cohere_torch.cache_clear()
+    with _MODEL_BUILD_LOCK:
+        _MODEL_CACHE.clear()
+    word_align = sys.modules.get("word_align")
+    if word_align is not None:
+        word_align.unload()
+    # Not the `mlx_whisper.transcribe` attribute: the package shadows that
+    # module with its function of the same name.
+    mlx_module = sys.modules.get("mlx_whisper.transcribe")
+    if mlx_module is not None:
+        mlx_module.ModelHolder.model = None
+        mlx_module.ModelHolder.model_path = None
+    gc.collect()
+    mlx_core = sys.modules.get("mlx.core")
+    if mlx_core is not None and hasattr(mlx_core, "clear_cache"):
+        mlx_core.clear_cache()
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    if sys.platform.startswith("linux"):
+        try:
+            # glibc keeps freed blocks for itself unless asked.
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except (OSError, AttributeError):
+            pass  # musl
+
+
 def _word_dict(word, strip=False):
     text = getattr(word, "word", None)
     if text is None and isinstance(word, dict):
@@ -334,6 +372,8 @@ def _transcribe_mlx_whisper(video_path, model_size, strip_words=False, on_segmen
 SONIOX_SENTENCE_END = ".?!…؟۔؛"
 SONIOX_MODEL = "stt-async-v5"
 SONIOX_API_BASE = "https://api.soniox.com/v1"
+SONIOX_GET_RETRY_WAIT_S = 5.0
+SONIOX_GET_GIVE_UP_S = 300.0
 
 
 
@@ -486,6 +526,34 @@ def _soniox_tokens_to_transcript(tokens):
     }
 
 
+def _soniox_get(client, path, deadline):
+    """GET that rides out dropped connections, 429s and 5xx. The transcription
+    is already paid for, and failing here makes a Retry upload and pay again.
+    Gives up with the original error after SONIOX_GET_GIVE_UP_S of nothing but
+    failures, or at `deadline`. Any other 4xx fails at once."""
+    import time as _time
+
+    import httpx
+
+    failing_since = _time.time()
+    while True:
+        try:
+            # Shorter than the upload's timeout, so one hung read can't use up
+            # the whole retry window.
+            resp = client.get(path, timeout=60.0)
+            resp.raise_for_status()
+            return resp
+        except (httpx.TransportError, httpx.HTTPStatusError) as e:
+            status = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None
+            if status is not None and status != 429 and status < 500:
+                raise
+            retry_at = _time.time() + SONIOX_GET_RETRY_WAIT_S
+            if retry_at > min(failing_since + SONIOX_GET_GIVE_UP_S, deadline):
+                raise
+            print(f"   Soniox check failed ({status or type(e).__name__}); trying again...")
+            _time.sleep(SONIOX_GET_RETRY_WAIT_S)
+
+
 def _transcribe_soniox(video_path, strip_words=False):
     """Transcribe via Soniox async API (bring-your-own key). Extracts audio,
     uploads it, polls to completion, then maps tokens to the canonical shape.
@@ -536,9 +604,7 @@ def _transcribe_soniox(video_path, strip_words=False):
             while True:
                 if _time.time() > deadline:
                     raise RuntimeError("Soniox transcription timed out.")
-                status_resp = client.get(f"/transcriptions/{transcription_id}")
-                status_resp.raise_for_status()
-                data = status_resp.json()
+                data = _soniox_get(client, f"/transcriptions/{transcription_id}", deadline).json()
                 state = data.get("status")
                 if state == "completed":
                     break
@@ -546,8 +612,7 @@ def _transcribe_soniox(video_path, strip_words=False):
                     raise RuntimeError(f"Soniox transcription failed: {data.get('error_message')}")
                 _time.sleep(1.0)
 
-            tr = client.get(f"/transcriptions/{transcription_id}/transcript")
-            tr.raise_for_status()
+            tr = _soniox_get(client, f"/transcriptions/{transcription_id}/transcript", deadline)
             tokens = tr.json().get("tokens", [])
 
         # Show the raw token shape (spacing is the word-boundary signal we merge on).
@@ -1215,6 +1280,12 @@ def detect_quiet_levels(audio, sr=16000, min_silence=SILENCE_MIN_S):
 GAPLESS_S = 0.02
 
 
+def _range_finder(ranges):
+    """near(lo, hi) -> the ranges touching [lo, hi]. `ranges` is sorted, disjoint."""
+    starts, ends = [r[0] for r in ranges], [r[1] for r in ranges]
+    return lambda lo, hi: ranges[bisect_left(ends, lo):bisect_right(starts, hi)]
+
+
 def _apply_silence_gaps(segments, silences, sure_silences=(), soft_silences=()):
     """Line the gap between each pair of words up with the silence the audio
     actually has there. Mutates word start/end in place; times in seconds.
@@ -1239,8 +1310,9 @@ def _apply_silence_gaps(segments, silences, sure_silences=(), soft_silences=()):
       the speaker's level (soft_silences) count as pause too. Touching words
       don't get this: the dip between two words said in one breath is quiet.
 
-    ponytail: O(words * silences) scan; switch to a two-pointer merge if it ever
-    runs on multi-hour audio.
+    The silence lists are sorted and don't overlap, so each pair only looks at
+    the few silences around it (bisect): a 3 h recording has ~30k words and
+    ~5k silences, and scanning them all for every word took ~20 s.
     """
     words = [
         w
@@ -1254,13 +1326,15 @@ def _apply_silence_gaps(segments, silences, sure_silences=(), soft_silences=()):
     # pulled-back edge must never pass it.
     mids = [(w["start"] + w["end"]) / 2 for w in words]
     with_soft = _merge_ranges([*silences, *soft_silences]) if soft_silences else silences
+    near_soft, near_all = _range_finder(with_soft), _range_finder(silences)
+    near_sure = _range_finder(sure_silences)
     for i, (a, b) in enumerate(zip(words, words[1:])):
         if b["start"] - a["end"] > GAPLESS_S:
             lo, hi = a["end"], b["start"]
-            pool = with_soft
+            pool = near_soft(lo, hi)
         else:
             lo, hi = (a["start"] + a["end"]) / 2, (b["start"] + b["end"]) / 2
-            pool = silences
+            pool = near_all(lo, hi)
         best = None
         for s, e in pool:
             s, e = max(s, lo), min(e, hi)
@@ -1278,7 +1352,8 @@ def _apply_silence_gaps(segments, silences, sure_silences=(), soft_silences=()):
             end, start = (b["start"] if not _is_filler(a) else a["end"]), b["start"]
         a["end"], b["start"] = end, start
         if start - end > GAPLESS_S:
-            for s, e in sure_silences:
+            for s, e in near_sure(min(a["end"], mids[i]) - GAPLESS_S,
+                                  max(b["start"], mids[i + 1]) + GAPLESS_S):
                 if s < a["end"] <= e + GAPLESS_S:
                     a["end"] = max(s, mids[i])
                 if s - GAPLESS_S <= b["start"] < e:

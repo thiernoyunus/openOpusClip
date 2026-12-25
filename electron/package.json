@@ -10,6 +10,7 @@
     "test:notarize-guard": "node notarize-guard.selfcheck.js",
     "test:telemetry:live": "electron posthog-live-smoke.js",
     "package": "electron-builder --mac dir --arm64",
+    "package:test": "OPENSHORTS_SKIP_NOTARIZE=1 electron-builder --mac dir --arm64",
     "package:arm64": "electron-builder --mac dmg zip --arm64",
     "package:x64": "electron-builder --mac dmg zip --x64",
     "package:both": "electron-builder --mac dmg zip --arm64 --x64",
