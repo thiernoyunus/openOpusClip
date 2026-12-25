@@ -1,7 +1,8 @@
 // Run with: npm test
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkResult, checkSource, whyNotFast } from "../src/fast-export.js";
+import { Worker } from "node:worker_threads";
+import { checkResult, checkSource, sliceWorker, whyNotFast } from "../src/fast-export.js";
 import { Resources } from "../src/fast-procs.js";
 import { cutOut } from "../src/fast-slice.js";
 import { addText, blurredBackdrop, darken, fillBlack, frameBytes, pasteWindow, textPicture } from "../src/pixels.js";
@@ -153,4 +154,19 @@ test("something that never stops does not hold up the export", async () => {
   res.add(() => (closed = true));
   await res.close();
   assert.ok(closed);
+});
+
+test("a slice's thread starts when the .ts files are run directly (npm run dev)", async () => {
+  const workerData = { plan: { clips: [], dim: [] }, from: 0, to: 0, width: 64, height: 64, encoderArgs: [] };
+  const worker = new Worker(sliceWorker, { workerData });
+  try {
+    // The first thing a slice does is ask for its text.
+    const first = await new Promise<{ type: string }>((resolve, reject) => {
+      worker.once("message", resolve);
+      worker.once("error", reject);
+    });
+    assert.equal(first.type, "text");
+  } finally {
+    await worker.terminate();
+  }
 });
