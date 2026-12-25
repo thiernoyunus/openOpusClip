@@ -10,7 +10,12 @@ async function handOver(url) {
   ws.onmessage = (m) => { const d = JSON.parse(m.data); waiting.get(d.id)?.(d); };
   let n = 0;
   const cdp = (method, params = {}) => new Promise((r) => { waiting.set(++n, (d) => r(d.result ?? d)); ws.send(JSON.stringify({ id: n, method, params })); });
-  const run = async (expression) => (await cdp('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true })).result?.value;
+  const run = async (expression) => {
+    const r = await cdp('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    if (r.exceptionDetails) console.log('   page error:', JSON.stringify(r.exceptionDetails).slice(0, 600));
+    return r.exceptionDetails ? undefined : r.result?.value;
+  };
+  while ((await run('document.readyState')) !== 'complete' || !(await run('!!document.getElementById("root")?.children.length'))) await wait(100);
   const file = path.join(WORK, "Épisode 日本 🎬 'n°1' & 50%.mp4");
   fs.writeFileSync(file, Buffer.alloc(5e6, 'vidéo'));
   await run(`document.body.insertAdjacentHTML('beforeend', '<input type=file id=zz>')`);

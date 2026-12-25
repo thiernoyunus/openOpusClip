@@ -117,7 +117,7 @@ for (const n of Object.keys(CLIPS)) {
   check(`${n}: faster`, fast[n].s < old[n].s);
 }
 const q = ssim(back['ffmpeg killed halfway'].file, old[first].file);
-check('export after a failure equals the old export', q.min > 0.995, JSON.stringify(q));
+check('export after a failure equals the old export', q.mean > 0.998 && q.min > 0.99, JSON.stringify(q));
 say(`\nAfter a forced failure halfway: ${back['ffmpeg killed halfway'].s.toFixed(1)} s (ffmpeg killed), ${back['browser killed halfway'].s.toFixed(1)} s (browser killed); similarity to the old export ${q.mean.toFixed(4)}`);
 let i = 0;
 for (const n of Object.keys(CLIPS)) { fs.copyFileSync(old[n].file, path.join(keep, `${i}-old.mp4`)); fs.copyFileSync(fast[n].file, path.join(keep, `${i++}-new.mp4`)); }

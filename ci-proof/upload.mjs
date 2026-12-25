@@ -13,19 +13,20 @@ const URL8 = 'http://127.0.0.1:8000', SECRET = 'a'.repeat(64);
 const a = await service('backend', D, { OPENSHORTS_LOCAL_FILE_SECRET: SECRET });
 // What the desktop app does when the page hands over a picked file (electron/main.js).
 const handOver = async (file, secret = SECRET) => {
-  const res = await fetch(URL8 + '/api/local-file', { method: 'POST', headers: { 'content-type': 'application/json', 'x-local-file-secret': secret }, body: JSON.stringify({ path: file }) });
+  const res = await fetch(URL8 + '/api/local-file', { method: 'POST', headers: { 'content-type': 'application/json', 'x-local-file-secret': secret, connection: 'close' }, body: JSON.stringify({ path: file }) });
   return { status: res.status, token: res.ok ? (await res.json()).token : null };
 };
 const free = () => { const s = fs.statfsSync(D); return (s.bavail * s.bsize) / 1e6; };
 const clear = () => { for (const n of fs.readdirSync(up)) fs.rmSync(path.join(up, n), { force: true }); };
 const settle = async (id) => {
   for (let i = 0; i < 120; i++) {
-    const s = await (await fetch(URL8 + '/api/status/' + id)).json();
+    const s = await (await fetch(URL8 + '/api/status/' + id, { headers: { connection: 'close' } })).json();
     if (!['queued', 'processing'].includes(s.status)) return s;
     await wait(500);
   }
   return { status: 'still running' };
 };
+// Hashing 1 GB outlasts the server's 5 s keep-alive, so never reuse a connection.
 const go = async (file, how) => {
   const f0 = free(), t = performance.now();
   const token = how === 'upload' ? null : (await handOver(file)).token;
@@ -33,7 +34,7 @@ const go = async (file, how) => {
   if (token) b.append('local_file', token);
   else b.append('file', await fs.openAsBlob(file), path.basename(file));
   b.append('acknowledged', 'true');
-  const res = await fetch(URL8 + '/api/process', { method: 'POST', headers: { 'X-Gemini-Key': 'x' }, body: b });
+  const res = await fetch(URL8 + '/api/process', { method: 'POST', headers: { 'X-Gemini-Key': 'x', connection: 'close' }, body: b });
   const r = { token: !!token, status: res.status, s: (performance.now() - t) / 1000, job: (await res.json()).job_id };
   r.used = f0 - free();
   r.name = fs.readdirSync(up).find((n) => n.startsWith(r.job));
