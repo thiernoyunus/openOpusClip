@@ -14,21 +14,6 @@ cleanup() {
 
 trap cleanup EXIT INT TERM
 
-stop_port() {
-  local port="$1"
-  local pids
-  pids="$(lsof -ti "tcp:$port" 2>/dev/null || true)"
-  if [ -n "$pids" ]; then
-    echo "Freeing port $port"
-    kill $pids 2>/dev/null || true
-    sleep 0.5
-    pids="$(lsof -ti "tcp:$port" 2>/dev/null || true)"
-    if [ -n "$pids" ]; then
-      kill -9 $pids 2>/dev/null || true
-    fi
-  fi
-}
-
 if [ ! -d "$ROOT_DIR/.venv" ]; then
   echo "Missing .venv. Run: scripts/dev-setup.sh"
   exit 1
@@ -36,9 +21,7 @@ fi
 
 mkdir -p "$ROOT_DIR/output"
 
-stop_port 8000
-stop_port 3100
-stop_port 5175
+"$ROOT_DIR/stop-local.sh"
 
 echo "Starting backend on http://localhost:8000"
 (

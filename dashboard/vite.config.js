@@ -16,8 +16,10 @@ export default defineConfig(({ mode }) => {
       alias: {
         '@remotion-src': path.resolve(__dirname, '../remotion/src'),
       },
-      dedupe: ['react', 'react-dom', 'remotion', '@remotion/media',
-        '@remotion/media-utils', '@remotion/player', '@remotion/web-renderer', 'zod'],
+      // Every package remotion/src imports must be listed, or it is looked up in
+      // remotion/node_modules, which a Docker or dashboard-only setup lacks.
+      dedupe: ['react', 'react-dom', 'remotion', '@remotion/lottie',
+        '@remotion/media', '@remotion/player', 'zod'],
     },
     server: {
       // Honor a harness/host-assigned port (e.g. preview tooling) when PORT is
