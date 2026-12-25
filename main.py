@@ -2254,8 +2254,8 @@ def get_viral_clips(transcript_result, video_duration, max_retries=3,
 
     prompt = GEMINI_PROMPT_TEMPLATE.format(
         video_duration=video_duration,
-        transcript_text=json.dumps(transcript_result['text']),
-        words_json=json.dumps(words, separators=(',', ':')),
+        transcript_text=json.dumps(transcript_result['text'], ensure_ascii=False),
+        words_json=json.dumps(words, separators=(',', ':'), ensure_ascii=False),
         min_len=min_clip_length,
         max_len=max_clip_length,
         user_focus=user_focus,
@@ -2865,7 +2865,7 @@ def get_trailer_moments(transcript_result, video_duration, pace='standard', max_
               "model will infer host/guest from text alone.")
 
     prompt = TRAILER_PROMPT_TEMPLATE.format(
-        transcript=json.dumps(sentences),
+        transcript=json.dumps(sentences, separators=(',', ':'), ensure_ascii=False),
         duration=video_duration,
         min_moments=min_moments,
         max_moments=max_moments,
