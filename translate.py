@@ -22,6 +22,11 @@ import os
 import re
 import subprocess
 import tempfile
+import time
+
+import httpx
+
+import llm
 
 MAX_LINE = 42
 MAX_LINES = 2
@@ -256,12 +261,28 @@ def _generate(client, model, prompt):
     return resp.text
 
 
+# Longest translate_events may spend waiting per batch when a person is waiting
+# for the answer (the default is for background jobs).
+INTERACTIVE_MAX_WAIT = 5
+
+
+def _is_temporary(error):
+    """Provider errors worth waiting out: the shared rules, plus server errors
+    and dropped connections."""
+    return (llm.is_retryable_provider_error(error)
+            or isinstance(error, httpx.TransportError)
+            or re.match(r"5\d\d\b", str(error)) is not None)
+
+
 def translate_events(events, client, model, source="the spoken language", target="English",
-                     notes="", batch=60, context_n=8, retries=3, log=print, prior=None):
+                     notes="", batch=60, context_n=8, retries=3, log=print, prior=None,
+                     max_wait=240):
     """Fill events[i]['text'] with the translation, batch by batch.
 
     prior: already-translated events before these ({source, text}), shown to
-    the model as context for the first batch."""
+    the model as context for the first batch.
+    max_wait: most seconds to spend waiting on a busy provider, per batch. A
+    longer wait than that raises the provider's error straight away."""
     notes_block = f"\nUser instructions / glossary (follow these):\n{notes.strip()}\n" if notes and notes.strip() else ""
     for b in range(0, len(events), batch):
         chunk = events[b:b + batch]
@@ -274,6 +295,7 @@ def translate_events(events, client, model, source="the spoken language", target
         } for i, e in enumerate(chunk)]
         got = {}
         last = None
+        waited = 0
         for attempt in range(1, retries + 1):
             # Each try asks only for the events still missing, so a reply that
             # skips a line never turns into a silent gap in the subtitles.
@@ -291,8 +313,16 @@ def translate_events(events, client, model, source="the spoken language", target
                 if not missing:
                     break
                 last = ValueError(f"{len(missing)} subtitle(s) missing from the reply")
-            except Exception as e:  # provider error or bad JSON: try again
+            except ValueError as e:  # bad JSON: ask again at once
                 last = e
+            except Exception as e:  # provider error: wait it out, or give up
+                wait = llm.get_gemini_retry_delay(e, min(60, 5 * 2 ** (attempt - 1)))
+                if attempt == retries or not _is_temporary(e) or waited + wait > max_wait:
+                    raise
+                log(f"   ⏳ Translation batch {b // batch + 1} attempt {attempt} failed: {e}. Trying again in {wait}s...")
+                time.sleep(wait)
+                waited += wait
+                continue
             log(f"   ⚠️ Translation batch {b // batch + 1} attempt {attempt} failed: {last}")
         else:
             raise RuntimeError(f"Translation incomplete after {retries} tries: {last}")
@@ -585,14 +615,15 @@ def clip_transcript(transcript, start, end):
 
 
 def translate_clip(transcript, start, end, client, model, source="auto", target="English",
-                   notes="", log=print):
+                   notes="", log=print, max_wait=240):
     """Translated subtitles for one clip, timed from the clip's start (seconds)."""
     events = segment_events(clip_transcript(transcript, start, end))
     if not events:
         return []
     detected = transcript.get("language")
     src = source if source and source != "auto" else (detected or "the spoken language (detect it)")
-    translate_events(events, client, model, source=src, target=target, notes=notes, log=log)
+    translate_events(events, client, model, source=src, target=target, notes=notes, log=log,
+                     max_wait=max_wait)
     for e in events:
         e["start"] = max(0.0, e["start"] - start)
         e["end"] = max(e["start"] + 0.2, min(end, e["end"]) - start)
