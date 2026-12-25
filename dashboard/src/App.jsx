@@ -1,3 +1,4 @@
+import { startProcessing, startFailureLogs } from './lib/startProcessing';
 import { useState, useEffect, useRef } from 'react';
 import { Scissors, Youtube, Instagram, Check, Settings, ArrowLeft, X, Terminal, Shield, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, Trash2, Film, Captions, Compass, Languages } from 'lucide-react';
 import KeyInput from './components/KeyInput';
@@ -843,16 +844,13 @@ function App() {
       body = formData;
     }
 
-    const res = await fetch(getApiUrl('/api/process'), {
+    const resData = await startProcessing(getApiUrl('/api/process'), {
       method: 'POST',
       // For file uploads the browser sets Content-Type (multipart boundary), so
       // only forward the auth headers — including X-Soniox-Key when present.
       headers: data.type === 'url' ? headers : { ...authHeaders, ...(headers['X-Soniox-Key'] ? { 'X-Soniox-Key': headers['X-Soniox-Key'] } : {}) },
       body
     });
-
-    if (!res.ok) throw new Error(await res.text());
-    const resData = await res.json();
     const newId = resData.job_id;
     processingOperations.current.set(newId, { type: 'initial', run: newId });
     track('process_queued', {
@@ -990,7 +988,7 @@ function App() {
         failure_code: 'queueing_error',
       });
       captureError(e, { area: 'process_start' });
-      setLogs(l => [...l, `Error starting job: ${e.message}`]);
+      setLogs(startFailureLogs(e));
       return false;
     }
   };
