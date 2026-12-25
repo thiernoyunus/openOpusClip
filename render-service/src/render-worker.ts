@@ -135,13 +135,13 @@ async function tryFastExport(
   outputLocation: string,
   setProgress: (percent: number) => void
 ): Promise<boolean> {
-  const source = props.sourceVideoUrl && localSourcePath(props.sourceVideoUrl, outputDir);
-  const reason = whyNotFast(props) ?? (source ? null : "source is not a local file");
-  if (reason || !source) {
-    console.log(`[render-worker] ${renderId} normal export: ${reason}`);
-    return false;
-  }
   try {
+    const source = props.sourceVideoUrl && localSourcePath(props.sourceVideoUrl, outputDir);
+    const reason = whyNotFast(props) ?? (source ? null : "source is not a local file");
+    if (reason || !source) {
+      console.log(`[render-worker] ${renderId} normal export: ${reason}`);
+      return false;
+    }
     await fastExport({
       props,
       sourcePath: source,

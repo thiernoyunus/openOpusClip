@@ -41,16 +41,15 @@ const STALL_MS = 60_000;
 const MAX_SOURCE_SPAN_SEC = 20 * 60;
 const SAMPLE_RATE = 48000;
 /** Text is drawn in stretches of this many frames, a little ahead of the footage. */
-const TEXT_FRAMES = +(process.env.SL||120);
+const TEXT_FRAMES = 120;
 /** Slices shorter than this don't win back what starting one costs. */
 const MIN_SLICE_FRAMES = 60;
 /** Decoders at work at once (one per panel per slice): each holds ~20 frames. */
 const MAX_DECODERS = 8;
 /** Threads for each slice's decoder and encoder. */
-const threadsEach = (slices: number) => Math.max(1, Math.ceil(os.availableParallelism() / slices)) + +(process.env.XT||0);
+const threadsEach = (slices: number) => Math.max(1, Math.ceil(os.availableParallelism() / slices));
 /** Frames whose text is laid out at once when looking for changes. */
 const LOOK = 30;
-const TABS = +(process.env.TABS||2);
 
 /** Framing fields this file knows about. A new one means: use the normal export. */
 const KNOWN_FRAMING = new Set([
@@ -495,9 +494,10 @@ const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, pr
   });
   res.add(() => server.closeServer(true));
 
-  const openTab = async (index: number) => {
+  // One tab for everything: more would share the same Chrome thread anyway.
+  const openTab = async () => {
     const page = await browser.newPage({
-      context: () => null, logLevel: "error", indent: false, pageIndex: index, onBrowserLog: null, onLog: () => {},
+      context: () => null, logLevel: "error", indent: false, pageIndex: 0, onBrowserLog: null, onLog: () => {},
     });
     await page.setViewport({ width, height, deviceScaleFactor: 1 });
     // tsx (npm run dev) wraps functions in a helper the page doesn't have.
@@ -605,16 +605,12 @@ const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, pr
     };
   };
 
-  // More tabs don't help: Chrome runs them all on one thread.
-  const tabs = Array.from({ length: TABS }, (_, i) => openTab(i));
-  tabs.forEach((t) => t.catch(() => {})); // reported by whoever waits for one
-  const busy: Array<Promise<unknown>> = tabs.map((t) => t);
-  let turn = 0;
+  const tab = await openTab();
+  let last: Promise<unknown> = Promise.resolve();
   return (from, to) => {
-    const t = turn++ % TABS;
-    const drawing = busy[t].then(async () => draw(await tabs[t], from, to));
-    drawing.catch(() => {});
-    busy[t] = drawing;
+    const drawing = last.then(() => draw(tab, from, to));
+    last = drawing;
+    drawing.catch(() => {}); // seen by whoever needs these pictures
     return drawing;
   };
 };
@@ -624,8 +620,7 @@ const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, pr
 /** Writes the finished MP4, or throws; then nothing usable is left behind. */
 export async function fastExport(o: FastExportOptions): Promise<void> {
   const res = new Resources();
-  // Next to the export, so there is room for it and it never crosses disks.
-  const tmp = fs.mkdtempSync(path.join(path.dirname(o.outputLocation), ".fast-"));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openshorts-render-"));
   let lastMove = Date.now();
   let watchdog: NodeJS.Timeout | undefined;
   const stalled = new Promise<never>((_, reject) => {
@@ -651,7 +646,7 @@ export async function fastExport(o: FastExportOptions): Promise<void> {
 }
 
 const run = async (res: Resources, o: FastExportOptions, tmp: string, move: (fraction: number) => void) => {
-  const started = Date.now();const L=(k:string)=>console.log('T',k,Date.now()-started);
+  const started = Date.now();
   const { width: W, height: H, fps } = o.props;
   const src = await readSource(o.sourcePath);
   const wanted = o.props.framing.source;
@@ -671,7 +666,7 @@ const run = async (res: Resources, o: FastExportOptions, tmp: string, move: (fra
     inputProps: o.props,
     puppeteerInstance: browser,
   });
-  L('select');const { plan, ...props } = composition.props as { plan: Plan };
+  const { plan, ...props } = composition.props as { plan: Plan };
   if (plan.unsupported) throw new Error(plan.unsupported);
   const total = composition.durationInFrames;
   for (const p of plan.clips.flatMap((c) => c.panels)) {
@@ -690,15 +685,15 @@ const run = async (res: Resources, o: FastExportOptions, tmp: string, move: (fra
     to: Math.round((total * (i + 1)) / count),
   }));
   const drawText = await textDrawer(res, browser, o, props, total);
-  L('server');let done = 0;
-  const tick = () => {if(!done||done==total-1)L('frame'+done); move(++done / total)};
+  let done = 0;
+  const tick = () => move(++done / total);
   const audio = path.join(tmp, "audio.wav");
   await Promise.all([
     writeAudio(res, src, plan, fps, audio),
     ...slices.map((s) => renderSlice(res, o, src, plan, drawText, s, count, tick)),
   ]);
 
-  L('slices done');const list = path.join(tmp, "list.txt");
+  const list = path.join(tmp, "list.txt");
   fs.writeFileSync(
     list,
     slices.map((p) => `file '${path.basename(p.file)}'\nduration ${((p.to - p.from) / fps).toFixed(6)}\n`).join("")
