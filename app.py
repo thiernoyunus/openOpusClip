@@ -25,12 +25,12 @@ from contextlib import asynccontextmanager
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 
 import httpx
-from fastapi import FastAPI, UploadFile, File, Form, Body, HTTPException, Request, Header, BackgroundTasks
+from fastapi import FastAPI, UploadFile, File, Form, Body, HTTPException, Request, Header, BackgroundTasks, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from ffmpeg_utils import ffprobe_json
+from ffmpeg_utils import ffprobe_json, sound_peaks
 from transcription import WHISPER_ALIASES, WHISPER_MODELS
 import llm
 import translate as translate_mod
@@ -2027,6 +2027,19 @@ class ExtendClipRequest(BaseModel):
 
 
 EXTEND_MAX_SECONDS = 120.0
+
+
+@app.get("/api/waveform")
+def get_waveform(url: str, buckets: int = Query(240, ge=1, le=5000)):
+    """Loudness of a project's video or sound file, for the editor's timeline.
+    `url` is its /videos/ path."""
+    path = os.path.join(OUTPUT_DIR, unquote(url).removeprefix("/videos/"))
+    try:
+        if not url.startswith("/videos/") or not _inside(OUTPUT_DIR, path) or not os.path.isfile(path):
+            raise HTTPException(status_code=404, detail="File not found")
+        return {"peaks": sound_peaks(path, buckets)}
+    except (OSError, ValueError) as e:
+        raise HTTPException(status_code=422, detail=f"Could not read the sound: {e}")
 
 
 @app.get("/api/source-transcript/{job_id}")
