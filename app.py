@@ -25,7 +25,6 @@ from fastapi import FastAPI, UploadFile, File, Form, Body, HTTPException, Reques
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from s3_uploader import upload_job_artifacts, delete_job_files, upload_job_file
 import transcription
 from transcription import WHISPER_ALIASES, WHISPER_MODELS
 from gemini_models import DEFAULT_GEMINI_MODEL, get_gemini_model
@@ -876,10 +875,6 @@ async def run_job(job_id, job_data):
             jobs[job_id]['duration_seconds'] = jobs[job_id]['completed_at'] - jobs[job_id].get('started_at', jobs[job_id]['completed_at'])
             jobs[job_id]['logs'].append(f"Process finished successfully in {jobs[job_id]['duration_seconds']:.1f}s.")
             
-            # Start S3 upload in background (silent, non-blocking)
-            loop = asyncio.get_event_loop()
-            loop.run_in_executor(None, upload_job_artifacts, output_dir, job_id)
-            
             # Translate jobs write subtitles.json instead of clip metadata.
             if os.path.isfile(os.path.join(output_dir, translate_mod.SUBTITLES_FILE)):
                 jobs[job_id]['result'] = {'translation': _translation_summary(job_id, output_dir)}
@@ -1610,8 +1605,8 @@ def _clip_file_names(output_dir: str, base_name: str, clip_number: int, clip: di
 
 @app.delete("/api/jobs/{job_id}/clips/{clip_index}")
 async def delete_clip(job_id: str, clip_index: int):
-    """Permanently delete ONE clip: its files on disk, its backup copies in S3,
-    and its entry in the project.
+    """Permanently delete ONE clip: its files on disk and its entry
+    in the project.
 
     The clip's SLOT is kept (as a tombstone) instead of closing the gap: the
     posting service, the editor and the browser all refer to a clip by its
@@ -1642,8 +1637,7 @@ async def delete_clip(job_id: str, clip_index: int):
 
     clip = clips[clip_index] or {}
     if clip.get("deleted"):
-        return {"success": True, "already_deleted": True, "removed_files": 0,
-                "s3_deleted": 0, "s3_failed": 0}
+        return {"success": True, "already_deleted": True, "removed_files": 0}
 
     output_dir = os.path.join(OUTPUT_DIR, job_id)
     meta_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
@@ -1684,19 +1678,7 @@ async def delete_clip(job_id: str, clip_index: int):
     clips[clip_index] = {"deleted": True}
     _persist_result(job_id)
 
-    # 4. Backup copies. Deleting means deleting everywhere, so a failure here
-    #    is reported rather than swallowed — the caller tells the user. The
-    #    project's metadata is backed up too, so push the tombstoned version up
-    #    as well — otherwise the backup still lists a clip that is gone.
-    s3_deleted, s3_failed = await asyncio.to_thread(delete_job_files, job_id, names)
-    # upload_job_file is a no-op when no bucket is configured.
-    for path in filter(None, [meta_files[0] if meta_files else None,
-                              os.path.join(output_dir, "result.json")]):
-        if os.path.isfile(path):
-            await asyncio.to_thread(upload_job_file, job_id, path)
-
-    return {"success": True, "removed_files": removed,
-            "s3_deleted": s3_deleted, "s3_failed": s3_failed}
+    return {"success": True, "removed_files": removed}
 
 
 # --- Generate more clips (post-hoc, on a COMPLETED job) ---------------------
@@ -1888,14 +1870,6 @@ def _more_clips_worker(job_id: str, count, ai: "llm.LLMSettings"):
 
         added = _merge_more_clips(job_id, output_dir, meta_path, scratch_dir)
         _log(f"Added {added} new clip(s)." if added else "No new clips were added.")
-        if added:
-            # Back up the appended clips + rewritten metadata, same as run_job's
-            # completion path — otherwise the bucket keeps stale metadata that
-            # omits the new clips. Fire-and-forget (no-ops when S3 is unset) so
-            # the user sees results without waiting on the upload.
-            threading.Thread(
-                target=upload_job_artifacts, args=(output_dir, job_id), daemon=True
-            ).start()
     except Exception as e:
         # The original metadata/result is untouched on any failure (merge is
         # all-or-nothing and raises before rewriting metadata).

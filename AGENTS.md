@@ -61,8 +61,7 @@ scripts/check.sh python lint   # only the checks whose name contains one of thes
 4. **AI Analysis** - Gemini identifies 3-15 viral moments (15-60 sec each)
 5. **FFmpeg Extraction** - Precise clip cutting
 6. **AI Cropping** - Vertical reframing with subject tracking
-7. **S3 Backup** - Silent background upload
-8. **Social Distribution** - Zernio API (publish, schedule, calendar, analytics)
+7. **Social Distribution** - Zernio API (publish, schedule, calendar, analytics)
 
 ### Key Files
 | File | Purpose |
@@ -70,7 +69,6 @@ scripts/check.sh python lint   # only the checks whose name contains one of thes
 | `main.py` | Core video processing: transcription, scene detection, clip extraction, vertical reframing |
 | `app.py` | FastAPI server with async job queue and REST endpoints |
 | `editor.py` | Gemini AI integration for caption enhancement and b-roll suggestions |
-| `s3_uploader.py` | AWS S3 upload with caching |
 | `dashboard/src/App.jsx` | Main React component with state management |
 
 ### Dual-Mode Video Reframing
@@ -98,7 +96,6 @@ Async job queue with semaphore-based concurrency control. Configure via `MAX_CON
 ## Environment Variables
 
 **Server-side (.env):**
-- `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_S3_BUCKET` - For S3 backup
 - `MAX_CONCURRENT_JOBS` - Concurrent processing limit (default: 5)
 - `VITE_API_URL` - Production API URL override
 
@@ -112,4 +109,4 @@ Async job queue with semaphore-based concurrency control. Configure via `MAX_CON
 - **Backend:** Python 3.11, FastAPI, google-genai, faster-whisper, ultralytics (YOLOv8), mediapipe, opencv-python, yt-dlp, FFmpeg, httpx
 - **Frontend:** React 18, Vite 4, Tailwind CSS 3.4
 - **External APIs:** Google Gemini, Zernio
-- **Infrastructure:** Docker + Docker Compose, AWS S3
+- **Infrastructure:** Docker + Docker Compose
