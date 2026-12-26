@@ -237,6 +237,9 @@ class FinishClipsTests(RetryTestCase):
         self.write_metadata()
         (self.folder / "episode_clip_1_render.mp4").write_bytes(b"render")
         (self.folder / "clip_0_music.mp3").write_bytes(b"music")
+        # What the editor saves: "clips", no "segments".
+        (self.folder / "episode_clip_2.framing.json").write_text(
+            '{"version": 3, "editedAt": "2026-12-26", "clips": [{"id": "clip-0"}]}')
         self.assert_makes("3")
 
     def test_job_options_stay_the_same(self):

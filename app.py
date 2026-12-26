@@ -1870,7 +1870,8 @@ def _clips_to_make(output_dir: str):
             if os.path.lexists(path + ".framing.json"):
                 with open(path + ".framing.json") as f:
                     framing = json.load(f)
-                if not framing["segments"] or not media_duration(path + ".mp4") \
+                # The editor saves "clips" in place of "segments".
+                if not (framing.get("clips") or framing.get("segments")) or not media_duration(path + ".mp4") \
                         or not media_duration(path + "_source.mp4"):
                     return None
                 continue
