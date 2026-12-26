@@ -1,6 +1,6 @@
 """Self-checks for the SPLIT layout's panel framing (main.py SplitCameraman).
 
-Run: .venv/bin/python test_split_cameraman.py
+Run: .venv/bin/python -m pytest test_split_cameraman.py
 
 Guards the two things the zoom lock can get wrong:
   - a still subject must not breathe (that's the whole point of the lock), and
@@ -99,11 +99,3 @@ def test_panning_follows_a_real_move_slowly():
     for _ in range(200):  # eventually gets there
         cam.update([face(900, 0.20), face(1400, 0.20)])
     assert abs(cam.slots[0]['cx'] - 900) < 5, "pan never arrived"
-
-
-if __name__ == "__main__":
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print(f"  ok  {name}")
-    print("test_split_cameraman: all assertions passed")

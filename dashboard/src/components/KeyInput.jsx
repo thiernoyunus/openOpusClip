@@ -122,10 +122,9 @@ function SecretField({ savedValue, onSave, placeholder, dataTour }) {
     const [isSaved, setIsSaved] = useState(!!savedValue);
 
     const handleSave = () => {
-        if (value.trim().length > 0) {
-            onSave(value.trim());
-            setIsSaved(true);
-        }
+        const trimmed = value.trim();
+        onSave(trimmed);
+        setIsSaved(!!trimmed);
     };
 
     return (
@@ -152,13 +151,13 @@ function SecretField({ savedValue, onSave, placeholder, dataTour }) {
             </div>
             <button
                 onClick={handleSave}
-                disabled={!value || isSaved}
+                disabled={isSaved || !(value.trim() || savedValue)}
                 className={`px-6 rounded-xl font-medium transition-all flex items-center gap-2 ${isSaved
                     ? 'bg-green-500/20 text-green-400 cursor-default'
                     : 'bg-primary hover:bg-blue-600 text-white shadow-lg shadow-primary/20'
                     }`}
             >
-                {isSaved ? <><Check size={18} /> Ready</> : 'Set Key'}
+                {isSaved ? <><Check size={18} /> Ready</> : savedValue && !value.trim() ? 'Remove key' : 'Set Key'}
             </button>
         </div>
     );
@@ -177,6 +176,8 @@ function ChatGPTSignIn({ onStatus }) {
         try { return localStorage.getItem(WELCOME_SEEN_KEY) === '1'; } catch { return true; }
     });
     const pollRef = useRef(null);
+    // False once another provider's panel replaces this one, so a late reply is dropped.
+    const mountedRef = useRef(false);
     const onStatusRef = useRef(onStatus);
     useEffect(() => { onStatusRef.current = onStatus; });
 
@@ -184,8 +185,10 @@ function ChatGPTSignIn({ onStatus }) {
         const res = await fetch(getApiUrl('/api/ai/chatgpt/status'));
         if (!res.ok) throw new Error(`Couldn't check ChatGPT sign-in (${res.status})`);
         const data = await res.json();
-        setStatus(data);
-        onStatusRef.current?.(data);
+        if (mountedRef.current) {
+            setStatus(data);
+            onStatusRef.current?.(data);
+        }
         return data;
     };
 
@@ -195,18 +198,11 @@ function ChatGPTSignIn({ onStatus }) {
     };
 
     useEffect(() => {
-        let cancelled = false;
-        fetch(getApiUrl('/api/ai/chatgpt/status'))
-            .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`Couldn't check ChatGPT sign-in (${res.status})`))))
-            .then((data) => {
-                if (cancelled) return;
-                setStatus(data);
-                onStatusRef.current?.(data);
-            })
-            .catch((e) => { if (!cancelled) setError(e.message); });
+        mountedRef.current = true;
+        load().catch((e) => { if (mountedRef.current) setError(e.message); });
         return () => {
-            cancelled = true;
-            if (pollRef.current) clearInterval(pollRef.current);
+            mountedRef.current = false;
+            stopPolling();
         };
     }, []);
 
@@ -221,6 +217,7 @@ function ChatGPTSignIn({ onStatus }) {
             if (!res.ok) throw new Error(data.detail || `Couldn't start sign-in (${res.status})`);
             if (tab && !tab.closed) tab.location.href = data.url;
             else window.open(data.url, '_blank');
+            if (!mountedRef.current) return;
             stopPolling();
             const started = Date.now();
             pollRef.current = setInterval(async () => {
@@ -384,7 +381,7 @@ export default function KeyInput({ onKeySet, savedKey, savedModel = DEFAULT_GEMI
     const firstModel = shown[0]?.id;
     useEffect(() => {
         if (!model && firstModel) setModel(firstModel);
-    }, [firstModel]); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [firstModel, provider]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const changeProvider = (next) => {
         setAiProvider(next);

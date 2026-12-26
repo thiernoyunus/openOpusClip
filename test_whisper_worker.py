@@ -1,13 +1,13 @@
 """Self-checks for the persistent Whisper worker (transcription_worker.py).
 
-Run: .venv/bin/python test_whisper_worker.py
+Run: .venv/bin/python -m pytest test_whisper_worker.py
 
 Covers:
   - The TCP protocol round-trips a JSON request into a JSON response.
   - Missing-file requests surface as a structured error (not a crash).
   - transcribe() falls back to inline when OPENSHORTS_WHISPER_WORKER_PORT is
     unset (dev / single-process runs).
-  - reset_worker_client() lets the client pick up a freshly-restarted worker.
+  - A stuck job is stopped, a slow one that keeps going is not.
 
 Heavy audio transcription is intentionally NOT exercised here: pulling in
 faster-whisper's model load for unit tests would be slow and require a real
@@ -27,14 +27,13 @@ import transcription
 from transcription import (
     _WorkerClient,
     get_worker_client,
-    reset_worker_client,
 )
 
 
 ROOT = Path(__file__).resolve().parent
 
 
-def _start_worker():
+def _start_worker(script="transcription_worker.py", **extra_env):
     """Boot the worker on an ephemeral port, return (proc, port)."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
@@ -43,8 +42,9 @@ def _start_worker():
     env = os.environ.copy()
     env["OPENSHORTS_WHISPER_WORKER_PORT"] = str(port)
     env["OPENSHORTS_WHISPER_WORKER_HOST"] = "127.0.0.1"
+    env.update(extra_env)
     proc = subprocess.Popen(
-        [sys.executable, "-u", "transcription_worker.py"],
+        [sys.executable, "-u", script],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         env=env,
@@ -84,7 +84,7 @@ def test_protocol_round_trip_missing_file_surfaces_as_error():
         client = _WorkerClient("127.0.0.1", port)
         try:
             client.request("/nonexistent/path/that/should/not/exist.mp4",
-                           "base", "auto", False)
+                           "base", "auto")
         except RuntimeError as exc:
             assert "not found" in str(exc), str(exc)
         else:
@@ -98,47 +98,33 @@ def test_transcribe_falls_back_inline_when_no_worker():
     so transcribe() will take the inline path. We don't actually transcribe
     anything here (would need Whisper); we only verify the routing."""
     saved = os.environ.pop("OPENSHORTS_WHISPER_WORKER_PORT", None)
-    reset_worker_client()
     try:
         assert get_worker_client() is None, "expected inline fallback"
     finally:
         if saved is not None:
             os.environ["OPENSHORTS_WHISPER_WORKER_PORT"] = saved
-        reset_worker_client()
 
 
 def test_client_picks_up_after_restart():
     """After the worker process is killed and a fresh one starts on a new
-    port, the client should re-probe and connect on the next call rather
-    than holding onto the stale socket."""
+    port, the client should connect to that one."""
     with socket.socket() as dead:  # a port nobody listens on, like a killed worker's
         dead.bind(("127.0.0.1", 0))
         port_a = dead.getsockname()[1]
 
-    # First probe caches the negative answer.
     os.environ["OPENSHORTS_WHISPER_WORKER_PORT"] = str(port_a)
-    reset_worker_client()
     assert get_worker_client() is None, "client should fail to connect after kill"
 
     # New worker on a fresh port.
     proc_b, port_b = _start_worker()
     try:
         os.environ["OPENSHORTS_WHISPER_WORKER_PORT"] = str(port_b)
-        reset_worker_client()
         client = get_worker_client()
         assert client is not None, "client should reconnect after worker restart"
         assert client.port == port_b
     finally:
         _stop_worker(proc_b)
-        reset_worker_client()
         os.environ.pop("OPENSHORTS_WHISPER_WORKER_PORT", None)
-
-
-def test_engine_and_model_names_resolve():
-    """Each engine name still maps to the right backend and model."""
-    assert transcription.resolve_backend("faster") == "faster-whisper"
-    assert transcription.resolve_backend("mlx") == "mlx-whisper"
-    assert transcription.normalize_model("turbo") == "large-v3-turbo"
 
 
 def test_app_lifespan_boots_worker(monkeypatched=False):
@@ -160,69 +146,86 @@ def test_app_lifespan_boots_worker(monkeypatched=False):
         os.environ.pop("OPENSHORTS_WHISPER_WORKER_PORT", None)
 
 
-def test_worker_exits_when_job_exceeds_timeout():
+def _run_with_stub(body, **extra_env):
+    """Send one job to a worker whose transcription is replaced by `body`, the
+    source of _do_transcribe. Returns (result or the raised error, process)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        script, video = Path(tmp, "stub.py"), Path(tmp, "video.mp4")
+        script.write_text(
+            "import sys, time\n"
+            f"sys.path.insert(0, {str(ROOT)!r})\n"
+            "import transcription_worker as w\n"
+            f"{body}\n"
+            "w._do_transcribe = _do_transcribe\n"
+            "w.main()\n"
+        )
+        video.touch()
+        proc, port = _start_worker(str(script), **extra_env)
+        try:
+            return _WorkerClient("127.0.0.1", port).request(str(video), "tiny", "faster-whisper"), proc
+        except RuntimeError as exc:
+            return exc, proc
+
+
+def test_worker_exits_when_a_job_is_stuck():
     """A job stuck forever (e.g. a hung model download, exactly what caused
     the "processing for 2 hours" report this test guards against) must not
-    be able to out-wait every timeout via heartbeats. The worker enforces a
-    hard ceiling (REQUEST_TIMEOUT_S) and exits rather than hanging forever,
-    so the parent's watchdog (app._watch_whisper_worker) can respawn a clean
-    one. We patch _do_transcribe to hang indefinitely and shrink the ceiling
-    via the env var so the test itself completes quickly."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-
-    # A worker script that hangs "transcription" forever but has a 1s ceiling.
-    hang_script = ROOT / "_hang_worker_for_test.py"
-    hang_script.write_text(
-        "import sys, time\n"
-        "sys.path.insert(0, %r)\n"
-        "import transcription_worker as w\n"
-        "w._do_transcribe = lambda *a, **k: time.sleep(3600)\n"
-        "w.main()\n" % str(ROOT)
-    )
-    env = os.environ.copy()
-    env["OPENSHORTS_WHISPER_WORKER_PORT"] = str(port)
-    env["OPENSHORTS_WHISPER_WORKER_HOST"] = "127.0.0.1"
-    env["WHISPER_WORKER_REQUEST_TIMEOUT"] = "1"
-    proc = subprocess.Popen(
-        [sys.executable, "-u", str(hang_script)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        env=env,
-        cwd=str(ROOT),
-    )
+    be able to out-wait every timeout via heartbeats. The worker exits rather
+    than hanging forever, so the parent's watchdog (app._watch_whisper_worker)
+    can respawn a clean one."""
+    error, proc = _run_with_stub(
+        "def _do_transcribe(*a, **k): time.sleep(3600)", WHISPER_WORKER_REQUEST_TIMEOUT="1")
     try:
-        deadline = time.time() + 15
-        banner = ""
-        while time.time() < deadline:
-            line = proc.stdout.readline()
-            if not line:
-                raise RuntimeError("worker exited before READY")
-            banner = line.decode("utf-8").strip()
-            if banner.startswith("READY "):
-                break
-        assert banner.startswith("READY "), banner
-
-        # Fire a request; a video file just needs to exist for the worker to
-        # accept the job (it never actually reads it -- _do_transcribe is
-        # mocked to hang).
-        with tempfile.NamedTemporaryFile(suffix=".mp4") as f:
-            client = _WorkerClient("127.0.0.1", port)
-            try:
-                client.request(f.name, "tiny", "auto", False)
-            except RuntimeError as exc:
-                assert "timed out" in str(exc), str(exc)
-            else:
-                raise AssertionError("expected timeout error, got a result")
-
+        assert isinstance(error, transcription.WorkerTimeout) and "timed out" in str(error), error
         # The worker process must have exited on its own (not just sent an
         # error and kept the stuck thread/lock alive forever).
         assert proc.wait(timeout=5) != 0
     finally:
         _stop_worker(proc)
-        hang_script.unlink(missing_ok=True)
+
+
+def test_slow_job_that_keeps_finishing_segments_is_not_stopped():
+    """The limit is on time without a new segment, not on the whole job: a
+    long video on a slow computer may take hours."""
+    result, proc = _run_with_stub(
+        "def _do_transcribe(*a, on_segment):\n"
+        "    for i in range(8):\n"
+        "        time.sleep(0.4)\n"
+        "        on_segment({'start': i, 'end': i + 1, 'text': 'hi'})\n"
+        "    return {'text': 'done'}", WHISPER_WORKER_REQUEST_TIMEOUT="1.5")
+    _stop_worker(proc)
+    assert result == {"text": "done"}, result
+
+
+def test_mlx_gets_as_long_as_the_video_lasts():
+    """MLX hands over all its segments at the end, so silence is normal."""
+    from unittest.mock import patch
+    import transcription_worker as w
+
+    with patch.object(w, "media_duration", lambda path: 7200.0):
+        assert w._stall_limit("x.mp4", "mlx-whisper") == 7200.0
+        assert w._stall_limit("x.mp4", "faster-whisper") == w.REQUEST_TIMEOUT_S
+    with patch.object(w, "media_duration", lambda path: None):
+        assert w._stall_limit("x.mp4", "mlx-whisper") == w.REQUEST_TIMEOUT_S
+
+
+def test_stuck_worker_job_is_not_repeated_inline():
+    """The inline run would get stuck the same way, without any limit."""
+    from unittest.mock import MagicMock, patch
+
+    worker = MagicMock()
+    worker.request.side_effect = transcription.WorkerTimeout("timed out")
+    with patch.object(transcription, "ensure_model_downloaded"), \
+            patch.object(transcription, "resolve_backend", lambda: "faster-whisper"), \
+            patch.object(transcription, "get_worker_client", lambda: worker), \
+            patch.object(transcription, "_transcribe_faster_whisper") as inline:
+        try:
+            transcription.transcribe("x.mp4")
+        except transcription.WorkerTimeout:
+            pass
+        else:
+            raise AssertionError("expected the timeout to be reported")
+    inline.assert_not_called()
 
 
 # The real worker and the real transcription code, with stand-in models: each
@@ -280,7 +283,7 @@ def _run_cancel_scenario(backend, cancel_after):
             sock.close()
             start = time.monotonic()
             result = _WorkerClient("127.0.0.1", port).request(
-                str(Path(tmp, "next.mp4")), "base", backend, False)
+                str(Path(tmp, "next.mp4")), "base", backend)
             return result, time.monotonic() - start, Path(tmp, "log").read_text().splitlines()
         finally:
             _stop_worker(proc)
@@ -333,17 +336,14 @@ def test_start_whisper_worker_bounds_ready_wait():
     hangs before announcing READY (e.g. the same stuck-download class of bug
     the timeout/watchdog pair exists to catch) could freeze whoever called
     it -- including the watchdog, on the app's event loop -- forever. It
-    must now give up after WHISPER_WORKER_READY_TIMEOUT and kill the
+    must now give up after _WHISPER_WORKER_READY_TIMEOUT_S and kill the
     unresponsive process rather than hang."""
     import app  # noqa: F401 (imports FastAPI etc.)
 
     # A worker script that never prints READY.
     silent_script = ROOT / "_silent_worker_for_test.py"
     silent_script.write_text("import time\ntime.sleep(3600)\n")
-    env_saved = {
-        k: os.environ.get(k)
-        for k in ("OPENSHORTS_WHISPER_WORKER_PORT", "WHISPER_WORKER_READY_TIMEOUT")
-    }
+    port_saved = os.environ.get("OPENSHORTS_WHISPER_WORKER_PORT")
     orig_ready_timeout = app._WHISPER_WORKER_READY_TIMEOUT_S
     spawned = []
     try:
@@ -373,11 +373,10 @@ def test_start_whisper_worker_bounds_ready_wait():
         assert len(spawned) == 1
         assert spawned[0].wait(timeout=5) is not None, "silent worker was not reaped"
     finally:
-        for k, v in env_saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+        if port_saved is None:
+            os.environ.pop("OPENSHORTS_WHISPER_WORKER_PORT", None)
+        else:
+            os.environ["OPENSHORTS_WHISPER_WORKER_PORT"] = port_saved
         app._WHISPER_WORKER_READY_TIMEOUT_S = orig_ready_timeout
         silent_script.unlink(missing_ok=True)
         app._stop_whisper_worker()
@@ -419,29 +418,3 @@ def test_worker_unloads_only_when_idle():
         w._unload_if_idle(2000.0)
         w._unload_if_idle(3000.0)      # already unloaded: not again
         assert calls == [1]
-
-
-if __name__ == "__main__":
-    test_protocol_round_trip_missing_file_surfaces_as_error()
-    print("✓ protocol round-trip (missing-file error path)")
-    test_transcribe_falls_back_inline_when_no_worker()
-    print("✓ inline fallback when no worker env var")
-    test_client_picks_up_after_restart()
-    print("✓ client reconnects after worker restart")
-    test_engine_and_model_names_resolve()
-    print("✓ inline backends intact")
-    test_app_lifespan_boots_worker()
-    print("✓ app._start_whisper_worker() boots & stops a worker")
-    test_worker_exits_when_job_exceeds_timeout()
-    print("✓ worker self-exits on a stuck job past its timeout ceiling")
-    test_cancelled_job_stops_and_next_job_runs()
-    test_cancelled_mlx_job_does_not_restart_on_faster_whisper()
-    test_only_a_disconnect_stops_the_transcription()
-    print("✓ a cancelled job stops and the next one runs")
-    test_start_whisper_worker_bounds_ready_wait()
-    print("✓ worker startup gives up (doesn't hang) when READY never arrives")
-    test_models_are_freed_after_use()
-    print("✓ speech models are freed after use")
-    test_worker_unloads_only_when_idle()
-    print("✓ worker unloads its model only when idle")
-    print("\nAll Whisper worker self-checks passed.")

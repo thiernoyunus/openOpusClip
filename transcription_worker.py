@@ -8,10 +8,11 @@ job after the first one is just the actual transcription.
 Protocol (one JSON object per line on each socket):
 
     client -> worker: {"id": "<uuid>", "video_path": "...", "model_size": "base",
-                       "backend": "auto", "strip_words": false}
+                       "backend": "auto"}
     worker -> client: {"id": "<uuid>", "result": {"text": ..., "segments": ...,
                                                   "language": ..., "backend": ...}}
-                  or: {"id": "<uuid>", "error": "<message>"}
+                  or: {"id": "<uuid>", "error": "<message>"}  ("timed_out": true
+                       when the job got stuck)
 
 The worker is cross-platform:
   - Apple Silicon  -> mlx-whisper (when installed)
@@ -37,13 +38,13 @@ import threading
 import time
 import traceback
 
-# Same module the rest of the app uses - keeps behaviour aligned (Soniox
-# support, silence-gap recovery, mlx-vs-faster selection) so the worker never
-# drifts from what an inline call would have produced.
+from ffmpeg_utils import media_duration
+# Same module the rest of the app uses - keeps behaviour aligned (engine
+# options, mlx-vs-faster selection) so the worker never drifts from what an
+# inline call would have produced.
 from transcription import (
     _transcribe_faster_whisper,
     _transcribe_mlx_whisper,
-    _transcribe_soniox,
     release_models,
     resolve_backend,
 )
@@ -52,9 +53,8 @@ from transcription import (
 # Config
 # ---------------------------------------------------------------------------
 
-# Hard cap so a runaway client cannot pin us forever. Generous because long
-# videos legitimately take a while; the worker is single-threaded so two jobs
-# queued back-to-back will still be serviced in order.
+# How long a job may go without finishing a segment before it counts as stuck
+# (a long video on a slow computer legitimately takes hours in total).
 REQUEST_TIMEOUT_S = float(os.environ.get("WHISPER_WORKER_REQUEST_TIMEOUT", "1800"))
 
 # Give the model's memory back after this long without a job (0 = never). It
@@ -67,12 +67,12 @@ PORT = int(os.environ.get("OPENSHORTS_WHISPER_WORKER_PORT", "0"))
 HOST = os.environ.get("OPENSHORTS_WHISPER_WORKER_HOST", "127.0.0.1")
 
 # Serialise sends so two handlers writing concurrently do not interleave on
-# the same socket (one per connection in practice, but cheap insurance).
+# the same socket (a job's heartbeats and progress lines come from two threads).
 _WRITE_LOCK = threading.Lock()
 
 # Serialise cold model init (and inference) so concurrent threads never load
 # multiple large Whisper models at once. Only the first request per model pays
-# the load cost; lru_cache keeps it warm afterwards.
+# the load cost; the model cache keeps it warm afterwards.
 _MODEL_LOCK = threading.Lock()
 
 # When the last job finished; None while nothing is loaded.
@@ -98,7 +98,7 @@ def _unload_if_idle(now):
 # Job execution
 # ---------------------------------------------------------------------------
 
-def _do_transcribe(video_path, model_size, backend, strip_words, on_segment=None):
+def _do_transcribe(video_path, model_size, backend, on_segment=None):
     """Resolve backend + dispatch. Mirrors transcription.transcribe() but
     without the silence-gap follow-up - that lives in the parent so the
     worker stays focused on the model.
@@ -108,14 +108,9 @@ def _do_transcribe(video_path, model_size, backend, strip_words, on_segment=None
 
     Called inside _MODEL_LOCK; the handler manages heartbeat and lock."""
     selected = resolve_backend(backend)
-    if selected == "soniox":
-        return _transcribe_soniox(video_path, strip_words=strip_words)
     if selected == "mlx-whisper":
         try:
-            return _transcribe_mlx_whisper(
-                video_path, model_size, strip_words=strip_words,
-                on_segment=on_segment,
-            )
+            return _transcribe_mlx_whisper(video_path, model_size, on_segment=on_segment)
         except Exception as exc:
             print(
                 f"\u26a0\ufe0f  MLX Whisper failed inside worker ({exc}); falling back "
@@ -123,8 +118,16 @@ def _do_transcribe(video_path, model_size, backend, strip_words, on_segment=None
                 file=sys.stderr,
                 flush=True,
             )
-    return _transcribe_faster_whisper(video_path, model_size, strip_words=strip_words,
-                                      on_segment=on_segment)
+    return _transcribe_faster_whisper(video_path, model_size, on_segment=on_segment)
+
+
+def _stall_limit(video_path, backend):
+    """Seconds without a finished segment after which a job counts as stuck.
+    MLX hands over all its segments at the end, so a long video gets as much
+    time as it lasts."""
+    if resolve_backend(backend) == "mlx-whisper":
+        return max(REQUEST_TIMEOUT_S, media_duration(video_path) or 0)
+    return REQUEST_TIMEOUT_S
 
 
 # ---------------------------------------------------------------------------
@@ -187,7 +190,6 @@ def _handle(conn, addr):
         video_path = msg.get("video_path")
         model_size = msg.get("model_size", "base")
         backend = msg.get("backend", "auto")
-        strip_words = bool(msg.get("strip_words", False))
 
         if not video_path or not os.path.exists(video_path):
             _send_message(conn, {
@@ -203,6 +205,8 @@ def _handle(conn, addr):
             flush=True,
         )
 
+        stall_limit = _stall_limit(video_path, backend)
+
         # Acquire the model lock with heartbeats so the client socket never
         # times out while queued behind another job.
         while not _MODEL_LOCK.acquire(blocking=False):
@@ -216,12 +220,18 @@ def _handle(conn, addr):
         result_holder = [None]
         error_holder = [None]
         cancelled = threading.Event()
+        send_progress = _make_progress_sender(conn, req_id)
+        last_progress = time.monotonic()
+
+        def _on_segment(seg):
+            nonlocal last_progress
+            last_progress = time.monotonic()
+            send_progress(seg)
 
         def _run():
             try:
                 result_holder[0] = _do_transcribe(
-                    video_path, model_size, backend, strip_words,
-                    on_segment=_make_progress_sender(conn, req_id),
+                    video_path, model_size, backend, on_segment=_on_segment,
                 )
             except _ClientGone:
                 cancelled.set()
@@ -230,30 +240,29 @@ def _handle(conn, addr):
 
         t = threading.Thread(target=_run, daemon=True)
         t.start()
-        job_started = time.monotonic()
 
         try:
             heartbeat_ok = True
             while t.is_alive():
-                remaining = REQUEST_TIMEOUT_S - (time.monotonic() - job_started)
+                remaining = stall_limit - (time.monotonic() - last_progress)
                 if remaining <= 0:
-                    # Hard ceiling hit. The thread is stuck in native code (a
-                    # hung model download, in practice) so it cannot be
-                    # cancelled from Python -- heartbeats would otherwise let
-                    # it stall the client forever (see REQUEST_TIMEOUT_S doc).
+                    # No segment for too long: the thread is stuck in native
+                    # code, so it cannot be cancelled from Python, and
+                    # heartbeats would let it stall the client forever.
                     # Exiting the process is the only guaranteed way to free
                     # the lock/socket/thread; the parent respawns a clean
-                    # worker on the next job (see app.py cleanup_jobs()).
+                    # worker on the next job (see app._watch_whisper_worker()).
                     try:
                         _send_message(conn, {
                             "id": req_id,
-                            "error": f"transcription timed out after {REQUEST_TIMEOUT_S:.0f}s",
+                            "error": f"transcription timed out: no progress for {stall_limit:.0f}s",
+                            "timed_out": True,
                         })
                     except Exception:
                         pass
                     print(
-                        f"\u23f1\ufe0f [worker] job {req_id[:8]} exceeded "
-                        f"{REQUEST_TIMEOUT_S:.0f}s timeout; exiting worker to "
+                        f"\u23f1\ufe0f [worker] job {req_id[:8]} made no progress "
+                        f"for {stall_limit:.0f}s; exiting worker to "
                         f"clear the stuck thread.",
                         file=sys.stderr,
                         flush=True,
@@ -323,7 +332,7 @@ def _handle(conn, addr):
 def main():
     # Faster-Whisper / MLX both take a few seconds to load; preload nothing
     # here - the first request is the one that pays the load cost, then
-    # `_load_faster_whisper`'s lru_cache + mlx's internal cache keep it warm.
+    # `_load_faster_whisper`'s cache + mlx's internal cache keep it warm.
     # That keeps worker startup fast and lets us report "READY" the moment we
     # can accept connections.
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

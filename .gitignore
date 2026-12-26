@@ -17,7 +17,9 @@ temp_*
 uploads/
 downloads/
 videos/
-output/
+output/*
+# Kept so Docker does not create the folder as root.
+!output/.gitkeep
 
 # OS / IDE
 .DS_Store
@@ -26,6 +28,7 @@ output/
 
 # Secrets
 .env
+.openopusclip/
 
 # Generated metadata
 *_metadata.json
@@ -45,8 +48,7 @@ electron/node_modules/
 electron/dist/
 
 # Desktop packaging (Step A): staged runtime + download cache
-desktop-stage/
-desktop-stage-x64/
+desktop-stage*/
 .desktop-build-cache/
 
 # Code-signing material. The private key and .p12 must NEVER be committed:
@@ -57,3 +59,6 @@ electron/certs/
 *.p12
 *.key
 *.csr
+
+# Separate website checkout
+openshorts-site/

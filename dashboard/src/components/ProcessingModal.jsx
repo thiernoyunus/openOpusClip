@@ -29,11 +29,9 @@ const RETRY_COPY = {
 };
 
 export default function ProcessingModal({
-  open,
   onClose,
   logs = [],
   status,
-  phase,
   duration,
   youtubeAuthRequired = false,
   canRetryYouTube = false,
@@ -70,32 +68,16 @@ export default function ProcessingModal({
   useEffect(() => {
     // Instant (not smooth): a smooth animation fires intermediate scroll events
     // that read as "not at bottom" and would unpin us mid-stream.
-    if (open && showDetails && pinnedRef.current) endRef.current?.scrollIntoView({ block: 'end' });
-  }, [logs, open, showDetails]);
+    if (showDetails && pinnedRef.current) endRef.current?.scrollIntoView({ block: 'end' });
+  }, [logs, showDetails]);
 
   useEffect(() => {
-    // Gate on `open`: TrailerPage keeps the modal mounted, so a job that fails
-    // after "Run in background" must not flip these while closed — that would
-    // undo the reset below and leak expanded details into the next run. When the
-    // user reopens a failed job, open flips true here and the log auto-opens then.
-    if (open && status === 'error' && !autoOpenedRef.current) {
+    if (status === 'error' && !autoOpenedRef.current) {
       pinToBottom(); // land on the error line, not wherever a prior mount left off
       setShowDetails(true);
       autoOpenedRef.current = true;
     }
-  }, [open, status]);
-
-  // Reset per-open so state never leaks between jobs. App.jsx unmounts the modal
-  // while closed, but TrailerPage keeps it mounted with open={showModal}, so
-  // without this a hidden-details / unpinned state would carry into the next run.
-  useEffect(() => {
-    if (!open) {
-      setShowDetails(false);
-      autoOpenedRef.current = false;
-      pinnedRef.current = true; // ref only — modal renders null while closed;
-      // `pinned` state re-syncs when the log is reopened (toggleDetails pins).
-    }
-  }, [open]);
+  }, [status]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -117,8 +99,6 @@ export default function ProcessingModal({
     pinToBottom();
     endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   };
-
-  if (!open) return null;
 
   const done = status === 'complete';
   const failed = status === 'error';
@@ -276,7 +256,7 @@ export default function ProcessingModal({
                     <span className="w-1.5 h-1.5 rounded-full bg-viral animate-pulse" />
                     {/* Use the monotonic active stage so this agrees with the
                         checklist above rather than the newest raw log line. */}
-                    {(activeStage ? activeStage.label : phase) || 'Processing'}…
+                    {activeStage?.label || 'Processing'}…
                   </div>
                 )}
                 <div ref={endRef} />

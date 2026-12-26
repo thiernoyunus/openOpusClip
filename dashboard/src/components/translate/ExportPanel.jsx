@@ -2,15 +2,10 @@ import { useEffect, useState } from 'react';
 import Tip from './Tip';
 import { X, Download, Film, FileText, Loader2 } from 'lucide-react';
 import { getApiUrl } from '../../config';
+import { ASPECT_RATIOS } from '../../lib/aspectRatios';
 import { fmtTime } from './subtitleRules';
 
-const ASPECTS = [
-  { value: 'original', label: 'Same as the video' },
-  { value: '9:16', label: '9:16 · Reels / Shorts / TikTok' },
-  { value: '1:1', label: '1:1 · Square' },
-  { value: '4:5', label: '4:5 · Portrait' },
-  { value: '16:9', label: '16:9 · Landscape' },
-];
+const ASPECTS = [{ value: 'original', label: 'Same as the video' }, ...ASPECT_RATIOS];
 
 // Export: the video with subtitles burned in (its SRT comes with it), or just
 // the subtitle files. "Only the marked part" uses the In/Out marks.
@@ -114,14 +109,16 @@ export default function ExportPanel({ jobId, style, range, targetLanguage, befor
                 Whole video
               </button>
               <Tip text={hasRange ? 'Only the part between your start and end marks' : 'To export just a part, use “Set start” and “Set end” under the video first'}>
+              <span className="grid">
               <button
                 type="button"
                 disabled={!hasRange || busy}
                 onClick={() => pickPart('range')}
-                className={`px-3 py-2 rounded-lg border text-sm disabled:opacity-40 ${part === 'range' ? 'border-fg text-fg' : 'border-edge text-muted hover:text-fg'}`}
+                className={`px-3 py-2 rounded-lg border text-sm disabled:opacity-40 disabled:pointer-events-none ${part === 'range' ? 'border-fg text-fg' : 'border-edge text-muted hover:text-fg'}`}
               >
                 {hasRange ? `Marked part ${fmtTime(range.start ?? 0, false)} to ${range.end != null ? fmtTime(range.end, false) : 'end'}` : 'Marked part'}
               </button>
+              </span>
               </Tip>
             </div>
           </div>

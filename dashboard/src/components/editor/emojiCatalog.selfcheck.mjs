@@ -22,6 +22,9 @@ assert.ok(top('laugh', 5).includes('😂'), "'laugh' should find 😂");
 assert.ok(top('lol', 5).includes('😂'), "'lol' should find 😂");
 assert.ok(top('money', 5).includes('💰'), "'money' should find 💰");
 assert.ok(top('cats', 5).includes('🐈'), "plural 'cats' should find 🐈");
+for (const [plural, char] of [['cakes', '🎂'], ['trees', '🌲'], ['buses', '🚌'], ['foxes', '🦊']]) {
+    assert.ok(searchEmoji(plural).some((e) => e.char === char), `plural '${plural}' should find ${char}`);
+}
 assert.ok(top('pinata', 1).includes('🪅'), 'accents are ignored (piñata)');
 
 // Word starts only: "cat" must not match the middle of "education" or "vacation".
