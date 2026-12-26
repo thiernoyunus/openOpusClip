@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+import reburn
 import translate as tr
 
 
@@ -197,6 +198,10 @@ def test_second_export_starts_over_when_it_must():
         with open(os.path.join(d, "one.mp4"), "ab") as f:
             f.write(b"x")
 
+    def deleted_file(d, cues):
+        typo(d, cues)
+        os.remove(os.path.join(d, "one.mp4"))
+
     def another_video(d, cues):
         typo(d, cues)
         os.utime(os.path.join(d, "in.mp4"), (1, 1))
@@ -206,11 +211,47 @@ def test_second_export_starts_over_when_it_must():
             c["text"] += "!"
 
     for edit, options in ((typo, {"style": "bbc"}), (typo, {"aspect": "1:1"}), (broken_file, {}),
-                          (another_video, {}), (most_lines, {})):
+                          (deleted_file, {}), (another_video, {}), (most_lines, {})):
         with tempfile.TemporaryDirectory() as d:
             again, full, from_zero = _exports(d, edit, **options)
             assert from_zero, (edit.__name__, options)
             assert _packet_times(again) == _packet_times(full)
+
+
+def test_third_export_builds_on_the_second():
+    def two_rounds(d, cues):
+        cues[4]["end"] -= 0.5
+        tr.burn(os.path.join(d, "in.mp4"), cues, os.path.join(d, "one_b.mp4"))
+        del cues[12]
+
+    with tempfile.TemporaryDirectory() as d:
+        again, full, from_zero = _exports(d, two_rounds)
+        assert not from_zero
+        assert _packet_times(again) == _packet_times(full)
+        assert _frame_hashes(again, "0:a") == _frame_hashes(full, "0:a")
+
+
+def test_uneven_frame_rate_is_not_reused():
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "in.mp4")
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=2",
+                        "-vf", "select='lt(n,20)+mod(n,3)'", "-fps_mode", "vfr", src], check=True)
+        assert tr._clock(src)[2] is False
+
+
+def test_changed_subtitles_are_found():
+    def ass(*lines):
+        return "head\n" + "".join(f"Dialogue: 0,0:00:0{a}.00,0:00:0{b}.00,Main,,0,0,0,,{t}\n" for a, b, t in lines)
+
+    base = ass((1, 2, "one"), (3, 5, "two"), (4, 6, "three"))
+    assert reburn._changes(base, base) == ([], [(3, 6)])
+    assert reburn._changes(base, ass((1, 2, "one"), (3, 5, "two"), (4, 6, "3")))[0] == [(3, 6), (3, 6)]
+    # The same two lines the other way round stack differently on screen.
+    assert reburn._changes(ass((1, 2, "a"), (1, 2, "b")), ass((1, 2, "b"), (1, 2, "a")))[0]
+    assert reburn._changes(base, base.replace("head", "bigger")) is None
+    # A stretch may not start while lines overlap: their places depend on
+    # which came first. Keyframes at 0, 4 and 8 s; one frame a second.
+    assert reburn._stretches([(5, 6)], [(3, 6)], [float(i) for i in range(12)], [0, 4, 8]) == [[0, 8]]
 
 
 def test_missing_translations_are_asked_again():

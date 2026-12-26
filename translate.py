@@ -17,9 +17,11 @@ Subtitle Guidelines, the two references broadcast subtitlers use:
   split an article/adjective from its noun or a name; bottom-heavy shape
 """
 
+import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -30,7 +32,7 @@ from fractions import Fraction
 import httpx
 
 import llm
-from reburn import reburn, save_note
+from reburn import reburn, save_note, stamp
 
 PARALLEL_CALLS = 6  # AI requests in flight at once
 MAX_LINE = 42
@@ -581,9 +583,11 @@ def burn(video, cues, out_path, style="netflix", size=1.0, position="bottom", sh
     sound = ["-c:a", "aac", "-b:a", "160k"]
 
     # Exported before with nearly the same subtitles? Redo only what changed.
-    recipe = [vf.replace(esc, ""), picture, sound, start, end]
+    # The tools and fonts count too, so an app update never mixes two looks.
+    tools = [shutil.which("ffmpeg") or "", *sorted(glob.glob(os.path.join(glob.escape(fonts_dir or "-"), "*")))]
+    recipe = [vf.replace(esc, ""), picture, sound, start, end, [stamp(t) for t in tools if os.path.isfile(t)]]
     try:
-        origin, tick = _clock(video)
+        origin, tick, steady = _clock(video)
         offset = round(float(start or 0), 3)  # the full export's -ss
         shift = round(Fraction(round((offset + origin) * 1_000_000), 1_000_000) / tick)
 
@@ -594,7 +598,7 @@ def burn(video, cues, out_path, style="netflix", size=1.0, position="bottom", sh
                          "-filter_complex", f"[0:v]setpts=PTS-{shift},{vf}", "-map", "[v]",
                          *picture, "-frames:v", str(frames), piece], "frame", on_frames)
 
-        if reburn(video, out_path, recipe, ass, offset, encode, on_progress):
+        if steady and reburn(video, out_path, recipe, ass, offset, encode, on_progress):
             save_note(out_path, video, recipe, ass)
             if on_progress:
                 on_progress(1.0)
@@ -639,14 +643,18 @@ def _run_ffmpeg(args, field, on_value):
 
 
 def _clock(video):
-    """(time of the file's first moment in seconds, length of one video tick)."""
+    """(time of the file's first moment in seconds, length of one video tick,
+    whether the frames are evenly spaced). ffmpeg repeats and drops frames of an
+    uneven video, and a part made on its own could do that differently."""
     out = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-         "stream=time_base:format=start_time", "-of", "json", video],
+         "stream=time_base,r_frame_rate,avg_frame_rate:format=start_time", "-of", "json", video],
         capture_output=True, text=True, check=True,
     ).stdout
     data = json.loads(out)
-    return float(data["format"].get("start_time") or 0), Fraction(data["streams"][0]["time_base"])
+    st = data["streams"][0]
+    return (float(data["format"].get("start_time") or 0), Fraction(st["time_base"]),
+            st["r_frame_rate"] == st["avg_frame_rate"])
 
 
 def _span_seconds(video, start, end):

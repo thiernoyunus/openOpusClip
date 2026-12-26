@@ -19,7 +19,8 @@ NOTE_SUFFIX = ".burn.json"
 MAX_REDO = 0.5  # above this share of the video, a full encode is as good
 
 
-def _stamp(path):
+def stamp(path):
+    """Changes whenever the file does."""
     st = os.stat(path)
     return [os.path.basename(path), st.st_size, st.st_mtime_ns]
 
@@ -29,7 +30,7 @@ def save_note(out_path, video, recipe, ass):
     affects the picture or sound; `ass` is the subtitle file that was drawn."""
     path = os.path.splitext(out_path)[0] + NOTE_SUFFIX
     try:
-        note = {"export": _stamp(out_path), "video": _stamp(video), "recipe": recipe, "ass": ass}
+        note = {"export": stamp(out_path), "video": stamp(video), "recipe": recipe, "ass": ass}
         with open(path + ".tmp", "w", encoding="utf-8") as f:
             json.dump(note, f, ensure_ascii=False)
         os.replace(path + ".tmp", path)
@@ -48,8 +49,8 @@ def _groups(ass):
     head, _, body = ass.partition("Dialogue:")
     groups = []
     lines = [line for line in ("Dialogue:" + body).split("\n") if line.startswith("Dialogue:")]
-    for start, end, line in sorted(
-            (*(_seconds(t) for t in line.split(",", 3)[1:3]), line) for line in lines):
+    timed = [(*(_seconds(t) for t in line.split(",", 3)[1:3]), line) for line in lines]
+    for start, end, line in sorted(timed, key=lambda x: x[0]):
         if groups and start < groups[-1][1]:
             groups[-1][1] = max(groups[-1][1], end)
             groups[-1][2].append(line)
@@ -70,13 +71,13 @@ def _changes(old_ass, new_ass):
 
 def _best_note(out_path, video, recipe, ass):
     """The usable earlier export with the least to redo: (path, changes, overlaps)."""
-    source, best = _stamp(video), None
+    source, best = stamp(video), None
     for path in glob.glob(os.path.join(glob.escape(os.path.dirname(out_path) or "."), "*" + NOTE_SUFFIX)):
         try:
             with open(path, encoding="utf-8") as f:
                 note = json.load(f)
             export = os.path.join(os.path.dirname(path), note["export"][0])
-            if note["video"] != source or note["recipe"] != recipe or note["export"] != _stamp(export):
+            if note["video"] != source or note["recipe"] != recipe or note["export"] != stamp(export):
                 continue
             found = _changes(note["ass"], ass)
         except (OSError, ValueError, KeyError, IndexError, TypeError):
