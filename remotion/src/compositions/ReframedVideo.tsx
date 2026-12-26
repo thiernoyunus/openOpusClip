@@ -6,6 +6,7 @@ import type {
   FramingConfig,
 } from "../lib/types";
 import { placedRanges, type PlacedRange } from "../lib/edl";
+import { PREMOUNT_FRAMES, useNearPlayhead } from "../lib/nearPlayhead";
 
 /**
  * Non-destructive reframing: renders a 9:16 (or any) canvas from the ORIGINAL
@@ -377,18 +378,19 @@ export const ReframedVideo: React.FC<{
   const { fps } = useVideoConfig();
   // placedRanges walks all clips; memoize so it doesn't re-run every frame.
   const ranges = React.useMemo(() => placedRanges(framing, fps), [framing, fps]);
+  const isNear = useNearPlayhead();
   // sourceVolume is the v3 field; legacy configs that never passed through the
   // editor still carry it on music.originalVolume.
   const originalVolume = framing.sourceVolume ?? (framing.music ? framing.music.originalVolume : 1);
 
   return (
     <AbsoluteFill style={{ backgroundColor: "#000" }}>
-      {ranges.map((range) => (
+      {ranges.filter((r) => isNear(r.outStart, r.outDuration)).map((range) => (
         <Sequence
           key={`${range.startFrame}-${range.outStart}`}
           from={range.outStart}
           durationInFrames={range.outDuration}
-          premountFor={30}
+          premountFor={PREMOUNT_FRAMES}
         >
           <RangeContent
             src={src}

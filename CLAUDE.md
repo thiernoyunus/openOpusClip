@@ -74,8 +74,7 @@ scripts/check.sh python lint   # only the checks whose name contains one of thes
 4. **AI Analysis** - Gemini identifies 3-15 viral moments (15-60 sec each)
 5. **FFmpeg Extraction** - Precise clip cutting
 6. **AI Cropping** - Vertical reframing with subject tracking
-7. **S3 Backup** - Silent background upload
-8. **Social Distribution** - Zernio API (publish, schedule, calendar, analytics)
+7. **Social Distribution** - Zernio API (publish, schedule, calendar, analytics)
 
 ### Key Files
 | File | Purpose |
@@ -86,7 +85,6 @@ scripts/check.sh python lint   # only the checks whose name contains one of thes
 | `llm.py` | Picks the AI provider for text prompts (Gemini native; ChatGPT plan via sign-in; OpenRouter, Claude, OpenAI, DeepSeek, xAI, MiMo, custom OpenAI-compatible) and lists each provider's live models |
 | `chatgpt_auth.py` | Sign in with ChatGPT (OpenAI's official flow for local open-source apps): loopback login on 127.0.0.1:1455, tokens in `~/.openopusclip/chatgpt-auth.json` (0600, override with `CHATGPT_AUTH_FILE`), locked refresh |
 | `translate.py` | Translate section: cuts the transcript into TV-style subtitle events (Netflix/BBC rules: 2 lines x 42 chars, 20 cps, 5/6-7 s, 2-frame gaps), translates them with the chosen AI provider, writes `subtitles.json`, exports SRT/VTT and burns subtitles in with ffmpeg. Also used by the clip generator's "Translate captions" option (`main.py --translate-clips`): moments are found on the original speech, then each clip's speech is translated and written into its framing.json as subtitle-style captions (words carry a `cue` number so a subtitle stays together; `subtitle` caption template) |
-| `s3_uploader.py` | AWS S3 upload with caching |
 | `dashboard/src/App.jsx` | Main React component with state management |
 
 ### Dual-Mode Video Reframing
@@ -119,7 +117,6 @@ Async job queue with semaphore-based concurrency control. Configure via `MAX_CON
 ## Environment Variables
 
 **Server-side (.env):**
-- `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_S3_BUCKET` - For S3 backup
 - `MAX_CONCURRENT_JOBS` - Concurrent processing limit (default: 5)
 - `VITE_API_URL` - Production API URL override
 
@@ -134,4 +131,4 @@ Async job queue with semaphore-based concurrency control. Configure via `MAX_CON
 - **Backend:** Python 3.11, FastAPI, google-genai, faster-whisper, ultralytics (YOLOv8), mediapipe, opencv-python, yt-dlp, FFmpeg, httpx
 - **Frontend:** React 18, Vite 4, Tailwind CSS 3.4
 - **External APIs:** Google Gemini, Zernio
-- **Infrastructure:** Docker + Docker Compose, AWS S3
+- **Infrastructure:** Docker + Docker Compose

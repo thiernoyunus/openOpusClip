@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { Loader2, AlertCircle, Captions, Crosshair, Sparkles, Type, Clapperboard, ChevronRight, ChevronDown, Check, Smartphone } from 'lucide-react';
 import { getApiUrl } from '../../config';
-import useEditorState, { defaultSubtitleConfig, loadDefaultCaptionStyle, tracksInClip, LAYOUT_PANELS } from './useEditorState';
+import useEditorState, { defaultSubtitleConfig, loadDefaultCaptionStyle, LAYOUT_PANELS } from './useEditorState';
+import { tracksInClip } from './clipTracks';
 import { outputDurationFrames, outputToSource, placedClips } from '@remotion-src/lib/edl';
 import EditorTopBar from './EditorTopBar';
 import EditorCanvas, { EDITOR_FPS } from './EditorCanvas';
@@ -397,6 +398,10 @@ export default function EditorView({ clip, index, jobId, onClose, onExported }) 
     // added section is inserted after afterClipId (null = after selection/end).
     const [extendCtx, setExtendCtx] = useState(null);
     const [extending, setExtending] = useState(false);
+    const openExtend = useCallback((ctx) => {
+        setExtendCtx(ctx || null);
+        setShowExtendModal(true);
+    }, []);
     // Caption placement scope: 'all' = drag/preset edits the global subtitle
     // position (every clip); 'clip' = edits only the clip at the playhead.
     const [captionScope, setCaptionScope] = useState('all');
@@ -815,10 +820,7 @@ export default function EditorView({ clip, index, jobId, onClose, onExported }) 
                             onUpdateCaptions={handleUpdateCaptions}
                             dispatch={dispatch}
                             clipStartSec={typeof clip.start === 'number' ? clip.start : null}
-                            onOpenExtend={(ctx) => {
-                                setExtendCtx(ctx || null);
-                                setShowExtendModal(true);
-                            }}
+                            onOpenExtend={openExtend}
                             extending={extending}
                         />
 
