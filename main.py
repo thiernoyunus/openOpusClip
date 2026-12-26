@@ -2061,7 +2061,7 @@ def partial_speech_range(args, duration):
     return (start, end) if end - start <= duration / 2 else None
 
 
-def transcribe_part(video_path, whisper_model, start, end):
+def transcribe_part(video_path, whisper_model, start, end, duration):
     """Transcribe only [start, end) of the video, with times on the whole
     video's clock. result["partial"] says what was covered and how, so app.py
     can write down the rest when the user asks for it."""
@@ -2074,13 +2074,28 @@ def transcribe_part(video_path, whisper_model, start, end):
             '-af', 'aresample=async=1:first_pts=0', audio,
         ], check=True)
         result = transcribe_video(audio, whisper_model)
+    # The cuts can fall inside a word, so the last second at each cut is dropped.
+    covered_start = start + 1 if start > 0 else 0.0
+    covered_end = end - 1 if end < duration else end
+    segments = []
     for segment in result.get('segments', []):
         for item in (segment, *segment.get('words', [])):
             for key in ('start', 'end'):
                 if item.get(key) is not None:
                     item[key] += start
+        words = segment.get('words', [])
+        kept = [w for w in words if w.get('start') is None or w.get('end') is None
+                or (w['start'] >= covered_start and w['end'] <= covered_end)]
+        if len(kept) < len(words):
+            timed = [w for w in kept if w.get('start') is not None and w.get('end') is not None]
+            if not timed:
+                continue
+            segment.update(words=kept, start=timed[0]['start'], end=timed[-1]['end'],
+                           text=' '.join(w['word'].strip() for w in kept))
+        segments.append(segment)
+    result['segments'] = segments
     result['partial'] = {
-        'start': start, 'end': end,
+        'start': covered_start, 'end': covered_end,
         'whisper_model': whisper_model, 'backend': os.getenv('WHISPER_BACKEND'),
     }
     return result
@@ -3750,8 +3765,10 @@ if __name__ == '__main__':
             if part:
                 print(f"✂️  Only the trimmed part is needed: transcribing {part[0]:.0f}s-{part[1]:.0f}s of {duration:.0f}s.")
                 try:
-                    transcript = transcribe_part(input_video, args.whisper_model, *part)
+                    transcript = transcribe_part(input_video, args.whisper_model, *part, duration)
                 except Exception as exc:
+                    if hasattr(exc, 'failure_code'):
+                        raise  # no speech model: the whole video would fail the same way
                     print(f"⚠️  Could not transcribe only the trimmed part ({exc}); transcribing the whole video.")
                     part = None
             if not part:

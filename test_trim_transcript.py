@@ -53,13 +53,38 @@ def test_part_has_the_right_sound_and_times(monkeypatch, tmp_path):
                               "words": [word, {"word": "?", "start": None, "end": None}]}]}
 
     monkeypatch.setattr(main, "transcribe_video", fake)
-    result = main.transcribe_part(str(video), "small", 7.5, 15)
+    result = main.transcribe_part(str(video), "small", 7.5, 15, 30)
     word, untimed = result["segments"][0]["words"]
     assert word["start"] == pytest.approx(10, abs=0.01)
     assert word["end"] == pytest.approx(11, abs=0.01)
     assert result["segments"][0]["start"] == word["start"]
     assert untimed["start"] is None
-    assert result["partial"] == {"start": 7.5, "end": 15, "whisper_model": "small", "backend": None}
+    assert result["partial"] == {"start": 8.5, "end": 14, "whisper_model": "small", "backend": None}
+
+
+
+def _spoken(monkeypatch, *segments):
+    monkeypatch.setattr(main.subprocess, "run", lambda *a, **k: None)
+    monkeypatch.setattr(main, "transcribe_video", lambda path, model: {"segments": [
+        {"text": " ".join(w for w, _, _ in seg), "start": seg[0][1], "end": seg[-1][2],
+         "words": [{"word": " " + w, "start": s, "end": e} for w, s, e in seg]} for seg in segments]})
+
+
+SPEECH = [("half", 0, 0.4), ("one", 2, 3)], [("two", 4, 5), ("cut", 99, 100)], [("gone", 99.2, 99.9)]
+
+
+def test_words_at_the_cuts_are_dropped(monkeypatch):
+    _spoken(monkeypatch, *SPEECH)
+    result = main.transcribe_part("v", "small", 500, 600, 3600)
+    assert [(s["text"], s["start"], s["end"]) for s in result["segments"]] == [("one", 502, 503), ("two", 504, 505)]
+    assert (result["partial"]["start"], result["partial"]["end"]) == (501, 599)
+
+
+def test_words_at_the_ends_of_the_video_are_kept(monkeypatch):
+    _spoken(monkeypatch, *SPEECH)
+    result = main.transcribe_part("v", "small", 0, 100, 100)
+    assert sum(len(s["words"]) for s in result["segments"]) == 5
+    assert (result["partial"]["start"], result["partial"]["end"]) == (0, 100)
 
 
 @pytest.fixture
@@ -100,3 +125,37 @@ def test_failed_completion_changes_nothing(project, monkeypatch):
     with pytest.raises(RuntimeError, match="no disk"):
         app._complete_transcript("job")
     assert project.read_text() == before
+
+
+def test_picker_asks_for_the_rest(project, monkeypatch):
+    from fastapi.testclient import TestClient
+    import time
+
+    def fill(job_id):
+        meta = json.loads(project.read_text())
+        del meta["transcript"]["partial"]
+        project.write_text(json.dumps(meta))
+
+    monkeypatch.setattr(app, "_complete_transcript", fill)
+    with TestClient(app.app) as client:
+        url = "/api/source-transcript/job"
+        assert client.get(url).json()["partial"]["end"] == 9
+        assert client.post(url + "/complete").json() == {"status": "running"}
+        for _ in range(100):
+            state = client.get(url).json()
+            if not state["partial"]:
+                break
+            time.sleep(0.05)
+        assert state["partial"] is None and state["completing"] is None
+
+
+@pytest.mark.parametrize("start, end, needed", [(2, 8, False), (2, 12, True)])
+def test_extend_outside_the_written_part_transcribes_first(project, monkeypatch, start, end, needed):
+    (project.parent / "v_clip_1_source.mp4").write_bytes(b"x")
+    monkeypatch.setattr(app, "_probe_media", lambda p: {"width": 10, "height": 10, "fps": 30.0, "audio_rate": 48000, "audio_channels": 2})
+    monkeypatch.setattr(app, "_probe_frame_count", lambda p, fps: 100)
+    monkeypatch.setattr(app.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1, stdout=b"", stderr=b""))
+    calls = []
+    monkeypatch.setattr(app, "_complete_transcript", calls.append)
+    app._run_extend_task("t", "job", 0, start, end)
+    assert calls == (["job"] if needed else [])

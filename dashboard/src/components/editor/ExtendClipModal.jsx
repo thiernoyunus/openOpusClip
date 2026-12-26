@@ -81,7 +81,7 @@ export default function ExtendClipModal({ jobId, initialSec, usedRanges = [], on
             } catch { return; } // offline for a moment: ask again
             if (d.partial && d.completing === 'running') return;
             setCompleting(false);
-            setCompleteFailed(d.partial);
+            setCompleteFailed(!!d.partial);
             const sel = selectionRef.current;
             if (sel && d.segments.length) {
                 const at = (t) => {
@@ -195,10 +195,12 @@ export default function ExtendClipModal({ jobId, initialSec, usedRanges = [], on
     };
 
     const step = (edge, delta) => {
-        const dur = data?.duration || Infinity;
+        // Stay inside what is written down, so the added part has its captions.
+        const first = data?.partial?.start ?? 0;
+        const dur = data?.partial?.end ?? (data?.duration || Infinity);
         setBounds((prev) => {
             const b = prev || { start, end };
-            if (edge === 'start') return { start: Math.max(0, Math.min(b.start + delta, b.end - 0.5)), end: b.end };
+            if (edge === 'start') return { start: Math.max(first, Math.min(b.start + delta, b.end - 0.5)), end: b.end };
             return { start: b.start, end: Math.max(b.start + 0.5, Math.min(b.end + delta, dur)) };
         });
     };

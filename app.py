@@ -1662,15 +1662,16 @@ async def delete_clip(job_id: str, clip_index: int):
     #    the project from it, so the tombstone has to live there too.
     if meta_files:
         try:
-            with open(meta_files[0]) as f:
-                data = json.load(f)
-            shorts = data.get("shorts") or []
-            if 0 <= clip_index < len(shorts) and isinstance(shorts[clip_index], dict):
-                shorts[clip_index]["deleted"] = True
-                tmp = meta_files[0] + ".tmp"
-                with open(tmp, "w") as f:
-                    json.dump(data, f, indent=2)
-                os.replace(tmp, meta_files[0])
+            with _metadata_lock:
+                with open(meta_files[0]) as f:
+                    data = json.load(f)
+                shorts = data.get("shorts") or []
+                if 0 <= clip_index < len(shorts) and isinstance(shorts[clip_index], dict):
+                    shorts[clip_index]["deleted"] = True
+                    tmp = meta_files[0] + ".tmp"
+                    with open(tmp, "w") as f:
+                        json.dump(data, f, indent=2)
+                    os.replace(tmp, meta_files[0])
         except (OSError, ValueError, json.JSONDecodeError):
             pass
 
@@ -2220,6 +2221,9 @@ EXTEND_MAX_SECONDS = 120.0
 # time something needs it: the Extend picker's button, or "Generate more clips".
 _transcript_fills: Dict[str, Dict] = {}  # job_id -> {"status": "running"|"error", ...}
 _transcript_fill_lock = threading.Lock()
+# Held while a project's metadata file is read, changed and written back, so an
+# edit saved while the rest is being written down is never lost.
+_metadata_lock = threading.Lock()
 
 
 def _job_metadata(output_dir: str):
@@ -2254,11 +2258,12 @@ def _complete_transcript(job_id: str) -> None:
             with open(out) as f:
                 full = json.load(f)
             # Read again: the project may have been edited meanwhile.
-            meta_path, meta = _job_metadata(output_dir)
-            meta["transcript"] = full
-            with open(meta_path + ".tmp", "w") as f:
-                json.dump(meta, f, indent=2)
-            os.replace(meta_path + ".tmp", meta_path)
+            with _metadata_lock:
+                meta_path, meta = _job_metadata(output_dir)
+                meta["transcript"] = full
+                with open(meta_path + ".tmp", "w") as f:
+                    json.dump(meta, f, indent=2)
+                os.replace(meta_path + ".tmp", meta_path)
         finally:
             with suppress(OSError):
                 os.remove(out)
@@ -2267,7 +2272,7 @@ def _complete_transcript(job_id: str) -> None:
 @app.post("/api/source-transcript/{job_id}/complete")
 async def complete_source_transcript(job_id: str):
     """Start writing down the rest of a partly transcribed video. Poll
-    GET /api/source-transcript/{job_id} until "partial" is false."""
+    GET /api/source-transcript/{job_id} until "partial" is null."""
     if not _safe_job_id(job_id):
         raise HTTPException(status_code=400, detail="Invalid job id")
     if not os.path.isfile(os.path.join(OUTPUT_DIR, job_id, "original.mp4")):
@@ -2276,15 +2281,16 @@ async def complete_source_transcript(job_id: str):
         return {"status": "running"}
     _transcript_fills[job_id] = {"status": "running"}
 
-    def work():
+    async def work():
         try:
-            _complete_transcript(job_id)
+            async with concurrency_semaphore:  # heavy work: takes a job's place
+                await asyncio.get_running_loop().run_in_executor(None, _complete_transcript, job_id)
             _transcript_fills.pop(job_id, None)
         except Exception as e:  # noqa: BLE001 - shown in the picker
             print(f"⚠️ Could not finish the transcript of job {job_id}: {e}")
             _transcript_fills[job_id] = {"status": "error"}
 
-    threading.Thread(target=work, daemon=True).start()
+    asyncio.create_task(work())
     return {"status": "running"}
 
 
@@ -2337,8 +2343,9 @@ async def get_source_transcript(job_id: str):
         "duration": duration,
         "language": transcript.get("language", "en"),
         "segments": segments,
-        # Only the trimmed part (and its surroundings) is written down so far.
-        "partial": bool(transcript.get("partial")),
+        # {start, end} when only the trimmed part (and its surroundings) is
+        # written down so far.
+        "partial": transcript.get("partial"),
         "completing": (_transcript_fills.get(job_id) or {}).get("status"),
     }
 
@@ -2406,6 +2413,17 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
             return _fail("Could not read the clip source video parameters.")
 
         old_frames = _probe_frame_count(source_path, fps)
+
+        # The picker only offers what is written down, but never add a section
+        # without its captions.
+        partial = None
+        if glob.glob(os.path.join(output_dir, "*_metadata.json")):
+            partial = (_job_metadata(output_dir)[1].get("transcript") or {}).get("partial")
+        if partial and not (partial["start"] <= start_sec and end_sec <= partial["end"]):
+            try:
+                _complete_transcript(job_id)
+            except Exception as e:  # noqa: BLE001 - nothing changed yet
+                return _fail(f"Could not transcribe the added part: {str(e)[-200:]}")
 
         # 0. A translated clip gets the added part translated too. Done first,
         # so a translation problem fails before the clip's source is changed.
@@ -2485,22 +2503,23 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
         origin, src_fps = _clip_caption_origin(output_dir, clip_index)
         words = []
         if json_files:
-            with open(json_files[0]) as f:
-                data = json.load(f)
-            transcript = data.get("transcript") or {}
-            ext_record = {
-                "start_sec": start_sec,
-                "end_sec": end_sec,
-                "frameOffset": old_frames,
-                "frames": new_frames - old_frames,
-            }
-            shorts = data.get("shorts", [])
-            if 0 <= clip_index < len(shorts):
-                shorts[clip_index].setdefault("extensions", []).append(ext_record)
-                tmp_meta = json_files[0] + ".tmp"
-                with open(tmp_meta, "w") as f:
-                    json.dump(data, f, indent=2)
-                os.replace(tmp_meta, json_files[0])
+            with _metadata_lock:
+                with open(json_files[0]) as f:
+                    data = json.load(f)
+                transcript = data.get("transcript") or {}
+                ext_record = {
+                    "start_sec": start_sec,
+                    "end_sec": end_sec,
+                    "frameOffset": old_frames,
+                    "frames": new_frames - old_frames,
+                }
+                shorts = data.get("shorts", [])
+                if 0 <= clip_index < len(shorts):
+                    shorts[clip_index].setdefault("extensions", []).append(ext_record)
+                    tmp_meta = json_files[0] + ".tmp"
+                    with open(tmp_meta, "w") as f:
+                        json.dump(data, f, indent=2)
+                    os.replace(tmp_meta, json_files[0])
             if cues is not None:
                 words = _translated_extension_words(ext_record, cues, origin, src_fps)
             else:
@@ -3344,16 +3363,17 @@ async def apply_render(req: ApplyRenderRequest):
     json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
     if json_files:
         try:
-            with open(json_files[0], 'r') as f:
-                data = json.load(f)
-            clips = data.get('shorts', [])
-            if req.clip_index < len(clips):
-                clips[req.clip_index]['video_url'] = new_video_url
-                if edited_at:
-                    clips[req.clip_index]['rendered_edited_at'] = edited_at
-                data['shorts'] = clips
-                with open(json_files[0], 'w') as f:
-                    json.dump(data, f, indent=4)
+            with _metadata_lock:
+                with open(json_files[0], 'r') as f:
+                    data = json.load(f)
+                clips = data.get('shorts', [])
+                if req.clip_index < len(clips):
+                    clips[req.clip_index]['video_url'] = new_video_url
+                    if edited_at:
+                        clips[req.clip_index]['rendered_edited_at'] = edited_at
+                    data['shorts'] = clips
+                    with open(json_files[0], 'w') as f:
+                        json.dump(data, f, indent=4)
         except Exception as e:
             print(f"⚠️ apply-render: failed to update metadata.json: {e}")
 
