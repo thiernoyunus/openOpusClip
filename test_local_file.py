@@ -151,6 +151,15 @@ def test_mac_uses_an_instant_clone(monkeypatch, video, tmp_path):
     assert os.path.getmtime(dest) > server.time.time() - 60
 
 
+def test_mac_copies_normally_when_the_disk_cannot_clone(monkeypatch, video, tmp_path):
+    dest = str(tmp_path / "copy.mp4")
+    monkeypatch.setattr(server.sys, "platform", "darwin")
+    monkeypatch.setattr(server.subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 1))
+    monkeypatch.setattr(server.os, "chflags", lambda *a, **k: None, raising=False)
+    server._copy_local_file(str(video), dest)
+    assert open(dest, "rb").read() == video.read_bytes()
+
+
 def test_hopeless_uploads_are_refused_before_the_body_is_read(client, monkeypatch):
     parsed = []
     monkeypatch.setattr(server.Request, "form", lambda self, **k: parsed.append(1))
