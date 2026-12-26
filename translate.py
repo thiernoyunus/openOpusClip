@@ -20,16 +20,19 @@ Subtitle Guidelines, the two references broadcast subtitlers use:
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
 import time
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from fractions import Fraction
 
 import httpx
 
 import llm
 from ffmpeg_utils import ffprobe_json, media_duration
+from reburn import reburn, save_note, stamp
 
 PARALLEL_CALLS = 6  # AI requests in flight at once
 MAX_LINE = 42
@@ -557,48 +560,92 @@ def burn(video, cues, out_path, style="netflix", size=1.0, position="bottom", sh
     target = ASPECTS.get(aspect)
     w, h = target if target else (src_w - src_w % 2, src_h - src_h % 2)
     ass_path = os.path.splitext(out_path)[0] + ".ass"
+    ass = to_ass(cues, w, h, style=style, size=size, position=position,
+                 show_source=show_source, start=start, end=end)
     with open(ass_path, "w", encoding="utf-8") as f:
-        f.write(to_ass(cues, w, h, style=style, size=size, position=position,
-                       show_source=show_source, start=start, end=end))
+        f.write(ass)
     sub = f"subtitles={_filter_path(ass_path)}"
     if target:
         # Blur the fill at a third of the size, then enlarge it: same look, much
         # faster. Every ASPECTS size divides by 3 into even numbers, so the
         # pixel shape stays exact (a quarter would skew 4:5).
         bw, bh = w // 3, h // 3
-        vf = (f"[0:v]split[a][b];[a]scale={bw}:{bh}:force_original_aspect_ratio=increase,"
+        vf = (f"split[a][b];[a]scale={bw}:{bh}:force_original_aspect_ratio=increase,"
               f"crop={bw}:{bh},boxblur=8:2,scale={w}:{h}[bg];[b]scale={w}:{h}:force_original_aspect_ratio=decrease[fg];"
               f"[bg][fg]overlay=(W-w)/2:(H-h)/2,{sub}[v]")
     else:
-        vf = f"[0:v]scale={w}:{h},{sub}[v]"
-    cmd = ["ffmpeg", "-hide_banner", "-y"]
+        vf = f"scale={w}:{h},{sub}[v]"
+    picture = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
+    sound = ["-c:a", "aac", "-b:a", "160k"]
+
+    # Exported before with nearly the same subtitles? Redo only what changed.
+    # ffmpeg itself counts too, so an app update never mixes two encoders.
+    tool = shutil.which("ffmpeg")
+    recipe = [vf.replace(sub, "subtitles"), picture, sound, start, end, tool and stamp(tool)]
+    try:
+        origin, tick, steady = _clock(video)
+        offset = round(float(start or 0), 3)  # the full export's -ss
+        shift = round(Fraction(round((offset + origin) * 1_000_000), 1_000_000) / tick)
+
+        def encode(piece, seek, frames, on_frames):
+            # -copyts and a whole-tick shift: every frame gets exactly the time
+            # it had in the full export, so subtitles switch on the same frame.
+            _run_ffmpeg(["-ss", f"{seek:.6f}", "-copyts", "-i", video,
+                         "-filter_complex", f"[0:v]setpts=PTS-{shift},{vf}", "-map", "[v]",
+                         *picture, "-frames:v", str(frames), piece], "frame", on_frames)
+
+        if steady and reburn(video, out_path, recipe, ass, offset, encode, on_progress):
+            save_note(out_path, video, recipe, ass)
+            if on_progress:
+                on_progress(1.0)
+            return out_path
+    except Exception as e:  # noqa: BLE001 - it only saves time; the full export below always works
+        print(f"⚠️ Could not reuse the last export, encoding the whole video: {e}")
+
+    cmd = []
     if start is not None:
         cmd += ["-ss", f"{float(start):.3f}"]
     if end is not None:
         cmd += ["-to", f"{float(end):.3f}"]
-    cmd += ["-i", video, "-filter_complex", vf, "-map", "[v]", "-map", "0:a?",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out_path]
     # With -ss before -i the timestamps restart at 0, matching the shifted cues.
+    cmd += ["-i", video, "-filter_complex", f"[0:v]{vf}", "-map", "[v]", "-map", "0:a?",
+            *picture, *sound, "-movflags", "+faststart", out_path]
     total = _span_seconds(video, start, end)
-    cmd[3:3] = ["-progress", "pipe:1", "-nostats"]
+    _run_ffmpeg(cmd, "out_time_us",
+                lambda us: on_progress and total and on_progress(min(0.99, max(0.0, us / 1e6 / total))))
+    save_note(out_path, video, recipe, ass)
+    if on_progress:
+        on_progress(1.0)
+    return out_path
+
+
+def _run_ffmpeg(args, field, on_value):
+    """Run ffmpeg, passing each new value of a -progress field to on_value."""
+    cmd = ["ffmpeg", "-hide_banner", "-y", "-progress", "pipe:1", "-nostats", *args]
     # stderr goes to a file so a chatty ffmpeg can't fill the pipe and stall.
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as err:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, text=True, errors="replace")
         for line in proc.stdout:
             key, _, val = line.strip().partition("=")
-            if key == "out_time_us" and on_progress and total:
+            if key == field:
                 try:
-                    on_progress(min(0.99, max(0.0, int(val) / 1e6 / total)))
+                    on_value(int(val))
                 except ValueError:
                     pass
         proc.wait()
         if proc.returncode != 0:
             err.seek(0)
             raise RuntimeError((err.read() or "ffmpeg failed").strip()[-600:])
-    if on_progress:
-        on_progress(1.0)
-    return out_path
+
+
+def _clock(video):
+    """(time of the file's first moment in seconds, length of one video tick,
+    whether the frames are evenly spaced). ffmpeg repeats and drops frames of an
+    uneven video, and a part made on its own could do that differently."""
+    info = ffprobe_json(video)
+    st = next(x for x in info["streams"] if x.get("codec_type") == "video")
+    return (float(info["format"].get("start_time") or 0), Fraction(st["time_base"]),
+            st["r_frame_rate"] == st["avg_frame_rate"])
 
 
 def _span_seconds(video, start, end):
