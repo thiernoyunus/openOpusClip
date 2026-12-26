@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 import json
 import re
@@ -10,6 +11,7 @@ import socket as _socket
 import subprocess
 import sys
 import uuid
+import zlib
 from functools import lru_cache
 
 
@@ -1093,7 +1095,7 @@ def detect_silences(video_path, noise_db=SILENCE_NOISE_DB, min_silence=SILENCE_M
 SURE_SILENCE_THRESHOLD = 0.2
 
 
-def detect_speech_gaps(video_path, min_silence=SILENCE_MIN_S, with_sure=False):
+def detect_speech_gaps(video_path, min_silence=SILENCE_MIN_S, with_sure=False, audio=None):
     """Silence intervals [(start_s, end_s)] from the Silero voice detector that
     ships with faster-whisper. Unlike silencedetect it listens for a voice, not
     for quiet, so pauses under music, room noise or hum are still found.
@@ -1102,7 +1104,8 @@ def detect_speech_gaps(video_path, min_silence=SILENCE_MIN_S, with_sure=False):
     from faster_whisper.vad import VadOptions, get_speech_timestamps
 
     sr = 16000
-    audio = decode_audio(video_path, sampling_rate=sr)
+    if audio is None:
+        audio = decode_audio(video_path, sampling_rate=sr)
 
     def gaps(**opts):
         speech = get_speech_timestamps(audio, VadOptions(
@@ -1303,7 +1306,9 @@ def _is_filler(word):
     return re.sub(r"[^\w']", "", str(word.get("word", "")).lower()) in _FILLERS
 
 
-def transcribe(video_path, model_size="base"):
+def transcribe(video_path, model_size="base", exact_times=True):
+    """exact_times=False leaves out the slow exact word timing;
+    refine_word_times() can then do it later for just the parts used."""
     model = WHISPER_ALIASES.get(model_size, model_size)
     selected = resolve_backend()
     # First use: fetch the model here, in the job's own process, so the
@@ -1336,8 +1341,7 @@ def transcribe(video_path, model_size="base"):
                 f"falling back to inline transcription."
             )
         else:
-            _align_word_times(video_path, result)
-            _recover_silence_gaps(video_path, result)
+            _finish_word_times(video_path, result, exact_times)
             return result
 
     result = None
@@ -1355,9 +1359,202 @@ def transcribe(video_path, model_size="base"):
     if result is None:
         result = _transcribe_faster_whisper(video_path, model)
 
-    _align_word_times(video_path, result)
-    _recover_silence_gaps(video_path, result)
+    _finish_word_times(video_path, result, exact_times)
     return result
+
+
+def _finish_word_times(video_path, result, exact_times):
+    import word_align
+
+    if exact_times or not word_align.enabled() or not word_align.is_english(result):
+        _align_word_times(video_path, result)
+        _recover_silence_gaps(video_path, result)
+        return
+    # Keep what refine_word_times() needs to give any part the same times a
+    # full pass would have: the untouched times, the speech level, the pauses.
+    global _rough_audio
+    rough = {"times": [x for w in _timed_words(result) for x in (w["start"], w["end"])]}
+    try:
+        from faster_whisper.audio import decode_audio
+
+        audio = decode_audio(video_path, sampling_rate=word_align.SAMPLE_RATE)
+        rough["level"] = word_align.speech_level(audio)
+        # It was 16-bit before decoding, so this loses nothing.
+        _rough_audio = (video_path, (audio * 32768).astype("int16"))
+    except Exception as exc:
+        print(f"⚠️  Exact word timing skipped: {exc}")
+        rough, audio = None, None
+    gaps = _recover_silence_gaps(video_path, result, audio)
+    if rough:
+        result["rough_times"] = _pack({**rough, "gaps": gaps})
+
+
+def _pack(facts):
+    """As short text, so it adds a few percent to a project file, not a third."""
+    return base64.b64encode(zlib.compress(json.dumps(facts).encode(), 9)).decode()
+
+
+def _unpack(text):
+    return json.loads(zlib.decompress(base64.b64decode(text)))
+
+
+# (video path, 16 kHz samples) of the recording just transcribed, until its
+# chosen parts are refined, so the job does not decode it again.
+_rough_audio = None
+
+# Words this close to a range are refined with it: the editor can pull a clip
+# out by 3 s.
+REFINE_PAD_S = 4.0
+
+
+def _timed_words(transcript):
+    return [w for seg in transcript.get("segments") or [] for w in seg.get("words") or []
+            if isinstance(w.get("start"), (int, float)) and isinstance(w.get("end"), (int, float))]
+
+
+def _near(word, ranges):
+    return any(word["end"] > s - REFINE_PAD_S and word["start"] < e + REFINE_PAD_S for s, e in ranges)
+
+
+def refine_word_times(video_path, transcript, ranges):
+    """Exact word timing for only these [(start, end)] seconds of a transcript
+    made with exact_times=False (in place; the rest is left alone). It aligns
+    the same windows a full pass would use, so the times come out the same.
+    Best-effort: on failure words keep the transcriber's times."""
+    global _rough_audio
+    kept, _rough_audio = _rough_audio, None
+    words = _timed_words(transcript)
+    if not transcript.get("rough_times") or not ranges:
+        return
+    import numpy as np
+    import word_align
+
+    try:
+        rough = _unpack(transcript["rough_times"])
+        times = rough["times"]
+        if len(times) != 2 * len(words):
+            return
+        raw = [{"word": w.get("word", ""), "start": s, "end": e}
+               for w, s, e in zip(words, times[::2], times[1::2])]
+        groups = []  # neighbouring windows go together, so audio is read once
+        for run in word_align._windows(raw):
+            if not any(_near(raw[k], ranges) or _near(words[k], ranges) for k in run):
+                continue
+            if groups and groups[-1][-1][-1] + 1 == run[0]:
+                groups[-1].append(run)
+            else:
+                groups.append([run])
+        if not groups:
+            return
+        print("   🎯 Lining up the words of the chosen parts with the audio...", flush=True)
+        for runs in groups:
+            # One word more on each side: a window never reads into a neighbour.
+            first, last = max(0, runs[0][0] - 1), runs[-1][-1] + 2
+            # Whole seconds keep the 20 ms steps where a full pass has them.
+            lo, hi = max(0, int(raw[runs[0][0]]["start"]) - 1), int(raw[runs[-1][-1]]["end"]) + 2
+            if kept and kept[0] == video_path:
+                audio = kept[1][lo * word_align.SAMPLE_RATE:hi * word_align.SAMPLE_RATE] / np.float32(32768)
+            else:
+                audio = _read_audio(video_path, lo, hi)
+            part = [dict(w) for w in raw[first:last]]
+            word_align.align_segments([{"words": part}], audio, level=rough["level"], offset=lo,
+                                      runs=[[k - first for k in run] for run in runs])
+            if rough["gaps"]:
+                a, b = part[0]["start"], part[-1]["end"]
+                _apply_silence_gaps([{"words": part}], *(
+                    [g for g in gaps if g[1] > a and g[0] < b] for gaps in rough["gaps"]))
+            for k in range(runs[0][0], runs[-1][-1] + 1):
+                words[k]["start"], words[k]["end"] = part[k - first]["start"], part[k - first]["end"]
+        _untangle(words)
+    except Exception as exc:
+        print(f"⚠️  Exact word timing skipped: {exc}")
+    finally:
+        word_align.unload()  # 380 MB: what follows is video work
+
+
+# The AI is asked to start a clip 0.2-0.4 s before a word and end it 0.2-0.4 s
+# after one; this is that range with some slack.
+LEAD_S = (0.05, 0.55)
+SENTENCE_END = (".", "?", "!", "\u2026")
+
+
+def refine_ranges(video_path, transcript, ranges):
+    """refine_word_times(), then the ranges moved so they are what the same
+    choice would have been with exact times from the start. A time keeps its
+    distance to the word it was chosen for; one near no word stays in its place
+    between its neighbours. Ranges come back unchanged when the transcript was
+    already exact."""
+    if not transcript.get("rough_times"):
+        return ranges
+    import numpy as np
+
+    words = _timed_words(transcript)
+    before = [(w["start"], w["end"]) for w in words]
+    refine_word_times(video_path, transcript, ranges)
+    after = [(w["start"], w["end"]) for w in words]
+    ends_sentence = [str(w.get("word", "")).rstrip(" \"'\u201d\u2019)").endswith(SENTENCE_END) for w in words]
+
+    def follow(t, side):
+        sign = -1 if side else 1  # a start comes before its word, an end after it
+        best = None
+        for i, times in enumerate(before):
+            # The AI is shown times rounded to 0.01 s.
+            lead = round(sign * (round(times[side], 2) - round(t, 2)), 2)
+            if lead and not LEAD_S[0] <= lead <= LEAD_S[1]:
+                continue
+            boundary = i == len(words) - 1 or ends_sentence[i] if side else i == 0 or ends_sentence[i - 1]
+            # Clips are chosen as whole sentences, then on a word, then with an
+            # even lead such as 0.3. Where words touch, a start takes the later.
+            rank = (not boundary, lead != 0, round(lead * 100) % 10 != 0, abs(lead - 0.3), -sign * i)
+            if best is None or rank < best[0]:
+                best = (rank, i)
+        if best:
+            i = best[1]
+            return t + round(after[i][side], 2) - round(before[i][side], 2)
+        old, new = (np.maximum.accumulate([0.0, *(x for w in times for x in w)]) for times in (before, after))
+        if t > old[-1]:  # past the last word nothing moves
+            return t
+        # Read backwards, an end follows the earlier of two words that touch.
+        return -np.interp(-t, -old[::-1], -new[::-1]) if side else np.interp(t, old, new)
+
+    moved = []
+    for start, end in ranges:
+        s, e = max(0.0, round(float(follow(start, 0)), 3)), round(float(follow(end, 1)), 3)
+        moved.append((s, e) if e > s else (start, end))
+    return moved
+
+
+def _read_audio(video_path, start, end):
+    import numpy as np
+
+    cut = subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-ss", str(start), "-t", str(end - start), "-i", video_path,
+         "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if cut.returncode != 0 or not cut.stdout:
+        raise RuntimeError("the audio could not be read")
+    return np.frombuffer(cut.stdout, dtype=np.int16) / np.float32(32768)
+
+
+def copy_word_times(source, target, ranges):
+    """Carry refined word times over to another copy of the same transcript."""
+    if not source.get("rough_times"):
+        return
+    src, dst = _timed_words(source), _timed_words(target)
+    if [w.get("word") for w in src] != [w.get("word") for w in dst]:
+        return
+    for a, b in zip(src, dst):
+        if _near(a, ranges):
+            b["start"], b["end"] = a["start"], a["end"]
+    _untangle(dst)
+
+
+def _untangle(words):
+    """A refined word may now overlap an untouched neighbour: meet halfway."""
+    for a, b in zip(words, words[1:]):
+        if b["start"] < a["end"]:
+            mid = round((a["end"] + b["start"]) / 2, 3)
+            a["end"], b["start"] = max(a["start"], mid), min(b["end"], mid)
 
 
 def _align_word_times(video_path, result):
@@ -1379,21 +1576,22 @@ def _align_word_times(video_path, result):
         print(f"⚠️  Exact word timing skipped: {exc}")
 
 
-def _recover_silence_gaps(video_path, result):
+def _recover_silence_gaps(video_path, result, audio=None):
     """Recover real word gaps from the audio so pause/silence editing works
     regardless of backend. Best-effort: never fail transcription over this.
-    Extracted so the worker path and the inline path share the exact same
-    post-processing."""
+    Returns the silences it used, or None. `audio` is the 16 kHz sound when the
+    caller already has it."""
     if not _silence_gaps_enabled():
         return
     try:
         try:
-            silences, sure, soft = detect_speech_gaps(video_path, with_sure=True)
+            silences, sure, soft = detect_speech_gaps(video_path, with_sure=True, audio=audio)
         except Exception as exc:
             print(f"⚠️  Voice detector unavailable ({exc}); using volume-based silence detection.")
             silences, sure, soft = detect_silences(video_path), (), ()
         if silences or soft:
             _apply_silence_gaps(result["segments"], silences, sure, soft)
             print(f"   \U0001f507 Recovered {len(silences)} silence gap(s) in word timings.")
+            return silences, sure, soft
     except Exception as exc:
         print(f"\u26a0\ufe0f  Silence-gap pass skipped: {exc}")

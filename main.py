@@ -19,7 +19,7 @@ from tqdm import tqdm
 import yt_dlp
 from dotenv import load_dotenv
 import json
-from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, SONIOX_SENTENCE_END, release_models, resolve_backend, transcribe
+from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, SONIOX_SENTENCE_END, refine_ranges, release_models, resolve_backend, transcribe
 from ffmpeg_utils import concat_command, video_codec_args, write_concat_list
 from gemini_models import DEFAULT_GEMINI_MODEL
 import llm
@@ -1818,12 +1818,28 @@ def analyze_framing_range(input_video, start_frame, end_frame, aspect_ratio, out
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-def transcribe_video(video_path, whisper_model="base"):
+def transcribe_video(video_path, whisper_model="base", exact_times=True):
     try:
-        return transcribe(video_path, whisper_model)
+        return transcribe(video_path, whisper_model, exact_times=exact_times)
     finally:
         # The rest of the job is video work: don't hold 1-4 GB of speech
         # models in memory while clips are being tracked and encoded.
+        release_models()
+
+
+def refine_chosen_clips(video_path, transcript, clips):
+    """Line up the words of the chosen clips with the audio, and move each
+    clip's start and end along."""
+    timed = []
+    for clip in clips:
+        try:
+            timed.append((clip, (float(clip['start']), float(clip['end']))))
+        except (KeyError, TypeError, ValueError):
+            pass
+    if transcript.get('rough_times'):
+        moved = refine_ranges(video_path, transcript, [r for _, r in timed])
+        for (clip, _), (start, end) in zip(timed, moved):
+            clip['start'], clip['end'] = start, end
         release_models()
 
 
@@ -3172,7 +3188,10 @@ if __name__ == '__main__':
         transcription_provider, transcription_model = transcription_diagnostic_context(args.whisper_model)
         print(f"🔊 Transcribing audio ({transcription_model}) with {transcription_provider}...")
         try:
-            transcript = transcribe_video(input_video, args.whisper_model)
+            # Clips only need exact word times where a clip is, so those are
+            # worked out after the AI has chosen (refine_chosen_clips).
+            transcript = transcribe_video(input_video, args.whisper_model,
+                                          exact_times=args.mode != 'normal' or args.skip_analysis)
         except Exception as exc:
             report_failure(
                 'transcribe',
@@ -3342,6 +3361,8 @@ if __name__ == '__main__':
         print(f"🔥 Found {len(clips_data['shorts'])} viral clips!")
         if not args.skip_analysis:
             report_stage("analyze", "done")
+
+        refine_chosen_clips(input_video, transcript, clips_data['shorts'])
 
         # Translated clips: translate each chosen moment now, before the slow
         # cutting and reframing, so a translation problem fails fast.
