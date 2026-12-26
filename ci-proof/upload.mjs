@@ -94,7 +94,7 @@ const r = await go(vid, 'copy');
 const s = await settle(r.job);
 const text = JSON.stringify(s);
 console.log('   real video job:', s.status, text.slice(-1500));
-check('job got past loading and read the copied video', r.token && !/ModuleNotFound|No such file|UnicodeEncode/.test(text) && /ranscri/.test(text));
+check('job got past loading and read the copied video', r.token && !/ModuleNotFound|No such file|UnicodeEncode/.test(text) && /ranscri/.test(text) && !/OMP: Error/.test(text));
 if (s.status === 'still running') console.log(a.log().slice(-3000));
 await a.close();
 end();
