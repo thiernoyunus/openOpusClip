@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { scrimPieces } from '../lib/scrimPieces';
 
 const PIECES = 8;
+const MARGIN = 16;
 let openScrims = 0;
 
 // The darkened, blurred page behind a dialog. Its last child is the dialog,
@@ -30,23 +31,25 @@ export default function BlurScrim({ tint, className = '', children, ...props }) 
     const scrim = scrimRef.current;
     const dialog = scrim.lastElementChild;
     const place = () => {
-      const W = scrim.offsetWidth;
-      const H = scrim.offsetHeight;
       const page = scrim.getBoundingClientRect();
       const box = dialog.getBoundingClientRect();
-      const k = W / page.width || 1; // the text size setting zooms the page
-      const pieces = scrimPieces(W, H, {
-        left: (box.left - page.left) * k,
-        top: (box.top - page.top) * k,
-        right: (box.right - page.left) * k,
-        bottom: (box.bottom - page.top) * k,
-      }, parseFloat(getComputedStyle(dialog).borderTopLeftRadius) || 0);
-      pieces.forEach(([left, top, width, height], i) => {
+      // The text size setting zooms the page, so 1px in a style isn't 1px here.
+      const zoom = scrim.currentCSSZoom || page.width / scrim.offsetWidth || 1;
+      const px = (o) => Object.fromEntries(Object.entries(o).map(([key, v]) => [key, `${v / zoom}px`]));
+      const radius = (parseFloat(getComputedStyle(dialog).borderTopLeftRadius) || 0) * zoom;
+      scrimPieces(page.width, page.height, box, radius, window.devicePixelRatio).forEach(([left, top, width, height], i) => {
         const piece = scrim.children[i];
-        const px = (o) => Object.fromEntries(Object.entries(o).map(([key, v]) => [key, `${v}px`]));
         Object.assign(piece.style, px({ left, top, width, height }));
-        // Each piece is a window onto the same full-screen blur, so no seams.
-        Object.assign(piece.firstElementChild.style, px({ left: -left, top: -top, width: W, height: H }));
+        // Blur a margin around the piece too (4px blur reaches 12px), so what
+        // shows is the same as one full-screen blur.
+        const x = Math.max(0, left - MARGIN);
+        const y = Math.max(0, top - MARGIN);
+        Object.assign(piece.firstElementChild.style, px({
+          left: x - left,
+          top: y - top,
+          width: Math.min(page.width, left + width + MARGIN) - x,
+          height: Math.min(page.height, top + height + MARGIN) - y,
+        }));
       });
     };
     place();
@@ -66,12 +69,12 @@ export default function BlurScrim({ tint, className = '', children, ...props }) 
   return (
     <div
       ref={scrimRef}
-      className={`blur-scrim fixed inset-0 flex items-center justify-center ${settled ? '' : `${tint} backdrop-blur-sm`} ${className}`}
+      className={`blur-scrim fixed inset-0 flex items-center justify-center ${tint} ${settled ? '' : 'backdrop-blur-sm'} ${className}`}
       {...props}
     >
       {settled && Array.from({ length: PIECES }, (_, i) => (
         <div key={i} className="absolute -z-10 overflow-hidden pointer-events-none">
-          <div className={`absolute ${tint} backdrop-blur-sm`} />
+          <div className="absolute backdrop-blur-sm" />
         </div>
       ))}
       {children}
