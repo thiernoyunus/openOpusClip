@@ -1827,6 +1827,103 @@ def transcribe_video(video_path, whisper_model="base"):
         release_models()
 
 
+def trim_range(args, duration):
+    """The [start, end) seconds "Don't clip" mode turns into its one clip."""
+    start = max(0.0, float(args.trim_start)) if args.trim_start is not None else 0.0
+    end = min(duration, float(args.trim_end)) if args.trim_end is not None else duration
+    return (start, end) if end > start else (0.0, duration)
+
+
+# Speech written down on each side of a trimmed part: a run-up gives the speech
+# model its context, and the editor's Extend can offer the nearby sentences.
+TRIM_SPEECH_PAD = 60.0
+
+
+def partial_speech_range(args, duration):
+    """Seconds (start, end) to transcribe when only a short trimmed part of a
+    long video is wanted, else None (transcribe everything, as always)."""
+    if not args.skip_analysis or args.mode != 'normal' or duration <= 0:
+        return None
+    if resolve_backend() == 'soniox':
+        return None  # finishing the transcript later would need the user's key
+    start, end = trim_range(args, duration)
+    start, end = max(0.0, start - TRIM_SPEECH_PAD), min(duration, end + TRIM_SPEECH_PAD)
+    return (start, end) if end - start <= duration / 2 else None
+
+
+def _has_times(word):
+    return word.get('start') is not None and word.get('end') is not None
+
+
+def _keep_words(segments, keep):
+    """The segments with only the words `keep` accepts, without the ones left empty."""
+    kept_segments = []
+    for segment in segments:
+        words = segment.get('words') or []
+        if not words and not keep(segment):
+            continue  # text without word times: placed by its own start and end
+        kept = [w for w in words if keep(w)]
+        if len(kept) < len(words):
+            timed = [w for w in kept if _has_times(w)]
+            if not timed:
+                continue
+            segment = {**segment, 'words': kept, 'start': timed[0]['start'], 'end': timed[-1]['end'],
+                       'text': ' '.join(w['word'].strip() for w in kept)}
+        kept_segments.append(segment)
+    return kept_segments
+
+
+def transcribe_part(video_path, whisper_model, start, end, duration):
+    """Transcribe only [start, end) of the video, with times on the whole
+    video's clock. result["partial"] says what was covered and how, so app.py
+    can write down the rest when the user asks for it."""
+    with tempfile.TemporaryDirectory(prefix="openshorts_speech_") as tmp:
+        audio = os.path.join(tmp, "speech.wav")
+        # aresample: silence instead of a shift where the sound starts late.
+        subprocess.run([
+            'ffmpeg', '-v', 'error', '-y', '-ss', str(start), '-t', str(end - start),
+            '-i', video_path, '-vn', '-ac', '1', '-ar', '16000',
+            '-af', 'aresample=async=1:first_pts=0', audio,
+        ], check=True)
+        result = transcribe_video(audio, whisper_model)
+    # The cuts can fall inside a word, so the last second at each cut is dropped.
+    covered_start = start + 1 if start > 0 else 0.0
+    covered_end = end - 1 if end < duration else end
+    for segment in result.get('segments', []):
+        for item in (segment, *segment.get('words', [])):
+            for key in ('start', 'end'):
+                if item.get(key) is not None:
+                    item[key] += start
+    result['segments'] = _keep_words(result.get('segments', []), lambda w: not _has_times(w)
+                                     or (w['start'] >= covered_start and w['end'] <= covered_end))
+    result['partial'] = {
+        'start': covered_start, 'end': covered_end,
+        'whisper_model': whisper_model, 'backend': os.getenv('WHISPER_BACKEND'),
+    }
+    return result
+
+
+def complete_transcript(video_path, transcript):
+    """The whole video's transcript, given one from transcribe_part. The part
+    already written down keeps its exact words: finished clips show them as
+    captions, and those must not change when the rest is added."""
+    partial = transcript['partial']
+    full = transcribe_video(video_path, partial['whisper_model'])
+    known = _timed_words(transcript)
+    if not known:
+        return full
+    # The 0.2 s and the middle of each word keep a word at the seam from being
+    # lost or doubled when the two runs time it slightly differently.
+    first, last = known[0]['start'], known[-1]['end']
+    before = _keep_words(full['segments'], lambda w: _has_times(w)
+                         and w['start'] < partial['start'] + 0.2 and (w['start'] + w['end']) / 2 < first)
+    after = _keep_words(full['segments'], lambda w: _has_times(w)
+                        and w['end'] > partial['end'] - 0.2 and (w['start'] + w['end']) / 2 > last)
+    full['segments'] = before + transcript['segments'] + after
+    full['text'] = ' '.join(s['text'].strip() for s in full['segments'])
+    return full
+
+
 def transcription_diagnostic_context(whisper_model):
     """Return the selected speech provider and model without loading the model."""
     try:
@@ -3100,7 +3197,19 @@ if __name__ == '__main__':
     parser.add_argument('--analyze-end', type=int, default=None, help="Analysis-only mode: end frame (exclusive) of the window.")
     parser.add_argument('--analysis-out', type=str, default=None, help="Analysis-only mode: write framing decisions (segments + faceTracks) for the window to this JSON file and exit.")
 
+    parser.add_argument('--complete-transcript', type=str, default=None, help="Transcript-only mode: add the rest of the video to the partial transcript in this JSON file and exit (requires -i).")
+
     args = parser.parse_args()
+
+    if args.complete_transcript is not None:
+        if not args.input:
+            parser.error("--complete-transcript requires -i/--input")
+        with open(args.complete_transcript) as f:
+            saved_transcript = json.load(f)
+        saved_transcript = complete_transcript(args.input, saved_transcript)
+        with open(args.complete_transcript, 'w') as f:
+            json.dump(saved_transcript, f)
+        sys.exit(0)
 
     if args.analysis_out is not None:
         if not args.input or args.analyze_start is None or args.analyze_end is None:
@@ -3155,6 +3264,13 @@ if __name__ == '__main__':
             input_owned=source_owned,
         )
 
+    # Get duration (guard against a corrupt/unreadable video reporting fps 0)
+    cap = cv2.VideoCapture(input_video)
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    duration = frame_count / fps if fps > 0 else 0.0
+    cap.release()
+
     # 2. Transcribe (captions need word-level timestamps in BOTH modes).
     #    "More clips" mode instead reuses a completed job's SAVED transcript:
     #    it re-runs viral detection on the same original.mp4, so transcribing
@@ -3172,7 +3288,18 @@ if __name__ == '__main__':
         transcription_provider, transcription_model = transcription_diagnostic_context(args.whisper_model)
         print(f"🔊 Transcribing audio ({transcription_model}) with {transcription_provider}...")
         try:
-            transcript = transcribe_video(input_video, args.whisper_model)
+            part = partial_speech_range(args, duration)
+            if part:
+                print(f"✂️  Only the trimmed part is needed: transcribing {part[0]:.0f}s-{part[1]:.0f}s of {duration:.0f}s.")
+                try:
+                    transcript = transcribe_part(input_video, args.whisper_model, *part, duration)
+                except Exception as exc:
+                    if hasattr(exc, 'failure_code'):
+                        raise  # no speech model: the whole video would fail the same way
+                    print(f"⚠️  Could not transcribe only the trimmed part ({exc}); transcribing the whole video.")
+                    part = None
+            if not part:
+                transcript = transcribe_video(input_video, args.whisper_model)
         except Exception as exc:
             report_failure(
                 'transcribe',
@@ -3193,13 +3320,6 @@ if __name__ == '__main__':
             write_resume_checkpoint(output_dir, transcript=RESUME_TRANSCRIPT_FILE)
         except OSError as e:
             print(f"⚠️  Could not save transcript for retry: {e}")
-
-    # Get duration (guard against a corrupt/unreadable video reporting fps 0)
-    cap = cv2.VideoCapture(input_video)
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    duration = frame_count / fps if fps > 0 else 0.0
-    cap.release()
 
     # Translate mode: the whole video, translated subtitles, no clipping.
     if args.mode == 'translate':
@@ -3274,10 +3394,7 @@ if __name__ == '__main__':
         print(f"🧭 More-clips mode: excluding {len(exclude_ranges)} already-used range(s).")
 
     if args.skip_analysis:
-        seg_start = max(0.0, float(args.trim_start)) if args.trim_start is not None else 0.0
-        seg_end = min(duration, float(args.trim_end)) if args.trim_end is not None else duration
-        if seg_end <= seg_start:
-            seg_start, seg_end = 0.0, duration
+        seg_start, seg_end = trim_range(args, duration)
         print(f"⏩ Don't-clip mode: processing {seg_start:.1f}s–{seg_end:.1f}s as a single clip.")
         clips_data = {'shorts': [{
             'start': seg_start,

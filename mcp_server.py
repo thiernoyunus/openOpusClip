@@ -178,11 +178,15 @@ def get_transcript(job_id: str, word_timings: bool = False) -> str:
     """Get the full transcript for a processed video, with start/end seconds per segment.
 
     Set word_timings=True only if you need the time of every single word (about 10x longer).
+    If "partial" is in the reply, only those seconds of the video are written down so far. The
+    rest is being written down now (minutes for a long video): call this again to get all of it.
     """
     with _client(timeout=10) as c:
         r = c.get(_url(f"/api/source-transcript/{job_id}"))
         try:
             data = r.json()
+            if data.get("partial"):
+                c.post(_url(f"/api/source-transcript/{job_id}/complete"))
             if not word_timings:
                 for segment in data.get("segments") or []:
                     segment["text"] = " ".join(w["text"] for w in segment.pop("words"))
