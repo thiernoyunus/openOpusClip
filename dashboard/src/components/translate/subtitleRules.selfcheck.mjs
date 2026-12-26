@@ -1,6 +1,6 @@
 /**
  * Assert-based self-check for the Translate editor's subtitle edits.
- * Run: `node src/components/translate/subtitleRules.selfcheck.mjs` (from dashboard/).
+ * Run: `npm run test:subtitles` (from dashboard/).
  */
 import assert from 'node:assert';
 import { findPattern, issues, mergeCues, replaceText } from './subtitleRules.js';
