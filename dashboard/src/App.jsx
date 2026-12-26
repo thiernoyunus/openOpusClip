@@ -1,4 +1,4 @@
-import { startProcessing, startFailureLogs } from './lib/startProcessing';
+import { startFailureLogs } from './lib/startProcessing';
 import { useState, useEffect, useRef } from 'react';
 import { Scissors, Youtube, Instagram, Check, Settings, ArrowLeft, X, Terminal, Shield, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, Trash2, Film, Captions, Compass, Languages } from 'lucide-react';
 import KeyInput from './components/KeyInput';
@@ -12,11 +12,12 @@ import TranslatePage from './TranslatePage';
 import ProcessingModal from './components/ProcessingModal';
 import YouTubeAccess from './components/YouTubeAccess';
 import EditorView from './components/editor/EditorView';
-import { getProjects, addProject, updateProject, deleteProject, MISSING_FOLDER_PROMPT, phaseFromLogs, titleFromPayload, thumbFromPayload, coverFromString, fetchVideoTitle, captureVideoFrame, isToolProject, progressFromLogs, repairDarkThumbnails, formatJobDuration } from './lib/projectHistory';
+import { getProjects, addProject, updateProject, deleteProject, MISSING_FOLDER_PROMPT, phaseFromLogs, titleFromPayload, thumbFromPayload, coverFromString, fillProjectDetails, isToolProject, progressFromLogs, repairDarkThumbnails, formatJobDuration } from './lib/projectHistory';
 import ProjectThumb from './components/ProjectThumb';
 import { getClipList, setClipList, addToClipList } from './lib/clipState';
 import { GEMINI_MODEL_STORAGE_KEY, getStoredGeminiModel } from './lib/geminiModels';
 import { readSecret, saveSecret } from './lib/secretBox';
+import { submitJob } from './lib/submitJob';
 import { AI_SETTINGS_EVENT, aiHeaders, getAiProvider, hasAiKey, listProviders } from './lib/aiSettings';
 import { readErrorMessage } from './lib/readErrorMessage';
 import { getApiUrl } from './config';
@@ -464,9 +465,7 @@ function App() {
     getProjects().forEach((p) => {
       const looksLikeUrl = /youtu\.?be|\/watch|\/shorts\//.test(p.title || '') || p.src;
       if (!looksLikeUrl) return;
-      fetchVideoTitle({ type: 'url', payload: p.src || p.title }).then((t) => {
-        if (t && t !== p.title) setProjects(updateProject(p.id, { title: t }));
-      });
+      fillProjectDetails(p.id, { type: 'url', payload: p.src || p.title }, setProjects);
     });
   }, []);
 
@@ -711,13 +710,6 @@ function App() {
   };
 
   const startProcessJob = async (data, { makeActive = true } = {}) => {
-    let body;
-    const headers = aiHeaders();
-    // Soniox is bring-your-own key: only sent when that engine is selected.
-    if (data.transcriptionEngine === 'soniox' && sonioxKey) {
-      headers['X-Soniox-Key'] = sonioxKey;
-    }
-
     // Optional clip controls (omit when unset so the backend keeps its defaults).
     const clip = {};
     if (data.minClipLength != null) clip.min_clip_length = data.minClipLength;
@@ -732,25 +724,12 @@ function App() {
       clip.target_language = data.targetLanguage || 'English';
     }
 
-    if (data.type === 'url') {
-      headers['Content-Type'] = 'application/json';
-      body = JSON.stringify({ url: data.payload, acknowledged: !!data.acknowledged, whisper_model: data.whisperModel, transcription_engine: data.transcriptionEngine, ...clip });
-    } else {
-      const formData = new FormData();
-      formData.append('file', data.payload);
-      formData.append('acknowledged', data.acknowledged ? 'true' : 'false');
-      formData.append('whisper_model', data.whisperModel);
-      formData.append('transcription_engine', data.transcriptionEngine || 'whisper');
-      Object.entries(clip).forEach(([k, v]) => formData.append(k, String(v)));
-      body = formData;
-    }
-
-    const resData = await startProcessing(getApiUrl('/api/process'), {
-      method: 'POST',
-      headers,
-      body
-    });
-    const newId = resData.job_id;
+    const newId = await submitJob(data, {
+      acknowledged: !!data.acknowledged,
+      whisper_model: data.whisperModel,
+      transcription_engine: data.transcriptionEngine || 'whisper',
+      ...clip,
+    }, sonioxKey);
     processingOperations.current.set(newId, { type: 'initial', run: newId });
     track('process_queued', {
       source_category: data.type === 'url' ? 'remote_video' : 'local_file',
@@ -776,11 +755,7 @@ function App() {
       setProcessingMedia(data);
     }
 
-    // Enrich asynchronously: real video title + (for files) a cover frame.
-    fetchVideoTitle(data).then((t) => { if (t) setProjects(updateProject(newId, { title: t })); });
-    if (data.type === 'file') {
-      captureVideoFrame(data.payload).then((th) => { if (th) setProjects(updateProject(newId, { thumb: th })); });
-    }
+    fillProjectDetails(newId, data, setProjects);
 
     return newId;
   };
@@ -829,10 +804,11 @@ function App() {
     }
   };
 
+  // Returns the videos (links or files) that were queued.
   const handleProcess = async (data) => {
     if (!aiReady) {
       setShowKeyModal(true);
-      return;
+      return [];
     }
     setYoutubeAuthRequired(false);
     setRetryFrom(null);
@@ -851,45 +827,37 @@ function App() {
     // Quick-tool jobs (captions / editor) skip the results grid and drop the
     // user straight into the editor when they finish. Remember the active job id.
     setQuickToolJobId(null);
-    try {
-      let activeJobId = null;
-      if (data.type === 'files') {
-        const fileJobs = data.payload.map((file) => ({
-          type: 'file',
-          payload: file,
-          acknowledged: data.acknowledged,
-          whisperModel: data.whisperModel,
-          transcriptionEngine: data.transcriptionEngine,
-          minClipLength: data.minClipLength,
-          maxClipLength: data.maxClipLength,
-          momentPrompt: data.momentPrompt,
-          skipAnalysis: data.skipAnalysis,
-          trimStart: data.trimStart,
-          trimEnd: data.trimEnd,
-          aspectRatio: data.aspectRatio,
-        }));
-        for (let i = 0; i < fileJobs.length; i++) {
-          const id = await startProcessJob(fileJobs[i], { makeActive: i === 0 });
-          if (i === 0) activeJobId = id;
-        }
-        setLogs([`Queued ${fileJobs.length} videos. They will process in parallel up to the server limit.`]);
-      } else {
-        activeJobId = await startProcessJob(data, { makeActive: true });
+    const sources = data.type === 'files' ? data.payload.map((file) => ({ ...data, type: 'file', payload: file })) : [data];
+    const queued = [];
+    const failures = [];
+    let activeJobId = null;
+    for (const source of sources) {
+      try {
+        const id = await startProcessJob(source, { makeActive: !activeJobId });
+        activeJobId ??= id;
+        queued.push(source.payload);
+      } catch (error) {
+        track('process_failed', {
+          failure_category: 'queueing',
+          failure_stage: 'queueing',
+          failure_code: 'queueing_error',
+        });
+        captureError(error, { area: 'process_start' });
+        failures.push({ name: source.payload.name, error });
       }
-      if (data.tool && activeJobId) setQuickToolJobId(activeJobId);
-      setShowProcessingModal(true);
-      return true;
-    } catch (e) {
-      setStatus('error');
-      track('process_failed', {
-        failure_category: 'queueing',
-        failure_stage: 'queueing',
-        failure_code: 'queueing_error',
-      });
-      captureError(e, { area: 'process_start' });
-      setLogs(startFailureLogs(e));
-      return false;
     }
+    if (!activeJobId) {
+      setStatus('error');
+      setLogs(startFailureLogs(failures[0].error));
+      return queued;
+    }
+    if (data.type === 'files') setLogs([`Queued ${queued.length} videos. They will process in parallel up to the server limit.`]);
+    if (data.tool) setQuickToolJobId(activeJobId);
+    setShowProcessingModal(true);
+    if (failures.length > 0) {
+      alert(`Not started: ${failures.map((f) => `${f.name} (${f.error.message})`).join(', ')}. These files are still selected, so you can try them again.`);
+    }
+    return queued;
   };
 
   // Rerun a failed job from where it stopped, with the AI key/model currently
@@ -1461,7 +1429,7 @@ function App() {
           {/* View: Podcast Trailer */}
           {activeTab === 'trailer' && (
             <div className="h-full overflow-y-auto custom-scrollbar p-6 md:p-10 animate-[fadeIn_0.3s_ease-out]">
-              <TrailerPage geminiModel={geminiModel} onGoToSettings={() => setActiveTab('settings')} />
+              <TrailerPage onGoToSettings={() => setActiveTab('settings')} />
             </div>
           )}
 
@@ -1719,11 +1687,9 @@ function App() {
 
       {showProcessingModal && (
         <ProcessingModal
-          open={showProcessingModal}
           onClose={() => setShowProcessingModal(false)}
           logs={logs}
           status={status}
-          phase={phaseFromLogs(logs)}
           duration={activeDuration}
           youtubeAuthRequired={youtubeAuthRequired}
           canRetryYouTube={processingMedia?.type === 'url'}

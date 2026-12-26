@@ -268,7 +268,7 @@ export function thumbFromPayload(data) {
 
 // Resolve the real video title. YouTube oEmbed needs no API key and is
 // CORS-enabled; falls back to null so callers keep their fallback title.
-export async function fetchVideoTitle(data) {
+async function fetchVideoTitle(data) {
   if (!data || data.type === 'file') return null;
   const url = String(data.payload || '');
   if (!youtubeId(url)) return null;
@@ -282,6 +282,21 @@ export async function fetchVideoTitle(data) {
     // CORS / offline / non-embeddable — keep fallback
   }
   return null;
+}
+
+// Fill in a new card once it can be read: the real video title and, for an
+// uploaded file, a cover frame. `onChange` gets the updated project list.
+export function fillProjectDetails(id, source, onChange) {
+  fetchVideoTitle(source).then((title) => {
+    const project = getProjects().find((p) => p.id === id);
+    if (!title || !project) return;
+    // The prefix is what marks trailers made before `kind` existed.
+    const full = isTrailerProject(project) ? `Trailer · ${title}` : title;
+    if (full !== project.title) onChange(updateProject(id, { title: full }));
+  });
+  if (source.type === 'file') {
+    captureVideoFrame(source.payload).then((thumb) => { if (thumb) onChange(updateProject(id, { thumb })); });
+  }
 }
 
 // Average brightness (0-255) and contrast of what's drawn on `canvas`,
@@ -314,7 +329,7 @@ const GOOD_STD = 30;
 // server) and return a small JPEG dataURL. Tries a few points through the
 // video and keeps the first bright, detailed one, else the brightest, so
 // uploads don't end up with a black thumbnail from a fade-in.
-export function captureVideoFrame(fileOrUrl) {
+function captureVideoFrame(fileOrUrl) {
   return new Promise((resolve) => {
     let finished = false;
     let objectUrl = null;

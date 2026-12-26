@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown, Sparkles } from 'lucide-react';
-import { TRANSCRIPTION_GROUPS, findTranscriptionOption } from '../lib/transcriptionModels';
+import { TRANSCRIPTION_GROUPS, findTranscriptionOption, parseTranscriptionValue, transcriptionValue } from '../lib/transcriptionModels';
 
 // How many languages a long list shows before "Show all".
 const LANGUAGE_PREVIEW = 14;
@@ -88,7 +88,9 @@ function LanguageList({ languages }) {
 
 // Classy replacement for the old native <select>: one row per model, grouped
 // by family, with every supported language visible.
-export default function TranscriptionPicker({ value, onChange }) {
+// `onChange` gets the new { engine, whisperModel }.
+export default function TranscriptionPicker({ engine, whisperModel, hasSonioxKey, onChange }) {
+    const value = transcriptionValue(engine, whisperModel);
     const [open, setOpen] = useState(false);
     const [active, setActive] = useState(value);
     const buttonRef = useRef(null);
@@ -122,7 +124,7 @@ export default function TranscriptionPicker({ value, onChange }) {
     }, [open, active]);
 
     const choose = (v) => {
-        onChange(v);
+        onChange(parseTranscriptionValue(v, whisperModel));
         setOpen(false);
         buttonRef.current?.focus();
     };
@@ -250,6 +252,12 @@ export default function TranscriptionPicker({ value, onChange }) {
                     ))}
                 </div>,
                 document.body,
+            )}
+
+            {engine === 'soniox' && !hasSonioxKey && (
+                <span className="block text-[11px] text-amber-400/90 mt-2">
+                    Add your Soniox API key in Settings to use this engine.
+                </span>
             )}
         </>
     );
