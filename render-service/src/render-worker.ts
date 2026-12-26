@@ -9,7 +9,8 @@ import {
   type X264Preset,
 } from "@remotion/renderer";
 import { getBundleLocation } from "./bundle.js";
-import { ensureSourceProxy } from "./source-proxy.js";
+import { ensureSourceProxy, localSourcePath } from "./source-proxy.js";
+import { fastExport, whyNotFast } from "./fast-export.js";
 import { makeSliceDir, pickSliceFrames } from "./slicing.js";
 
 // Shared with the backend: job folders are read from and exports written here.
@@ -44,6 +45,14 @@ const RENDER_CONCURRENCY: number = (() => {
 // still shaving encode time. Bump to "veryfast"/"ultrafast" via env if needed.
 const RENDER_X264_PRESET = (process.env.RENDER_X264_PRESET ||
   "faster") as X264Preset;
+
+// Encoder settings of the fast export. Its frames never go through JPEG, so this
+// lighter preset still ends up at least as close to the clean picture as the
+// normal export does, in about half the time (compared by SSIM and PSNR on
+// several clips). An explicit RENDER_X264_PRESET is honored here too.
+const FAST_ENCODER_ARGS = process.env.RENDER_X264_PRESET
+  ? ["-preset", RENDER_X264_PRESET, "-crf", "22"]
+  : ["-preset", "veryfast", "-x264-params", "subme=1", "-crf", "20"];
 
 // JPEG quality for frame capture (1-100). 80 is visually lossless for h264
 // output, which recompresses anyway. Tunable via RENDER_JPEG_QUALITY.
@@ -123,6 +132,46 @@ export type RenderProps = {
 };
 
 /**
+ * Exports without screenshotting every frame (see fast-export.ts). False = this
+ * clip can't be done that way, or it went wrong: use the normal export.
+ */
+async function tryFastExport(
+  renderId: string,
+  props: RenderProps,
+  serveUrl: string,
+  outputLocation: string,
+  setProgress: (percent: number) => void
+): Promise<boolean> {
+  try {
+    const source = props.sourceVideoUrl && localSourcePath(props.sourceVideoUrl, OUTPUT_DIR);
+    const reason = whyNotFast(props) ?? (source ? null : "source is not a local file");
+    if (reason || !source) {
+      console.log(`[render-worker] ${renderId} normal export: ${reason}`);
+      return false;
+    }
+    await fastExport({
+      props,
+      sourcePath: source,
+      serveUrl,
+      outputLocation,
+      browserExecutable: RENDER_BROWSER_EXECUTABLE,
+      gl: RENDER_GL,
+      slices: process.env.RENDER_CONCURRENCY
+        ? Math.min(RENDER_BROWSERS, RENDER_CONCURRENCY)
+        : RENDER_BROWSERS,
+      encoderArgs: FAST_ENCODER_ARGS,
+      onProgress: (fraction) => setProgress(Math.min(99, Math.floor(fraction * 100))),
+    });
+    console.log(`[render-worker] Render ${renderId} completed: ${outputLocation}`);
+    return true;
+  } catch (err) {
+    console.warn(`[render-worker] ${renderId} fast export not possible, using the normal one:`, err);
+    setProgress(0);
+    return false;
+  }
+}
+
+/**
  * Executes a Remotion render in the background. Writes progress and the final
  * status to `job`; never throws.
  */
@@ -138,6 +187,21 @@ export async function executeRender(job: RenderJob, props: RenderProps): Promise
     );
 
     const bundleLocation = getBundleLocation();
+
+    const jobOutputDir = path.join(OUTPUT_DIR, jobId);
+    fs.mkdirSync(jobOutputDir, { recursive: true });
+
+    const timestamp = Date.now();
+    const outputFileName = `remotion_${clipIndex}_${timestamp}.mp4`;
+    const outputLocation = path.join(jobOutputDir, outputFileName);
+
+    const fast = await tryFastExport(renderId, props, bundleLocation, outputLocation, (p) => (job.progress = p));
+    if (fast) {
+      job.status = "done";
+      job.progress = 100;
+      job.outputUrl = outputLocation;
+      return;
+    }
 
     // Swap in a right-sized copy of the source when the export can't use all
     // its pixels anyway (see source-proxy.ts). No-op when it already fits.
@@ -159,13 +223,6 @@ export async function executeRender(job: RenderJob, props: RenderProps): Promise
       inputProps: renderProps,
       browserExecutable: RENDER_BROWSER_EXECUTABLE,
     });
-
-    const jobOutputDir = path.join(OUTPUT_DIR, jobId);
-    fs.mkdirSync(jobOutputDir, { recursive: true });
-
-    const timestamp = Date.now();
-    const outputFileName = `remotion_${clipIndex}_${timestamp}.mp4`;
-    const outputLocation = path.join(jobOutputDir, outputFileName);
 
     const total = composition.durationInFrames;
     const browsers = Math.max(

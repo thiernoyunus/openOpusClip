@@ -10,6 +10,7 @@ import threading
 import json
 import shutil
 import glob
+import hmac
 import re
 import signal
 import time
@@ -24,12 +25,11 @@ from contextlib import asynccontextmanager
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 
 import httpx
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, Header, BackgroundTasks
+from fastapi import FastAPI, UploadFile, File, Form, Body, HTTPException, Request, Header, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from s3_uploader import upload_job_artifacts, delete_job_files, upload_job_file
 from ffmpeg_utils import ffprobe_json
 from transcription import WHISPER_ALIASES, WHISPER_MODELS
 import llm
@@ -64,6 +64,10 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 JOB_POLL_SECONDS = 2.0  # how often run_job checks on a running job
 MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "1"))
 MAX_FILE_SIZE_MB = 2048  # 2GB limit
+# Set by the desktop app at every launch; empty (= no path hand-over) elsewhere.
+# Popped so the job processes we start don't inherit it.
+LOCAL_FILE_SECRET = os.environ.pop("OPENSHORTS_LOCAL_FILE_SECRET", "")
+local_files: Dict[str, str] = {}  # one-time token -> our copy in UPLOAD_DIR
 # Output projects are kept until the user deletes them by default. Set
 # JOB_RETENTION_SECONDS > 0 to auto-purge finished projects older than that many
 # seconds (0 / unset = permanent). Raw uploads are transient inputs and still get
@@ -793,10 +797,6 @@ async def run_job(job_id, job_data):
             jobs[job_id]['duration_seconds'] = jobs[job_id]['completed_at'] - jobs[job_id].get('started_at', jobs[job_id]['completed_at'])
             jobs[job_id]['logs'].append(f"Process finished successfully in {jobs[job_id]['duration_seconds']:.1f}s.")
             
-            # Start S3 upload in background (silent, non-blocking)
-            loop = asyncio.get_event_loop()
-            loop.run_in_executor(None, upload_job_artifacts, output_dir, job_id)
-            
             # Translate jobs write subtitles.json instead of clip metadata.
             if os.path.isfile(os.path.join(output_dir, translate_mod.SUBTITLES_FILE)):
                 jobs[job_id]['result'] = {'translation': True}
@@ -1007,6 +1007,13 @@ class _ProcessRoute(APIRoute):
         handle = super().get_route_handler()
 
         async def process(request):
+            # FastAPI saves the whole upload before calling the endpoint, so
+            # refuse here what the headers alone can rule out (no key, too large).
+            _request_ai(request)
+            length = request.headers.get("content-length", "")
+            # 1 MB of slack for the other form fields around the file.
+            if length.isdigit() and int(length) > (MAX_FILE_SIZE_MB + 1) * 1024**2:
+                raise HTTPException(413, f"File too large. Max size {MAX_FILE_SIZE_MB}MB")
             try:
                 return await handle(request)
             except Exception as exc:
@@ -1043,6 +1050,7 @@ async def _save_upload(file, path):
 async def process_endpoint(
     request: Request,
     file: Optional[UploadFile] = File(None),
+    local_file: Optional[str] = Form(None),
     url: Optional[str] = Form(None),
     acknowledged: Optional[str] = Form(None),
     whisper_model: Optional[str] = Form("base"),
@@ -1131,7 +1139,7 @@ async def process_endpoint(
         # junk/legacy value can't make the job exit before the engine runs.
         whisper_model = "base"
 
-    if not url and not file:
+    if not url and not file and not local_file:
         raise HTTPException(status_code=400, detail="Must provide URL or File")
 
     if not ack_flag:
@@ -1140,12 +1148,20 @@ async def process_endpoint(
     if url and DISABLE_YOUTUBE_URL:
         raise HTTPException(status_code=403, detail="YouTube URL ingest is disabled on this deployment. Please upload a file you own.")
 
+    local_path = None
+    if local_file and not url:
+        local_path = local_files.pop(local_file, None)
+        if not local_path or not os.path.isfile(local_path):
+            # The dashboard answers a 410 by uploading the file normally.
+            raise HTTPException(status_code=410, detail="The file is no longer available. Please add it again.")
+
     client_ip = request.client.host if request.client else "unknown"
     fwd = request.headers.get("x-forwarded-for")
     if fwd:
         client_ip = fwd.split(",")[0].strip()
 
-    job_id = str(uuid.uuid4())
+    # A handed-over file is already named after its token, so the job takes it as its id.
+    job_id = local_file if local_path else str(uuid.uuid4())
     job_output_dir = os.path.join(OUTPUT_DIR, job_id)
     cmd = [sys.executable, "-u", "main.py"]
     env = _job_env(ai, transcription_engine, soniox_key)
@@ -1154,6 +1170,9 @@ async def process_endpoint(
     os.mkdir(job_output_dir)
     if url:
         cmd.extend(["-u", url])
+    elif local_path:
+        input_path = local_path
+        cmd.extend(["-i", input_path])
     else:
         input_path = os.path.join(UPLOAD_DIR, f"{job_id}_{os.path.basename(file.filename or 'video')}")
         try:
@@ -1230,6 +1249,53 @@ async def process_endpoint(
     return {"job_id": job_id, "status": "queued"}
 
 app.router.add_api_route("/api/process", process_endpoint, methods=["POST"], route_class_override=_ProcessRoute)
+
+
+def _copy_local_file(src: str, dest: str) -> None:
+    """Copy a user's file, instantly where the disk supports it.
+
+    Never a hard link: original.mp4 stays in the project for good, so it would
+    change or break whenever the user saved over their own file.
+    """
+    if sys.platform == "darwin":
+        # -c clones on APFS (no data copied). It can refuse a file on another
+        # drive, which then gets a normal copy.
+        if subprocess.run(["/bin/cp", "-c", src, dest], capture_output=True).returncode:
+            shutil.copyfile(src, dest)
+        os.chflags(dest, 0)  # a Finder-locked source must not make our copy undeletable
+        os.utime(dest)  # the upload sweep goes by age, and a clone keeps the old date
+    else:
+        shutil.copyfile(src, dest)
+
+
+@app.post("/api/local-file")
+def hand_over_local_file(request: Request, path: str = Body(..., embed=True)):
+    """Desktop app only: take a picked video by path instead of uploading it.
+
+    Reading a path off the wire is only safe from our own Electron process, so
+    this needs the secret it generated at launch (never given to the page).
+    Without that secret (Docker, browser) the endpoint is off. The reply is a
+    one-time token for /api/process, not the path.
+    """
+    if not LOCAL_FILE_SECRET:
+        raise HTTPException(status_code=404)
+    sent = request.headers.get("X-Local-File-Secret", "")
+    if not hmac.compare_digest(sent.encode(), LOCAL_FILE_SECRET.encode()):
+        raise HTTPException(status_code=403)
+    token = str(uuid.uuid4())
+    dest = os.path.join(UPLOAD_DIR, f"{token}_{os.path.basename(path)}")
+    try:
+        if not os.path.isabs(path) or not os.path.isfile(path):
+            raise HTTPException(status_code=400, detail="Not a file")
+        if os.path.getsize(path) > MAX_FILE_SIZE_MB * 1024 * 1024:
+            raise HTTPException(status_code=413, detail=f"File too large. Max size {MAX_FILE_SIZE_MB}MB")
+        _copy_local_file(path, dest)
+    except (OSError, ValueError) as e:
+        if os.path.exists(dest):
+            os.remove(dest)
+        raise HTTPException(status_code=400, detail=f"Could not copy the file ({type(e).__name__})")
+    local_files[token] = dest
+    return {"token": token}
 
 
 @app.get("/api/status/all")
@@ -1415,8 +1481,8 @@ def _clip_file_names(output_dir: str, base_name: str, clip_number: int, clip: di
 
 @app.delete("/api/jobs/{job_id}/clips/{clip_index}")
 async def delete_clip(job_id: str, clip_index: int):
-    """Permanently delete ONE clip: its files on disk, its backup copies in S3,
-    and its entry in the project.
+    """Permanently delete ONE clip: its files on disk and its entry
+    in the project.
 
     The clip's SLOT is kept (as a tombstone) instead of closing the gap: the
     posting service, the editor and the browser all refer to a clip by its
@@ -1437,8 +1503,7 @@ async def delete_clip(job_id: str, clip_index: int):
 
     clip = clips[clip_index] or {}
     if clip.get("deleted"):
-        return {"success": True, "already_deleted": True, "removed_files": 0,
-                "s3_deleted": 0, "s3_failed": 0}
+        return {"success": True, "already_deleted": True, "removed_files": 0}
 
     if clip.get("pending"):
         raise HTTPException(status_code=409, detail="This clip isn't ready yet.")
@@ -1476,19 +1541,7 @@ async def delete_clip(job_id: str, clip_index: int):
     clips[clip_index] = {"deleted": True}
     _persist_result(job_id)
 
-    # 4. Backup copies. Deleting means deleting everywhere, so a failure here
-    #    is reported rather than swallowed — the caller tells the user. The
-    #    project's metadata is backed up too, so push the tombstoned version up
-    #    as well — otherwise the backup still lists a clip that is gone.
-    s3_deleted, s3_failed = await asyncio.to_thread(delete_job_files, job_id, names)
-    # upload_job_file is a no-op when no bucket is configured.
-    for path in filter(None, [meta_path,
-                              os.path.join(output_dir, "result.json")]):
-        if os.path.isfile(path):
-            await asyncio.to_thread(upload_job_file, job_id, path)
-
-    return {"success": True, "removed_files": removed,
-            "s3_deleted": s3_deleted, "s3_failed": s3_failed}
+    return {"success": True, "removed_files": removed}
 
 
 # --- Generate more clips (post-hoc, on a COMPLETED job) ---------------------
@@ -1670,14 +1723,6 @@ def _more_clips_worker(job_id: str, ai: "llm.LLMSettings"):
 
         added = _merge_more_clips(job_id, output_dir, meta_path, scratch_dir)
         _log(f"Added {added} new clip(s)." if added else "No new clips were added.")
-        if added:
-            # Back up the appended clips + rewritten metadata, same as run_job's
-            # completion path — otherwise the bucket keeps stale metadata that
-            # omits the new clips. Fire-and-forget (no-ops when S3 is unset) so
-            # the user sees results without waiting on the upload.
-            threading.Thread(
-                target=upload_job_artifacts, args=(output_dir, job_id), daemon=True
-            ).start()
     except Exception as e:
         # The original metadata/result is untouched on any failure (merge is
         # all-or-nothing and raises before rewriting metadata).

@@ -24,10 +24,12 @@ const path = require('path');
 const fs = require('fs');
 const http = require('http');
 const { spawn } = require('child_process');
+const crypto = require('crypto');
 const { autoUpdater } = require('electron-updater');
 const { createTelemetry } = require('./telemetry');
 const { categorizeUpdaterError } = require('./updater-categories');
 const youtubeAuth = require('./youtube-auth');
+const { pythonCacheEnv, removeOldPythonCaches, clearPythonCache } = require('./python-cache');
 
 const ROOT = path.resolve(__dirname, '..');
 const BACKEND_URL = 'http://127.0.0.1:8000';
@@ -64,6 +66,23 @@ const telemetry = createTelemetry({
 });
 
 ipcMain.handle('open-opus-telemetry:get-context', () => telemetry.getContext());
+
+// Lets the backend tell this process apart from a web page when it is asked to
+// read a file by path. New every launch, shared only through the backend's env.
+const LOCAL_FILE_SECRET = crypto.randomBytes(32).toString('hex');
+
+ipcMain.handle('open-opus-files:hand-over', async (_event, filePath) => {
+  try {
+    const res = await fetch(BACKEND_URL + '/api/local-file', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Local-File-Secret': LOCAL_FILE_SECRET },
+      body: JSON.stringify({ path: filePath }),
+    });
+    return res.ok ? (await res.json()).token : null;
+  } catch {
+    return null; // the page uploads the file normally
+  }
+});
 
 ipcMain.handle('open-opus-youtube:get-status', () => ({
   signedIn: youtubeAuth.isSignedIn(DATA),
@@ -281,9 +300,6 @@ function buildDevPlan() {
       args: ['-m', 'uvicorn', 'app:app', '--host', '127.0.0.1', '--port', '8000'],
       cwd: ROOT,
       env: Object.assign({}, process.env, {
-        // Windows pipes default to the system code page, where an emoji in a log
-        // line stops the backend.
-        PYTHONUTF8: '1',
         OPENSHORTS_OUTPUT_DIR: outputDir,
         OPENSHORTS_UPLOAD_DIR: uploadsDir,
         YOUTUBE_COOKIES_FILE: youtubeAuth.cookieFilePath(DATA),
@@ -379,9 +395,8 @@ function buildPackagedPlan() {
         // inherited PATH.
         PATH: packagedPath,
         // The app bundle is signed and must stay byte-for-byte unchanged after
-        // installation. Python may read the bundled bytecode cache, but must
-        // never rewrite it inside Contents/Resources.
-        PYTHONDONTWRITEBYTECODE: '1',
+        // installation, so Python saves its compiled files in DATA instead.
+        ...pythonCacheEnv({ userData: DATA, version: app.getVersion(), resources: RES }),
         OPENSHORTS_OUTPUT_DIR: outputDir,
         OPENSHORTS_UPLOAD_DIR: uploadsDir,
         YOUTUBE_COOKIES_FILE: youtubeAuth.cookieFilePath(DATA),
@@ -423,10 +438,13 @@ function spawnStack() {
   // keeps a console window from flashing up behind the app on each launch.
   const groupOpts = IS_WIN ? { windowsHide: true } : { detached: true };
 
+  // Python on Windows otherwise writes to our pipe in an old alphabet without
+  // emoji, and the first log line that has one stops the backend.
+  plan.backend.env.PYTHONUTF8 = '1';
   console.log('Starting backend on ' + BACKEND_URL);
   const backend = spawn(plan.backend.command, plan.backend.args, {
     cwd: plan.backend.cwd,
-    env: plan.backend.env,
+    env: { ...plan.backend.env, OPENSHORTS_LOCAL_FILE_SECRET: LOCAL_FILE_SECRET },
     stdio: ['ignore', 'pipe', 'pipe'],
     ...groupOpts,
   });
@@ -466,6 +484,7 @@ function spawnStack() {
     // killing the app.
     checkUrlIsUp(BACKEND_URL + '/api/config', 2000).then((up) => {
       if (up) { spawned.backend = null; return; }
+      if (PACKAGED) clearPythonCache({ userData: DATA });
       const pending = telemetry.capture('desktop_backend_exited', {
         stage: 'backend_runtime',
         errorCategory: signal ? 'fault_signal' : 'nonzero_exit',
@@ -572,7 +591,7 @@ async function waitForBackendThenShowWindow() {
       createWindow();
       return;
     }
-    await wait(500);
+    await wait(100);
   }
 
   const tail = backendStderrTail.length
@@ -1071,6 +1090,7 @@ app.whenReady().then(async () => {
   if (!runPreflightChecks()) return;
 
   telemetry.capture('desktop_app_started', { stage: 'application' });
+  if (PACKAGED) removeOldPythonCaches({ userData: DATA, version: app.getVersion() });
 
   // --- application menu with "Check for Updates…" -----------------------
   // Where this item belongs is a per-platform convention, and putting it in

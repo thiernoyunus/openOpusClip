@@ -17,7 +17,6 @@ import tempfile
 import numpy as np
 from tqdm import tqdm
 import yt_dlp
-from google.genai import types
 from dotenv import load_dotenv
 import json
 from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, SONIOX_SENTENCE_END, release_models, resolve_backend, transcribe
@@ -2067,6 +2066,7 @@ def _ask_ai_json(ai, client, prompt, parse, goal, max_retries=3, debug_dir=None)
     debug_dir so the cause can be checked later. Raises ClipAnalysisError when
     no attempt worked; goal completes its "could not ..." message.
     """
+    from google.genai import types  # slow to load, see llm._gemini_client
     last_error = None
     last_failure_code = 'provider_request_error'
     for attempt in range(1, max_retries + 1):

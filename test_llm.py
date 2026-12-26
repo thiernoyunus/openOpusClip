@@ -4,6 +4,7 @@ import json
 
 import httpx
 import pytest
+from google import genai
 
 import llm
 
@@ -63,7 +64,7 @@ def test_openai_compatible_call_returns_gemini_shape(monkeypatch):
     }))
     ai = llm.build_settings(provider="openrouter", api_key="k", model="x-ai/grok-4.7")
     resp = llm.make_client(ai).models.generate_content(
-        model=ai.model, contents="prompt", config=llm.genai.types.GenerateContentConfig(
+        model=ai.model, contents="prompt", config=genai.types.GenerateContentConfig(
             response_mime_type="application/json"))
     assert json.loads(resp.text) == {"shorts": []}
     assert calls[0]["url"] == "https://openrouter.ai/api/v1/chat/completions"
@@ -166,7 +167,7 @@ def test_gemini_list_keeps_only_gemini_text_models(monkeypatch):
                                    "gemini-2.5-flash-preview-tts", "gemma-4-27b-it",
                                    "gemini-2.5-flash-native-audio-latest", "gemini-live-2.5-flash")]
 
-    monkeypatch.setattr(llm.genai, "Client", Client)
+    monkeypatch.setattr(genai, "Client", Client)
     ai = llm.build_settings(api_key="k", require_model=False)
     assert sorted(m["id"] for m in llm.list_models(ai)) == ["gemini-3.1-pro-preview", "gemini-3.6-flash"]
 

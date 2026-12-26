@@ -42,7 +42,6 @@ import yt_dlp
 import fastapi
 import PIL
 import scenedetect
-import boto3
 import httpx
 import keyring
 from google import genai
@@ -63,7 +62,6 @@ import transcription_worker
 import transcription
 import word_align
 import ffmpeg_utils
-import s3_uploader
 
 # Apple Silicon uses MLX Whisper first and only falls back to Faster-Whisper on
 # failure, so check that optional native backend when this stage includes it.

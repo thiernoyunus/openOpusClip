@@ -239,6 +239,19 @@ if [[ "${TARGET_ARCH}" == "x64" ]]; then
 fi
 "${EMULATE[@]}" "${PYBIN}" -m pip install "${PIP_ARGS[@]}"
 
+# On Intel, torch and ctranslate2 (Whisper) each bring their own copy of Intel's
+# threading library, which ends the whole process as soon as a job uses both.
+# Point every copy at ctranslate2's, the newest one.
+if [[ "${TARGET_ARCH}" == "x64" ]]; then
+  SITE="$(dirname "$(find "${STAGE}/python/lib" -maxdepth 3 -name ctranslate2 -type d | head -1)")"
+  for lib in torch/lib functorch/.dylibs; do
+    [[ -f "${SITE}/${lib}/libiomp5.dylib" ]] && ln -sfn ../../ctranslate2/.dylibs/libiomp5.dylib "${SITE}/${lib}/libiomp5.dylib"
+  done
+  [[ "$(find "${SITE}" -name libiomp5.dylib -type f | wc -l)" -eq 1 ]] \
+    || die "expected one shared libiomp5.dylib: $(find "${SITE}" -name libiomp5.dylib)"
+  info "torch and ctranslate2 share one libiomp5.dylib"
+fi
+
 # Keep the complete pip-resolved runtime. These packages are not optional from
 # the installer's point of view: faster-whisper, mediapipe, ultralytics and
 # torch all declare dependencies that are loaded lazily on real code paths.
@@ -281,7 +294,7 @@ rm -rf "${BACKEND}"
 mkdir -p "${BACKEND}"
 # Exact set of local modules the app imports (grep-verified in app.py/main.py/etc.).
 for f in app.py main.py editor.py gemini_models.py llm.py chatgpt_auth.py translate.py \
-         transcription.py transcription_worker.py word_align.py s3_uploader.py ffmpeg_utils.py requirements-runtime.txt; do
+         transcription.py transcription_worker.py word_align.py ffmpeg_utils.py requirements-runtime.txt; do
   cp "${REPO_ROOT}/${f}" "${BACKEND}/${f}"
 done
 # app.py mounts <module dir>/dashboard/dist as the SPA root.
@@ -351,8 +364,10 @@ if [[ "${CROSS_BUILD}" -eq 0 ]]; then
   # stale one, which a presence-only check would happily stage).
   info "ensuring chrome-headless-shell via remotion/ CLI ..."
   ( cd "${REPO_ROOT}/remotion" && npx --yes remotion browser ensure )
-  SHELL_SRC="${REPO_ROOT}/remotion/node_modules/.remotion/chrome-headless-shell/${CHROME_ARCH}"
-  SHELL_BIN="$(find "${SHELL_SRC}" -name chrome-headless-shell -type f 2>/dev/null | head -1)"
+  # Remotion's folder is the version plus, on some platforms, its own suffix.
+  SHELL_VERSION="$(node -p "require('${REPO_ROOT}/remotion/node_modules/@remotion/renderer/dist/browser/BrowserFetcher.js').getExpectedVersion({version: null, chromeMode: 'headless-shell', platform: '${CHROME_ARCH}'})")"
+  SHELL_SRC="${REPO_ROOT}/remotion/node_modules/.remotion/chrome-headless-shell/${SHELL_VERSION}/${CHROME_ARCH}"
+  SHELL_BIN="$(find "${SHELL_SRC}" -name chrome-headless-shell -type f 2>/dev/null | head -1 || true)"
   [[ -n "${SHELL_BIN}" ]] || die "chrome-headless-shell binary not found under ${SHELL_SRC}"
   rm -rf "${STAGE}/chrome-headless-shell"
   cp -R "${SHELL_SRC}" "${STAGE}/chrome-headless-shell"

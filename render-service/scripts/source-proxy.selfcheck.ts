@@ -8,7 +8,7 @@
  */
 import assert from "node:assert";
 import { requiredSourceSize, isInside, panelsForLayout } from "../src/source-proxy.js";
-import { panelsForLayout as rendererPanels } from "../../remotion/src/compositions/ReframedVideo.js";
+import { panelsForLayout as rendererPanels } from "../../remotion/src/lib/reframe.js";
 
 // The panel table is a hand-kept copy of the renderer's; a drift would make
 // exports soft or slow.

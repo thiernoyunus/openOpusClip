@@ -1,9 +1,9 @@
 import { useReducer } from 'react';
-import { cropForFace, smoothedFaceRect } from '@remotion-src/lib/reframe';
-import { panelsForLayout } from '@remotion-src/compositions/ReframedVideo';
+import { cropForFace, panelsForLayout, smoothedFaceRect } from '@remotion-src/lib/reframe';
 import { framingToClips, outputDurationFrames } from '@remotion-src/lib/edl';
 import { readJson, writeJson } from '../../lib/storage';
 import { MIN_CLIP_LEN, cutRangeFromClips, restoreRangeToClips } from './clipRestore';
+import { tracksInClip } from './clipTracks';
 import { facesForPanels } from './panelFaces';
 import { applyEnhancements } from './phraseEdit';
 
@@ -502,25 +502,6 @@ export default function useEditorState() {
         past: [],
         future: [],
     });
-}
-
-/**
- * Face tracks visible inside a clip, sorted by coverage (how much of the clip's
- * source range they span). Used to decide which multi-person layouts are
- * possible and to offer panel assignments. Samples are recorded every ~2 frames.
- */
-export function tracksInClip(framing, clip) {
-    if (!framing || !clip) return [];
-    const len = Math.max(1, clip.sourceEnd - clip.sourceStart);
-    return framing.faceTracks
-        .map((t) => {
-            const inClip = t.samples.filter(
-                (s) => s.frame >= clip.sourceStart && s.frame < clip.sourceEnd
-            );
-            return { id: t.id, coverage: inClip.length / (len / 2) };
-        })
-        .filter((t) => t.coverage > 0.1)
-        .sort((a, b) => b.coverage - a.coverage);
 }
 
 /** Panels per layout — keep in sync with ReframedVideo.tsx panelsForLayout. */

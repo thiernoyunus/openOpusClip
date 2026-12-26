@@ -285,6 +285,22 @@ const runFfmpeg = async (args: string[]): Promise<void> => {
   await proc;
 };
 
+/** The file on disk behind one of our own /output/... URLs, or null. */
+export const localSourcePath = (sourceUrl: string, outputDir: string): string | null => {
+  const rel = sourceUrl.match(/\/output\/(.+)$/)?.[1];
+  if (!rel) return null;
+  const localPath = path.join(outputDir, decodeURIComponent(rel));
+  // /render takes sourceVideoUrl straight from the request and only rewrites
+  // URLs shaped like /videos/<id>/<file>; anything else passes through. A
+  // path with encoded ".." segments would otherwise let this read, and write
+  // a .proxy file next to, any file on disk.
+  if (!isInside(outputDir, localPath)) {
+    console.error(`[source-proxy] refusing path outside output dir: ${localPath}`);
+    return null;
+  }
+  return localPath;
+};
+
 /**
  * Returns a URL to use in place of `sourceUrl` — either a cached proxy or the
  * original, unchanged. Never throws: a proxy is an optimization, so any failure
@@ -308,17 +324,8 @@ export async function ensureSourceProxy(opts: {
     // Under a 15% linear margin the re-encode costs more than it saves.
     if (srcH <= needed.height * 1.15) return sourceUrl;
 
-    const rel = sourceUrl.match(/\/output\/(.+)$/)?.[1];
-    if (!rel) return sourceUrl;
-    const localPath = path.join(outputDir, decodeURIComponent(rel));
-    // /render takes sourceVideoUrl straight from the request and only rewrites
-    // URLs shaped like /videos/<id>/<file>; anything else passes through. A
-    // path with encoded ".." segments would otherwise let this read, and write
-    // a .proxy file next to, any file on disk.
-    if (!isInside(outputDir, localPath)) {
-      console.error(`[source-proxy] refusing path outside output dir: ${localPath}`);
-      return sourceUrl;
-    }
+    const localPath = localSourcePath(sourceUrl, outputDir);
+    if (!localPath) return sourceUrl;
     if (!fs.existsSync(localPath)) return sourceUrl;
 
     const w = even(needed.width);

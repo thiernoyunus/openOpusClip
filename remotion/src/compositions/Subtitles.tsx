@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AbsoluteFill,
   Sequence,
@@ -16,6 +16,7 @@ import { getFontStack, captionFontFaces, BUNDLED_CAPTION_FONTS } from "../lib/fo
 import { getCaptionTemplate, resolveTemplateId, captionWordSpacing, wordGrowth, useWordPush, captionBlockStyle } from "../lib/captionTemplates";
 import { Lottie, type LottieAnimationData } from "@remotion/lottie";
 import { animatedSlug, lottieUrl } from "../lib/animatedEmoji.ts";
+import { useNearPlayhead } from "../lib/nearPlayhead";
 
 interface SubtitlesProps {
   config: SubtitleConfig;
@@ -549,6 +550,7 @@ export const FontLoader: React.FC = () => {
 
 export const Subtitles: React.FC<SubtitlesProps> = ({ config }) => {
   const { fps } = useVideoConfig();
+  const isNear = useNearPlayhead();
   const template = getCaptionTemplate(resolveTemplateId(config.style));
   // A user "Display words" override wins over the template grouping; bump
   // maxChars alongside it so the word count actually drives the block size.
@@ -580,7 +582,12 @@ export const Subtitles: React.FC<SubtitlesProps> = ({ config }) => {
     flush();
     return out;
   };
-  const blocks = groupCaptionsIntoBlocks(config.captions, grouping).flatMap(splitByPlacement);
+  // Goes through every word: once per edit, not once per frame. Everything it
+  // uses comes from these two.
+  const blocks = useMemo(
+    () => groupCaptionsIntoBlocks(config.captions, grouping).flatMap(splitByPlacement),
+    [config.captions, config.style]
+  );
   // A phrase emoji (emojiSpan) stays up for every block its phrase touches.
   // Each block remounts, so remember when the phrase's current run started:
   // blocks after the first continue the emoji's motion instead of replaying
@@ -605,6 +612,8 @@ export const Subtitles: React.FC<SubtitlesProps> = ({ config }) => {
           1,
           Math.round(((effectiveEndMs - block.startMs) / 1000) * fps)
         );
+
+        if (!isNear(startFrame, durationFrames)) return null;
 
         return (
           <Sequence

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Crop } from 'lucide-react';
 import { EDITOR_FPS } from './EditorCanvas';
 import { outputToSource, clipAtOutputFrame } from '@remotion-src/lib/edl';
-import { panelsForLayout } from '@remotion-src/compositions/ReframedVideo';
+import { panelsForLayout } from '@remotion-src/lib/reframe';
 import { autoPanelCrop, fillCrop } from './trackerMapping';
 import ManualCropModal from './ManualCropModal';
 import useEscape from './useEscape';

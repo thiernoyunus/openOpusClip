@@ -1,5 +1,5 @@
 import React from "react";
-import { AbsoluteFill, useVideoConfig } from "remotion";
+import { AbsoluteFill, Freeze, useCurrentFrame, useVideoConfig } from "remotion";
 import { Video, Audio } from "@remotion/media";
 import type { ShortVideoProps } from "../lib/types";
 import { FontLoader, Subtitles } from "./Subtitles";
@@ -12,6 +12,31 @@ import { TransitionOverlay } from "./TransitionOverlay";
 import { TransitionZoom } from "./TransitionZoom";
 import { remapCaptions } from "../lib/edl";
 
+type TextProps = Pick<ShortVideoProps, "framing" | "subtitles">;
+
+const CaptionLayer: React.FC<TextProps> = ({ framing, subtitles }) => {
+  const { fps } = useVideoConfig();
+
+  // Caption words are stored in ms relative to captionsOriginFrame. Remap them
+  // onto the output timeline (handles trims/cuts/reorder/duplication), dropping
+  // words whose content was removed. Memoized so the O(clips×words) walk doesn't
+  // re-run every playback frame.
+  const remapped = React.useMemo(
+    () => (subtitles && framing ? remapCaptions(subtitles.captions, framing, fps) : null),
+    [subtitles, framing, fps]
+  );
+  if (!subtitles) return null;
+  return <Subtitles config={remapped ? { ...subtitles, captions: remapped } : subtitles} />;
+};
+
+/** Layers 4-5: everything drawn on top of the (darkened) picture, bottom first. */
+const TEXT_LAYERS: Array<React.FC<TextProps>> = [
+  // Layer 4: Animated subtitles
+  CaptionLayer,
+  // Layer 5: Free-positioned text overlays
+  ({ framing }) => (framing ? <TextOverlays framing={framing} /> : null),
+];
+
 /**
  * Main composition that layers all post-processing on top of the base video.
  * Uses @remotion/media Video for browser-side rendering compatibility.
@@ -23,19 +48,6 @@ import { remapCaptions } from "../lib/edl";
 export const ShortVideo: React.FC<Record<string, unknown>> = (rawProps) => {
   const { videoUrl, sourceVideoUrl, framing, subtitles } =
     rawProps as unknown as ShortVideoProps;
-  const { fps } = useVideoConfig();
-
-  // Caption words are stored in ms relative to captionsOriginFrame. Remap them
-  // onto the output timeline (handles trims/cuts/reorder/duplication), dropping
-  // words whose content was removed. Memoized so the O(clips×words) walk doesn't
-  // re-run every playback frame.
-  const remapped = React.useMemo(
-    () => (subtitles && framing ? remapCaptions(subtitles.captions, framing, fps) : null),
-    [subtitles, framing, fps]
-  );
-  const effectiveSubtitles =
-    subtitles && remapped ? { ...subtitles, captions: remapped } : subtitles;
-
   return (
     <AbsoluteFill style={{ backgroundColor: "#000" }}>
       {/* Layers 1+2: footage (base video + b-roll). When framing exists they
@@ -76,11 +88,9 @@ export const ShortVideo: React.FC<Record<string, unknown>> = (rawProps) => {
       {/* The caption fonts, which the text overlays use too. */}
       <FontLoader />
 
-      {/* Layer 4: Animated subtitles */}
-      {effectiveSubtitles && <Subtitles config={effectiveSubtitles} />}
-
-      {/* Layer 5: Free-positioned text overlays */}
-      {framing && <TextOverlays framing={framing} />}
+      {TEXT_LAYERS.map((Layer, i) => (
+        <Layer key={i} framing={framing} subtitles={subtitles} />
+      ))}
 
       {/* Layer 6: Background music (legacy single-track field). normalizeFraming
           migrates this into `audio[]` on load, so in practice this is null
@@ -92,5 +102,65 @@ export const ShortVideo: React.FC<Record<string, unknown>> = (rawProps) => {
       {/* Layer 6b: generic audio track (SFX + music), supersedes `music` */}
       {framing && <AudioLayer framing={framing} />}
     </AbsoluteFill>
+  );
+};
+
+export interface OverlaySheetProps extends ShortVideoProps {
+  sheet?: {
+    /** Output frames whose text to draw; absent = every frame. */
+    frames?: number[];
+    perSheet: number;
+    /** The strip of the canvas to show. */
+    top: number;
+    height: number;
+    /** Index in TEXT_LAYERS; absent = all of them, each in its own element. */
+    layer?: number;
+  };
+}
+
+/**
+ * Only the text layers, on a transparent background, for the fast export
+ * (render-service/src/fast-export.ts). Each frame is a contact sheet: the text of
+ * several output frames stacked in one picture, so one screenshot (or one look
+ * at the page) covers many of them.
+ */
+export const OverlaySheet: React.FC<Record<string, unknown>> = (rawProps) => {
+  const { framing, subtitles, sheet, width, height } =
+    rawProps as unknown as OverlaySheetProps;
+  const first = useCurrentFrame() * (sheet?.perSheet ?? 0);
+  const { durationInFrames } = useVideoConfig();
+  if (!sheet) return null;
+  const frames =
+    sheet.frames ?? Array.from({ length: durationInFrames }, (_, i) => i);
+  return (
+    <>
+      <FontLoader />
+      {frames.slice(first, first + sheet.perSheet).map((f, i) => (
+        <div
+          key={f}
+          data-frame={f}
+          style={{
+            position: "absolute",
+            left: 0,
+            top: i * sheet.height,
+            width,
+            height: sheet.height,
+            overflow: "hidden",
+          }}
+        >
+          <div style={{ position: "absolute", left: 0, top: -sheet.top, width, height }}>
+            <Freeze frame={f}>
+              {TEXT_LAYERS.map((Layer, l) =>
+                sheet.layer === undefined || sheet.layer === l ? (
+                  <AbsoluteFill key={l} data-layer={l}>
+                    <Layer framing={framing} subtitles={subtitles} />
+                  </AbsoluteFill>
+                ) : null
+              )}
+            </Freeze>
+          </div>
+        </div>
+      ))}
+    </>
   );
 };

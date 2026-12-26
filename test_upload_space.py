@@ -25,7 +25,8 @@ class StorageTests(unittest.TestCase):
                     self.assertEqual(response.status_code, 507, response.text)
                     self.assertEqual(list(Path(root).iterdir()), [])
             with patch.object(UploadFile, 'write', side_effect=OSError(errno.ENOSPC, 'full')):
-                self.assertEqual(client.post('/api/process', files={'file': ('v.mp4', b'abc')}).status_code, 507)
+                self.assertEqual(client.post('/api/process', files={'file': ('v.mp4', b'abc')},
+                                             headers={'X-AI-Key': 'test'}).status_code, 507)
 
     def test_worker(self):
         for line, expected in [('OSError: [Errno 28] No space left on device', 'disk_full'),

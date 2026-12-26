@@ -3,8 +3,8 @@ import {
     smoothedFaceRect,
     cropForFace,
     centerCrop,
+    panelsForLayout,
 } from '@remotion-src/lib/reframe';
-import { panelsForLayout } from '@remotion-src/compositions/ReframedVideo';
 
 /**
  * Geometry shared by the Tracker and crop overlays: maps points between canvas

@@ -85,6 +85,9 @@ async function main() {
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(relaunches, 1, 'the backend is already stopped, so a failed install must restart the app');
   assert.ok(quits > 0, 'a relaunch only happens once the app quits');
+
+  const source = require('node:fs').readFileSync(require.resolve('./main'), 'utf8');
+  assert.match(source, /\.\.\.pythonCacheEnv\(/, 'Python must not write inside the signed app');
   console.log('updater self-check passed');
 }
 

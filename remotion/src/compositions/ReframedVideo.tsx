@@ -4,9 +4,9 @@ import { Video } from "@remotion/media";
 import type {
   CropRect,
   FramingConfig,
-  FramingSegment,
 } from "../lib/types";
 import { placedClips, type PlacedClip } from "../lib/edl";
+import { PREMOUNT_FRAMES, useNearPlayhead } from "../lib/nearPlayhead";
 
 /**
  * Non-destructive reframing: renders a 9:16 (or any) canvas from the ORIGINAL
@@ -26,58 +26,9 @@ import {
   smoothedFaceRect,
   cropForFace,
   centerCrop,
+  panelsForLayout,
+  type PanelRect,
 } from "../lib/reframe";
-
-interface PanelRect {
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-  /** Screen/gameplay capture panel: show the whole frame (contain), not a face crop. */
-  content?: boolean;
-}
-
-/** Panel grid per layout for a canvas of width x height px. */
-export const panelsForLayout = (
-  layout: FramingSegment["layout"],
-  width: number,
-  height: number
-): PanelRect[] => {
-  switch (layout) {
-    case "split":
-      return [
-        { left: 0, top: 0, width, height: height / 2 },
-        { left: 0, top: height / 2, width, height: height / 2 },
-      ];
-    case "three":
-      return [
-        { left: 0, top: 0, width, height: height / 3 },
-        { left: 0, top: height / 3, width, height: height / 3 },
-        { left: 0, top: (2 * height) / 3, width, height: height / 3 },
-      ];
-    case "four":
-      return [
-        { left: 0, top: 0, width: width / 2, height: height / 2 },
-        { left: width / 2, top: 0, width: width / 2, height: height / 2 },
-        { left: 0, top: height / 2, width: width / 2, height: height / 2 },
-        { left: width / 2, top: height / 2, width: width / 2, height: height / 2 },
-      ];
-    case "screenshare":
-      // screen capture on top 60%, speaker bottom 40%
-      return [
-        { left: 0, top: 0, width, height: height * 0.6, content: true },
-        { left: 0, top: height * 0.6, width, height: height * 0.4 },
-      ];
-    case "gameplay":
-      // speaker top 30%, gameplay bottom 70%
-      return [
-        { left: 0, top: 0, width, height: height * 0.3 },
-        { left: 0, top: height * 0.3, width, height: height * 0.7, content: true },
-      ];
-    default:
-      return [{ left: 0, top: 0, width, height }];
-  }
-};
 
 // --- rendering ---
 // Every <Video> sets `_experimentalInitiallyDrawCachedFrame` so a freshly
@@ -205,6 +156,8 @@ const FitFrame: React.FC<{
  * The framing renderer for one kept EDL range. Runs inside a <Sequence>, so
  * useCurrentFrame() is range-relative; source position = range start + offset.
  * All Videos get trimBefore so the media engine plays the right source region.
+ * lib/footagePlan.ts repeats these layout decisions for the fast export - keep
+ * the two in step.
  */
 const RangeContent: React.FC<{
   src: string;
@@ -358,18 +311,19 @@ export const ReframedVideo: React.FC<{
   const { fps } = useVideoConfig();
   // placedClips walks all clips; memoize so it doesn't re-run every frame.
   const ranges = React.useMemo(() => placedClips(framing, fps), [framing, fps]);
+  const isNear = useNearPlayhead();
   // sourceVolume is the v3 field; legacy configs that never passed through the
   // editor still carry it on music.originalVolume.
   const originalVolume = framing.sourceVolume ?? (framing.music ? framing.music.originalVolume : 1);
 
   return (
     <AbsoluteFill style={{ backgroundColor: "#000" }}>
-      {ranges.map((range) => (
+      {ranges.filter((r) => isNear(r.outStart, r.outDuration)).map((range) => (
         <Sequence
           key={`${range.sourceStart}-${range.outStart}`}
           from={range.outStart}
           durationInFrames={range.outDuration}
-          premountFor={30}
+          premountFor={PREMOUNT_FRAMES}
         >
           <RangeContent
             src={src}

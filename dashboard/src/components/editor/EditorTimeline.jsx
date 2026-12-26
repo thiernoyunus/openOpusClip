@@ -279,7 +279,8 @@ const ClipBlock = React.memo(function ClipBlock({
  * The original audio under one main-track clip (A1). Linked to the clip:
  * clicking selects that clip.
  */
-const SourceAudioBlock = React.memo(function SourceAudioBlock({ clipId, left, width, peaks, muted, selected, locked, onBodyDown }) {
+const SourceAudioBlock = React.memo(function SourceAudioBlock({ clipId, left, width, peaks: allPeaks, s0, s1, muted, selected, locked, onBodyDown }) {
+    const peaks = useMemo(() => fracSlice(allPeaks || [], s0, s1), [allPeaks, s0, s1]);
     return (
         <div
             onPointerDown={locked ? undefined : (e) => onBodyDown(clipId, e)}
@@ -791,11 +792,15 @@ export default function EditorTimeline({
         beginDrag(e, { kind: 'pending', id, startX: e.clientX });
     }, [beginDrag]);
 
+    // Read the framing from a ref so this keeps one identity: a new one after
+    // every edit would re-render every clip block.
+    const framingRef = useRef(framing);
+    useLayoutEffect(() => { framingRef.current = framing; }, [framing]);
     const onTrimDown = useCallback((id, edge, e) => {
         e.stopPropagation();
         if (e.button !== 0) return;
-        beginDrag(e, { kind: 'trim', id, edge, startX: e.clientX, deltaSrc: 0, snapFrames: buildSnapCandidates(framing, fps, id), snapX: null });
-    }, [framing, fps, beginDrag]);
+        beginDrag(e, { kind: 'trim', id, edge, startX: e.clientX, deltaSrc: 0, snapFrames: buildSnapCandidates(framingRef.current, fps, id), snapX: null });
+    }, [fps, beginDrag]);
 
     const rulerDown = useCallback((e) => {
         if (e.button !== 0) return;
@@ -1149,7 +1154,9 @@ export default function EditorTimeline({
                         clipId={p.clip.id}
                         left={LANE_PAD + p.outStart * pxPerFrame}
                         width={Math.max(12, p.outDuration * pxPerFrame)}
-                        peaks={fracSlice(peaks || [], p.clip.sourceStart / totalSrc, p.clip.sourceEnd / totalSrc)}
+                        peaks={peaks}
+                        s0={p.clip.sourceStart / totalSrc}
+                        s1={p.clip.sourceEnd / totalSrc}
                         muted={sourceMuted}
                         selected={selectedIds.includes(p.clip.id)}
                         locked={isLocked}
