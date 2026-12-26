@@ -852,8 +852,7 @@ class ModelDownloadError(RuntimeError):
 
 # Files each runtime loads (skips the Cohere repos' test audio and fp8 scales).
 _COHERE_FILES = ["*.json", "*.jinja", "model.safetensors", "alignment_tokenizer/*"]
-_FASTER_WHISPER_FILES = ["config.json", "preprocessor_config.json", "model.bin",
-                         "tokenizer.json", "vocabulary.*"]
+_FASTER_WHISPER_FILES = ["config.json", "model.bin", "tokenizer.json", "vocabulary.*"]
 _MODEL_NAMES = {
     "cohere": "Cohere Transcribe 2",
     "cohere-nano": "Cohere Transcribe 2 Nano",
@@ -883,8 +882,8 @@ def _model_source(selected, model_size):
         if not repo:
             return None
         files = _FASTER_WHISPER_FILES
-        if "large" not in repo:  # only the large models come with this file
-            files = [f for f in files if f != "preprocessor_config.json"]
+        if "large" in repo:  # only these come with this file, and need it
+            files = [*files, "preprocessor_config.json"]
         return repo, files, label
     return None
 
@@ -943,8 +942,7 @@ def _disk_full(name, need, free, where):
 def _snapshot_complete(folder, patterns):
     """Offline best guess that a cached model folder is complete: every exact
     file name is present (config.json always), and every wildcard matches at
-    least one non-empty file. Used only when the Hub can't be asked.
-    preprocessor_config.json may be missing: most faster-whisper repos have none."""
+    least one non-empty file. Used only when the Hub can't be asked."""
     import glob
 
     if not folder or not os.path.isdir(folder):
@@ -957,8 +955,7 @@ def _snapshot_complete(folder, patterns):
 
     if patterns is None:  # MLX repos: a config plus weights
         return present("config.json") and present("*.safetensors", "*.npz")
-    return present("config.json") and all(
-        present(p) for p in patterns if p != "preprocessor_config.json")
+    return present("config.json") and all(present(p) for p in patterns)
 
 
 def _verified_note(folder):
