@@ -1,6 +1,6 @@
 """Self-checks for tolerant clip-reply parsing and Retry from a failed stage.
 
-Run: .venv/bin/python test_resume_and_reply_shapes.py
+Run: .venv/bin/python -m pytest test_resume_and_reply_shapes.py
 """
 import asyncio
 import json
@@ -167,11 +167,3 @@ def test_retry_spec_survives_project_list_rehydration():
         finally:
             app.jobs.pop(job_id, None)
     _with_output_dir(run)
-
-
-if __name__ == "__main__":
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print(f"  ok  {name}")
-    print("test_resume_and_reply_shapes: all assertions passed")

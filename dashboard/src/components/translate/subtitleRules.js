@@ -35,8 +35,9 @@ export function issues(cue, rules = RULES) {
 const SENT_END = /[.!?؟۔…]['"”’)\]]*$/;
 const SOFT_END = /[,;:،؛\-–—]['"”’)\]]*$/;
 const NO_BREAK_AFTER = new Set(['a', 'an', 'the', 'my', 'your', 'his', 'her', 'its', 'our', 'their', 'this', 'that',
-  'these', 'those', 'to', 'of', 'very', 'so', 'not', 'no', 'will', 'would', 'can', 'could', 'should', 'must', 'is',
+  'these', 'those', 'to', 'of', 'mr.', 'mrs.', 'dr.', 'shaykh', 'sheikh', 'imam', 'very', 'so', 'not', 'no', 'will', 'would', 'can', 'could', 'should', 'must', 'is',
   'are', 'was', 'were', 'be', 'has', 'have', 'had', 'do', 'does', 'did', 'i', 'we', 'you', 'he', 'she', 'they', 'it',
+  'le', 'la', 'les', 'un', 'une', 'des', 'el', 'los',
   'in', 'on', 'at', 'for', 'from', 'with', 'by', 'into', 'upon', 'and', 'or', 'but']);
 const BREAK_BEFORE = new Set(['and', 'but', 'or', 'nor', 'so', 'yet', 'because', 'when', 'while', 'if', 'unless',
   'although', 'though', 'that', 'which', 'who', 'whom', 'whose', 'where', 'until', 'in', 'on', 'at', 'for', 'from',

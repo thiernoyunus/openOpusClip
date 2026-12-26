@@ -1,5 +1,7 @@
+import json
 import os
 import platform
+import subprocess
 
 
 def video_codec_args(quality='intermediate', keyframe_interval=None):
@@ -47,3 +49,23 @@ def concat_command(list_path, out_path, reencode=False):
     codecs = ([*video_codec_args('intermediate', keyframe_interval=15), '-c:a', 'aac']
               if reencode else ['-c', 'copy'])
     return ['ffmpeg', '-y', '-f', 'concat', '-safe', '0', '-i', list_path, *codecs, out_path]
+
+
+def ffprobe_json(path):
+    """Run ffprobe and return the parsed JSON (streams + format), or {} on error."""
+    try:
+        out = subprocess.check_output([
+            "ffprobe", "-v", "quiet", "-print_format", "json",
+            "-show_streams", "-show_format", path,
+        ], stderr=subprocess.DEVNULL)
+        return json.loads(out.decode("utf-8", "replace"))
+    except (subprocess.CalledProcessError, OSError, ValueError):
+        return {}
+
+
+def media_duration(path):
+    """Length in seconds, or None when it can't be read."""
+    try:
+        return float(ffprobe_json(path)["format"]["duration"])
+    except (KeyError, TypeError, ValueError):
+        return None

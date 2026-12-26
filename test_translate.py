@@ -158,18 +158,8 @@ def test_missing_translations_are_asked_again():
 
 def test_translation_fails_when_lines_stay_missing():
     ev = [{"start": 0, "end": 1, "source": "a"}]
-
-    class Models:
-        def generate_content(self, model, contents, config=None):
-            class R:
-                text = json.dumps({"events": []})
-            return R()
-
-    class Client:
-        models = Models()
-
     try:
-        tr.translate_events(ev, Client(), "m", log=lambda *_: None)
+        tr.translate_events(ev, _FakeClient(lambda e: ""), "m", log=lambda *_: None)
     except RuntimeError:
         return
     raise AssertionError("an empty reply must not pass as a translation")

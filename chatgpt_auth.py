@@ -20,6 +20,7 @@ import secrets
 import threading
 import time
 import uuid
+from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlencode, urlparse
 
@@ -139,8 +140,6 @@ def _store_tokens(data, tokens):
         "expires_at": time.time() + int(tokens.get("expires_in") or 3600),
         "scope": tokens.get("scope") or data.get("scope", ""),
     })
-    if tokens.get("id_token"):
-        data["id_token"] = tokens["id_token"]
 
 
 # --- sign-in ------------------------------------------------------------------
@@ -169,9 +168,10 @@ def start_login():
     """Start the loopback listener and return the URL to open in the browser."""
     with _login.lock:
         _stop_server()
-        data = _load()
-        host_id = _host_id(data)
-        _save(data)
+        with _FileLock(auth_file()):
+            data = _load()
+            host_id = _host_id(data)
+            _save(data)
         server = _bind()
         port = server.server_address[1]
         verifier = _b64url(secrets.token_bytes(32))
@@ -181,7 +181,6 @@ def start_login():
             "verifier": verifier,
             "redirect_uri": f"http://127.0.0.1:{port}{CALLBACK_PATH}",
             "client_id": data.get("client_id") or REGISTER_CLIENT_ID,
-            "started": time.time(),
         }
         params = {
             "client_id": pending["client_id"],
@@ -250,7 +249,7 @@ class _CallbackHandler(BaseHTTPRequestHandler):
         body = (f"<!doctype html><meta charset=utf-8><title>openOpusClip</title>"
                 f"<body style='font-family:system-ui;padding:3rem;background:#111;color:#eee'>"
                 f"<h2>{'Signed in with ChatGPT' if ok else 'Sign-in did not finish'}</h2>"
-                f"<p>{_html(message)}</p></body>").encode()
+                f"<p>{escape(message)}</p></body>").encode()
         self.send_response(200 if ok else 400)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -259,10 +258,6 @@ class _CallbackHandler(BaseHTTPRequestHandler):
 
     def log_message(self, *args):  # never log the code/state query string
         pass
-
-
-def _html(text):
-    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def finish_login(query):
@@ -296,13 +291,14 @@ def finish_login(query):
                 raise RuntimeError(f"OpenAI rejected the sign-in ({resp.status_code}). Try again.")
             tokens = resp.json()
             claims = _check_id_token(tokens.get("id_token", ""), client_id, pending["nonce"])
-            data = _load()
-            if data.get("account") and data["account"] != claims.get("sub"):
-                data = {"host_id": data.get("host_id")}  # different person: drop old tokens
-            data.update({"client_id": client_id, "account": claims.get("sub"),
-                         "email": claims.get("email", "")})
-            _store_tokens(data, tokens)
-            _save(data)
+            with _FileLock(auth_file()):
+                data = _load()
+                if data.get("account") and data["account"] != claims.get("sub"):
+                    data = {"host_id": data.get("host_id")}  # different person: drop old tokens
+                data.update({"client_id": client_id, "account": claims.get("sub"),
+                             "email": claims.get("email", "")})
+                _store_tokens(data, tokens)
+                _save(data)
             _login.error = ""
             return True
         except Exception as e:
@@ -316,20 +312,27 @@ def finish_login(query):
 
 
 def status():
+    # The listener lives until the tokens are saved, also while OpenAI is still
+    # being asked for them. Read it first, so "not pending" means _load() below
+    # sees the outcome.
+    pending = _login.server is not None
     data = _load()
     signed_in = bool(data.get("refresh_token") or data.get("access_token"))
     return {
         "signed_in": signed_in,
         "email": data.get("email", "") if signed_in else "",
         "plan_usage": signed_in and PLAN_SCOPE in data.get("scope", "").split(),
-        "pending": _login.pending is not None,
+        "pending": pending,
         "error": _login.error,
     }
 
 
 def logout():
     """Forget the tokens (best-effort revoke). Keep the app registration."""
-    data = _load()
+    with _FileLock(auth_file()):
+        data = _load()
+        _save({k: data[k] for k in ("client_id", "host_id") if k in data})
+    _login.error = ""
     token = data.get("refresh_token")
     if token and data.get("client_id"):
         try:
@@ -339,8 +342,6 @@ def logout():
                                                   "token_type_hint": "refresh_token"})
         except Exception:
             pass
-    _save({k: data[k] for k in ("client_id", "host_id") if k in data})
-    _login.error = ""
 
 
 # --- tokens for requests ---------------------------------------------------------
@@ -369,6 +370,8 @@ def access_token(force_refresh=False):
         if resp.status_code >= 400:
             try:
                 code = resp.json().get("error", "")
+                if isinstance(code, dict):
+                    code = code.get("code")
             except ValueError:
                 code = ""
             if code in _DEAD_REFRESH or resp.status_code in (400, 401):

@@ -1,6 +1,6 @@
 """Self-checks for exact word timing (word_align.py).
 
-Run: .venv/bin/python test_word_align.py
+Run: .venv/bin/python -m pytest test_word_align.py
 
 The model is stubbed with made-up letter probabilities, so this runs without
 downloading it; it checks spelling, the alignment search and the guards.
@@ -113,11 +113,3 @@ def test_english_only():
     assert not wa.is_english({"language": None, "segments": [{"words": spanish}]})
     english = [{"word": x} for x in "so I think that was one of the motivating factors".split()]
     assert wa.is_english({"language": None, "segments": [{"words": english}]})
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print(f"✓ {name}")
-    print("\nAll word-timing self-checks passed.")

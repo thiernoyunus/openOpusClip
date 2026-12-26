@@ -99,6 +99,14 @@ def test_claude_uses_native_messages_api(monkeypatch):
     assert resp.usage_metadata.prompt_token_count == 10
 
 
+def test_anthropic_format_without_a_key_sends_no_empty_bearer(monkeypatch):
+    calls = _stub_post(monkeypatch, _Resp(200, {"content": [], "usage": {}}))
+    ai = llm.build_settings(provider="custom", model="m", base_url="http://localhost:1234/v1",
+                            api_format="anthropic")
+    llm.make_client(ai).generate(ai.model, "p", wants_json=False)
+    assert calls[0]["headers"] == {"anthropic-version": "2023-06-01"}
+
+
 def test_errors_lead_with_status_code_for_retry_logic(monkeypatch):
     _stub_post(monkeypatch, _Resp(429, {"error": "rate limited"}))
     ai = llm.build_settings(provider="deepseek", api_key="k", model="deepseek-v4-pro")

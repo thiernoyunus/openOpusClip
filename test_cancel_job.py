@@ -1,6 +1,6 @@
 """Self-checks for cancelling a running project (DELETE /api/jobs/{id}).
 
-Run: .venv/bin/python test_cancel_job.py
+Run: .venv/bin/python -m pytest test_cancel_job.py
 
 The thing being guarded: clicking delete on a project that is still processing
 must actually stop the work. A job spawns ffmpeg/yt-dlp children, so killing
@@ -169,11 +169,3 @@ def test_a_more_clips_run_deleted_while_waiting_leaves_no_folder():
     with tempfile.TemporaryDirectory() as root, patch.object(app, "OUTPUT_DIR", root):
         app._more_clips_worker("t-gone", None)
         assert not os.listdir(root)
-
-
-if __name__ == "__main__":
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print(f"  ok  {name}")
-    print("test_cancel_job: all assertions passed")

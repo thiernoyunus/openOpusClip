@@ -1,5 +1,6 @@
 """Self-checks for trailer moment refinement (script-first DOAC trailers).
 
+Run: .venv/bin/python -m pytest test_trailer_refine.py
 Covers the guards that keep trailers watchable — no sub-second cuts, no words
 sliced mid-utterance, padding only into silence.
 """
@@ -68,19 +69,19 @@ def test_final_gets_lower_floor_than_nonfinal():
     # Same clause NOT last (add a trailing beat) -> the 1.4s one is now dropped.
     m2 = m + [{'start': 0.0, 'end': 2.6, 'accent_word': 'simple', 'emotion': 'payoff'}]
     out2 = _refine_trailer_moments(m2, words, duration=7.0)
-    starts2 = [round(o['start'], 1) for o in out2]
-    assert 5.0 not in starts2 and 4.9 not in starts2  # the mid 1.4s beat dropped
+    assert len(out2) == 1  # the mid 1.4s beat dropped, the repeated beat merged
 
 
 def test_pad_never_eats_adjacent_word():
     words = words_from([
-        ("one", 1.0, 1.4), ("two", 1.42, 1.9),   # back-to-back, no gap
+        ("one", 1.0, 1.4), ("two", 1.42, 2.45),  # 0.05s before the cut
         ("three", 2.5, 3.0), ("four", 3.02, 3.6), ("five", 3.62, 4.6),
+        ("six", 4.65, 5.0),
     ])
     m = [{'start': 2.5, 'end': 4.6, 'accent_word': 'five', 'emotion': 'neutral'}]
     out = _refine_trailer_moments(m, words, duration=10.0)
-    # left pad must not cross into "two" (ends 1.9) -> start >= 1.9
-    assert out[0]['start'] >= 1.9
+    # The pad is longer than either gap, so it stops at the neighbouring word.
+    assert (out[0]['start'], out[0]['end']) == (2.45, 4.65)
 
 
 def test_sentence_grouping_splits_on_punct_and_pause():

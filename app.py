@@ -30,7 +30,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from s3_uploader import upload_job_artifacts, delete_job_files, upload_job_file
-import transcription
+from ffmpeg_utils import ffprobe_json
 from transcription import WHISPER_ALIASES, WHISPER_MODELS
 import llm
 import translate as translate_mod
@@ -495,7 +495,6 @@ def _start_whisper_worker():
         # 0 = the worker picks a free port and announces it. Set even on a
         # restart, when os.environ still holds the previous worker's port.
         env["OPENSHORTS_WHISPER_WORKER_PORT"] = "0"
-        env.setdefault("OPENSHORTS_WHISPER_WORKER_HOST", "127.0.0.1")
         cmd = [sys.executable, "-u", "transcription_worker.py"]
         try:
             proc = subprocess.Popen(
@@ -574,7 +573,6 @@ async def _watch_whisper_worker():
         if proc is not None and proc.poll() is not None:
             print(f"⚠️  Whisper worker (pid {proc.pid}) exited unexpectedly "
                   f"(code {proc.returncode}); restarting.")
-            transcription.reset_worker_client()
             # _start_whisper_worker() is blocking (subprocess spawn + a
             # bounded but still synchronous wait for READY) -- run it off
             # the event loop so a slow-to-start replacement can't stall
@@ -1856,22 +1854,10 @@ async def more_clips(job_id: str, request: Request):
 from editor import VideoEditor
 # --- "Extend a clip": pull an arbitrary section of the full original into a short ---
 
-def _ffprobe_json(path: str) -> dict:
-    """Run ffprobe and return the parsed JSON (streams + format), or {} on error."""
-    try:
-        out = subprocess.check_output([
-            "ffprobe", "-v", "quiet", "-print_format", "json",
-            "-show_streams", "-show_format", path,
-        ], stderr=subprocess.DEVNULL)
-        return json.loads(out.decode("utf-8", "replace"))
-    except (subprocess.CalledProcessError, OSError, ValueError, json.JSONDecodeError):
-        return {}
-
-
 def _probe_media(path: str) -> dict:
     """Video + audio stream parameters of a media file, for matching an
     extension segment to the clip's editor source before concatenation."""
-    info = _ffprobe_json(path)
+    info = ffprobe_json(path)
     v = next((s for s in info.get("streams", []) if s.get("codec_type") == "video"), {})
     a = next((s for s in info.get("streams", []) if s.get("codec_type") == "audio"), {})
     # fps from "num/den" avg_frame_rate (fall back to r_frame_rate).
@@ -1905,7 +1891,7 @@ def _probe_frame_count(path: str, fps: float) -> int:
     """Number of video frames in a file. Prefers the container's nb_frames, then
     an exact decoded count, then duration×fps — so the appended clip's source
     range lands on the real concat boundary."""
-    info = _ffprobe_json(path)
+    info = ffprobe_json(path)
     v = next((s for s in info.get("streams", []) if s.get("codec_type") == "video"), {})
     nb = v.get("nb_frames")
     if nb and str(nb).isdigit() and int(nb) > 0:
@@ -2489,7 +2475,7 @@ async def retranslate_cue(job_id: str, request: Request):
     instruction = str(body.get("instruction") or "").strip()[:300]
     notes = "\n".join(x for x in [data.get("notes") or "", instruction and f"For this line: {instruction}"] if x)
     event = {"start": cue["start"], "end": cue["end"], "source": cue["source"]}
-    context = [{"start": c["start"], "end": c["end"], "source": c["source"], "text": translate_mod._plain(c["text"])}
+    context = [{"start": c["start"], "end": c["end"], "source": c["source"], "text": translate_mod._clean(c["text"])}
                for c in cues[max(0, index - 6):index]]
 
     def work():

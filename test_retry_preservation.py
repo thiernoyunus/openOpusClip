@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -169,7 +168,3 @@ class RetryPreservationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 409)
         self.assertEqual(self.job["status"], "failed")
         self.assertTrue(self.queue.empty())
-
-
-if __name__ == "__main__":
-    unittest.main()
