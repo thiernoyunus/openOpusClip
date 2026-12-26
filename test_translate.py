@@ -135,6 +135,84 @@ def test_burn_reshapes_an_odd_sized_video():
             assert abs(num / den - 1) < 0.001, aspect  # square pixels (bar rounding)
 
 
+def _frame_hashes(path, stream):
+    return subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-map", stream, "-f", "framemd5", "-"],
+                          capture_output=True, text=True, check=True).stdout.splitlines()
+
+
+def _packet_times(path):
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts",
+                          "-of", "csv=p=0", path], capture_output=True, text=True, check=True).stdout
+    return sorted(int(x.strip(",")) for x in out.split())
+
+
+def _exports(d, edit, start=None, end=None, **second):
+    """Export, edit the subtitles, export again. Returns (again, a full export
+    of the same edit, whether the second one encoded the whole video)."""
+    src = os.path.join(d, "in.mp4")
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30000/1001:d=40",
+                    "-f", "lavfi", "-i", "sine=d=40", "-shortest", "-preset", "ultrafast",
+                    "-pix_fmt", "yuv420p", src], check=True)
+    cues = [{"start": i * 2 + 0.1, "end": i * 2 + 1.9, "source": "", "text": f"Subtitle {i}"} for i in range(20)]
+    os.makedirs(os.path.join(d, "full"))
+    tr.burn(src, cues, os.path.join(d, "one.mp4"), start=start, end=end)
+    edit(d, cues)
+    tr.burn(src, cues, os.path.join(d, "full", "two.mp4"), start=start, end=end, **second)
+    runs, real = [], tr._run_ffmpeg
+    tr._run_ffmpeg = lambda args, *a: (runs.append(args), real(args, *a))
+    try:
+        tr.burn(src, cues, os.path.join(d, "two.mp4"), start=start, end=end, **second)
+    finally:
+        tr._run_ffmpeg = real
+    assert not [n for n in os.listdir(d) if ".part" in n or n.endswith(".tmp")]
+    return os.path.join(d, "two.mp4"), os.path.join(d, "full", "two.mp4"), any("-frames:v" not in r for r in runs)
+
+
+def test_second_export_redoes_only_what_changed():
+    def fix_a_typo(d, cues):
+        cues[10]["text"] = "Corrected"
+
+    for start, end in ((None, None), (3.21, 37.0)):
+        with tempfile.TemporaryDirectory() as d:
+            again, full, from_zero = _exports(d, fix_a_typo, start, end)
+            assert not from_zero
+            assert _packet_times(again) == _packet_times(full)
+            assert _frame_hashes(again, "0:a") == _frame_hashes(full, "0:a")
+            # Same picture as a full export, frame by frame (a subtitle that
+            # switched one frame early or late would score far below this).
+            log = os.path.join(d, "ssim.log")
+            subprocess.run(["ffmpeg", "-v", "error", "-i", again, "-i", full, "-lavfi", f"ssim=stats_file={log}",
+                            "-f", "null", "-"], check=True)
+            with open(log) as f:
+                scores = [float(line.split("All:")[1].split()[0]) for line in f]
+            assert len(scores) == len(_packet_times(full)) and min(scores) > 0.97, min(scores)
+
+
+def test_second_export_starts_over_when_it_must():
+    def typo(d, cues):
+        cues[10]["text"] = "Corrected"
+
+    def broken_file(d, cues):
+        typo(d, cues)
+        with open(os.path.join(d, "one.mp4"), "ab") as f:
+            f.write(b"x")
+
+    def another_video(d, cues):
+        typo(d, cues)
+        os.utime(os.path.join(d, "in.mp4"), (1, 1))
+
+    def most_lines(d, cues):
+        for c in cues[:15]:
+            c["text"] += "!"
+
+    for edit, options in ((typo, {"style": "bbc"}), (typo, {"aspect": "1:1"}), (broken_file, {}),
+                          (another_video, {}), (most_lines, {})):
+        with tempfile.TemporaryDirectory() as d:
+            again, full, from_zero = _exports(d, edit, **options)
+            assert from_zero, (edit.__name__, options)
+            assert _packet_times(again) == _packet_times(full)
+
+
 def test_missing_translations_are_asked_again():
     t = _transcript([("قال", 0, 0.5), ("النبي.", 0.5, 1.2), ("صلى", 2.5, 3.0), ("الله", 3.0, 3.4)])
     ev = tr.segment_events(t)
