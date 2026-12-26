@@ -34,6 +34,14 @@ def test_silence_and_no_sound_are_answers_not_errors(tmp_path):
     assert sound_peaks(str(tmp_path / "mute.mp4"), 4) == []
 
 
+def test_a_recording_without_a_length_is_left_to_the_browser(client, tmp_path):
+    # Written to a pipe, like a live recording: nothing says how long it is.
+    webm = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=1", "-c:a", "libopus",
+                           "-f", "webm", "-"], check=True, stdout=subprocess.PIPE).stdout
+    (tmp_path / "output" / "job" / "live.webm").write_bytes(webm)
+    assert client.get("/api/waveform", params={"url": "/videos/job/live.webm"}).status_code == 422
+
+
 def test_endpoint_serves_project_files_only(client, tmp_path):
     _make(tmp_path / "output" / "job" / "my clip.wav", "-f", "lavfi", "-i", "sine=d=1")
     _make(tmp_path / "secret.wav", "-f", "lavfi", "-i", "sine=d=1")

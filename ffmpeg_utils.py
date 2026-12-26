@@ -85,6 +85,8 @@ def sound_peaks(path, buckets):
     if not track:
         return []
     seconds = float(track.get('duration') or info.get('format', {}).get('duration') or 0)
+    if seconds <= 0:  # a live recording, say: without its length the parts can't be placed
+        raise ValueError(f'The length of {path} is not known')
     per = max(1, int(seconds * int(track['sample_rate'])) // buckets)
     peaks = []
     with subprocess.Popen([
