@@ -977,6 +977,16 @@ def _save_verified(folder, files):
         pass  # only means asking Hugging Face again next time
 
 
+def _verified_files(folder):
+    """The {name: bytes} noted when `folder` was found complete, or None."""
+    try:
+        with open(_verified_note(folder), encoding="utf-8") as f:
+            files = json.load(f)
+        return files if isinstance(files, dict) and files else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def _verified_folder(selected, model_size="base"):
     """The model's folder if an earlier check against Hugging Face found it
     complete and every file still has its size; else None. Never goes online:
@@ -988,8 +998,7 @@ def _verified_folder(selected, model_size="base"):
     try:
         from huggingface_hub import snapshot_download
         folder = snapshot_download(repo, allow_patterns=patterns, local_files_only=True)
-        with open(_verified_note(folder), encoding="utf-8") as f:
-            files = json.load(f)
+        files = _verified_files(folder)
         return folder if files and not _missing_files(folder, files) else None
     except Exception:
         return None
@@ -1016,7 +1025,8 @@ def ensure_model_downloaded(selected, model_size="base"):
         folder = snapshot_download(repo, allow_patterns=patterns, local_files_only=True)
     except Exception:
         folder = None
-    files = _remote_files(repo, patterns)
+    # Offline, the sizes noted earlier still tell a damaged file from a good one.
+    files = _remote_files(repo, patterns) or _verified_files(folder)
     if files is None:  # offline: judge from what's on disk
         if _snapshot_complete(folder, patterns):
             if selected not in COHERE_MODELS:  # Whisper's file list is known, so this is certain

@@ -72,6 +72,22 @@ def test_offline_with_every_file_needs_no_download(model, monkeypatch):
     assert t._verified_folder("faster-whisper", "base") == str(model.folder)
 
 
+def test_offline_check_does_not_approve_a_damaged_model(model, monkeypatch):
+    t.ensure_model_downloaded("faster-whisper", "base")
+    (model.folder / "model.bin").write_bytes(b"x")
+    monkeypatch.setattr(t, "_remote_files", lambda *a: None)
+
+    def offline_download(repo, allow_patterns=None, local_files_only=False):
+        if local_files_only:
+            return str(model.folder)
+        raise ConnectionError("offline")
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", offline_download)
+    with pytest.raises(t.ModelDownloadError):
+        t.ensure_model_downloaded("faster-whisper", "base")
+    assert t._verified_folder("faster-whisper", "base") is None
+
+
 def test_offline_cohere_guess_is_not_remembered(tmp_path, monkeypatch):
     """Cohere's file list is only known online, so a guess must not stick."""
     folder = tmp_path / "models--x" / "snapshots" / "abc"
