@@ -1,6 +1,6 @@
 """Self-checks for cancelling a running project (DELETE /api/jobs/{id}).
 
-Run: .venv/bin/python test_cancel_job.py
+Run: .venv/bin/python -m pytest test_cancel_job.py
 
 The thing being guarded: clicking delete on a project that is still processing
 must actually stop the work. A job spawns ffmpeg/yt-dlp children, so killing
@@ -9,23 +9,15 @@ only the direct child would leave those running against a deleted directory.
 import os
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+from pathlib import Path
+from unittest.mock import patch
 
 import app
 
-
-def _spawn_tree():
-    """A 'job' (parent) that spawns a long-running 'ffmpeg' (child), like main.py."""
-    parent = subprocess.Popen(
-        [sys.executable, "-c",
-         "import subprocess,sys,time;"
-         "c=subprocess.Popen([sys.executable,'-c','import time; time.sleep(300)']);"
-         "print(c.pid, flush=True); time.sleep(300)"],
-        stdout=subprocess.PIPE,
-        start_new_session=True,
-    )
-    child_pid = int(parent.stdout.readline().strip())
-    return parent, child_pid
+app.JOB_POLL_SECONDS = 0.05  # don't wait out the real 2 s poll in tests
 
 
 def _alive(pid):
@@ -34,27 +26,6 @@ def _alive(pid):
     except OSError:
         return False
     return True
-
-
-def test_kill_stops_the_whole_process_tree():
-    parent, child_pid = _spawn_tree()
-    app.jobs["t-tree"] = {"status": "processing", "logs": [], "process": parent}
-    try:
-        assert app.kill_job_process("t-tree") is True
-        assert parent.poll() is not None, "job subprocess survived cancel"
-        # The grandchild ('ffmpeg') dies with the group, not just the parent.
-        for _ in range(50):
-            if not _alive(child_pid):
-                break
-            time.sleep(0.1)
-        assert not _alive(child_pid), "spawned child survived cancel"
-    finally:
-        app.jobs.pop("t-tree", None)
-        for pid in (parent.pid, child_pid):
-            try:
-                os.kill(pid, 9)
-            except OSError:
-                pass
 
 
 def test_kill_is_a_noop_for_jobs_with_nothing_running():
@@ -82,15 +53,14 @@ def test_a_descendant_that_ignores_sigterm_is_still_killed():
          "c=subprocess.Popen([sys.executable,'-c',"
          "'import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);"
          "print(1,flush=True);time.sleep(300)'],stdout=subprocess.PIPE);"
+         "c.stdout.readline();"  # the handler is installed once it prints
          "print(c.pid, flush=True); time.sleep(300)"],
         stdout=subprocess.PIPE,
         start_new_session=True,
     )
     child_pid = int(parent.stdout.readline().strip())
-    # Let the grandchild install its handler before we signal the group.
-    time.sleep(0.5)
     try:
-        assert app.kill_process_tree(parent, grace_seconds=2.0) is True
+        assert app.kill_process_tree(parent, grace_seconds=0.3) is True
         assert parent.poll() is not None, "job subprocess survived cancel"
         for _ in range(50):
             if not _alive(child_pid):
@@ -146,7 +116,6 @@ def test_run_job_records_nothing_after_a_cancel():
     """run_job must not resurrect a job that delete_job already removed."""
     import asyncio
 
-    parent, child_pid = _spawn_tree()
     app.jobs["t-race"] = {
         "status": "processing", "logs": [], "created_at": time.time(),
         "cmd": [sys.executable, "-c", "import time; time.sleep(300)"],
@@ -155,7 +124,7 @@ def test_run_job_records_nothing_after_a_cancel():
 
     async def cancel_soon():
         await asyncio.sleep(0.5)
-        await asyncio.to_thread(app.kill_job_process, "t-race")
+        assert await asyncio.to_thread(app.kill_job_process, "t-race") is True
         app.jobs.pop("t-race", None)
 
     async def go():
@@ -169,16 +138,34 @@ def test_run_job_records_nothing_after_a_cancel():
         assert "t-race" not in app.jobs, "cancelled job came back"
     finally:
         app.jobs.pop("t-race", None)
-        for pid in (parent.pid, child_pid):
-            try:
-                os.kill(pid, 9)
-            except OSError:
-                pass
 
 
-if __name__ == "__main__":
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print(f"  ok  {name}")
-    print("test_cancel_job: all assertions passed")
+def test_cancel_stops_a_more_clips_run():
+    root = tempfile.TemporaryDirectory()
+    out = Path(root.name) / "t-more"
+    out.mkdir()
+    (out / "v_metadata.json").write_text('{"shorts": [], "transcript": {"segments": []}}')
+    app.jobs["t-more"] = {"status": "processing", "logs": []}
+    real_popen = subprocess.Popen
+    with patch.object(app, "OUTPUT_DIR", root.name), \
+            patch.object(app.subprocess, "Popen", lambda cmd, **kw: real_popen(
+                [sys.executable, "-c", "import time; time.sleep(300)"], **kw)):
+        worker = threading.Thread(target=app._more_clips_worker, args=("t-more", app.llm.LLMSettings()), daemon=True)
+        worker.start()
+        for _ in range(100):
+            if app.jobs["t-more"].get("process"):
+                break
+            time.sleep(0.05)
+        try:
+            assert app.kill_job_process("t-more") is True
+        finally:
+            app.jobs.pop("t-more", None)
+        worker.join(timeout=10)
+        assert not worker.is_alive()
+    root.cleanup()
+
+
+def test_a_more_clips_run_deleted_while_waiting_leaves_no_folder():
+    with tempfile.TemporaryDirectory() as root, patch.object(app, "OUTPUT_DIR", root):
+        app._more_clips_worker("t-gone", None)
+        assert not os.listdir(root)

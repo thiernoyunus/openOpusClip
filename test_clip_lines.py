@@ -53,7 +53,7 @@ def test_no_word_timings_falls_back_to_the_text(segments):
 
 
 def test_focus_and_more_clips_reach_the_prompt():
-    focus = main.build_more_clips_prompt([[10, 40]], 3, "money {tips}")
+    focus = main.build_more_clips_prompt([[10, 40]], "money {tips}")
     prompt = main.build_viral_prompt(_transcript(_words(("{a}", 0, 1))), 60, moment_prompt=focus)
     assert focus in prompt and "[0.00-1.00] {a}" in prompt
 

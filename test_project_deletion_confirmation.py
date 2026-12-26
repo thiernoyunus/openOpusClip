@@ -20,8 +20,3 @@ def test_delete_reports_whether_the_folder_was_removed():
             result = asyncio.run(app.delete_job("delete-test"))
             assert result["removed"] is True
             assert not folder.exists()
-
-
-if __name__ == "__main__":
-    test_delete_reports_whether_the_folder_was_removed()
-    print("project deletion confirmation passed")

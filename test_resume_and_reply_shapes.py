@@ -1,6 +1,6 @@
 """Self-checks for tolerant clip-reply parsing and Retry from a failed stage.
 
-Run: .venv/bin/python test_resume_and_reply_shapes.py
+Run: .venv/bin/python -m pytest test_resume_and_reply_shapes.py
 """
 import asyncio
 import json
@@ -8,6 +8,8 @@ import os
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
+
+from google import genai
 
 import app
 import main
@@ -38,7 +40,7 @@ def test_bad_clips_are_dropped_and_empty_is_an_error():
     for text in ("[]", '{"error": "no"}', '"just a string"'):
         try:
             main.parse_clip_response(text)
-        except main.ClipReplyShapeError:
+        except main.ReplyShapeError:
             pass
         else:
             raise AssertionError(text)
@@ -57,11 +59,22 @@ def test_bad_reply_is_retried_and_saved():
 
     with tempfile.TemporaryDirectory() as debug_dir:
         with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}):
-            with patch.object(main.llm.genai, "Client", FakeClient):
+            with patch.object(genai, "Client", FakeClient):
                 out = main.get_viral_clips({"segments": [], "text": ""}, 60, max_retries=3, debug_dir=debug_dir)
         assert out["shorts"][0]["start"] == 10.0
         with open(os.path.join(debug_dir, "ai_reply_attempt_1.txt")) as f:
             assert f.read() == '{"oops": 1}'
+
+
+def test_clips_past_the_end_of_the_video_are_cut_off_or_dropped():
+    shorts = [{"start": 5.0, "end": 25.0}, {"start": 100.0, "end": 120.0}, {"start": 19.9, "end": 40.0}]
+    assert main._clips_inside_video({"shorts": shorts}, 20.0)["shorts"] == [{"start": 5.0, "end": 20.0}]
+    try:
+        main._clips_inside_video({"shorts": shorts[1:]}, 20.0)
+    except main.ReplyShapeError:
+        pass
+    else:
+        raise AssertionError("no clip left must ask the model again")
 
 
 def _with_output_dir(fn):
@@ -156,11 +169,3 @@ def test_retry_spec_survives_project_list_rehydration():
         finally:
             app.jobs.pop(job_id, None)
     _with_output_dir(run)
-
-
-if __name__ == "__main__":
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print(f"  ok  {name}")
-    print("test_resume_and_reply_shapes: all assertions passed")

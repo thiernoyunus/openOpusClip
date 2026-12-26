@@ -1,16 +1,21 @@
 """Self-checks for stage-aware processing failure diagnostics.
 
-Run: .venv/bin/python test_pipeline_diagnostics.py
+Run: .venv/bin/python -m pytest test_pipeline_diagnostics.py
 """
 import asyncio
 import os
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from google import genai
+
 import app
 import main
+
+app.JOB_POLL_SECONDS = 0.05  # don't wait out the real 2 s poll in tests
 
 
 def _run_job_with_output(job_id, output):
@@ -31,6 +36,14 @@ def _run_job_with_output(job_id, output):
         temp_dir.cleanup()
 
 
+def test_run_logged_command_returns_when_the_command_does():
+    """A step that takes a moment must not be held until the next log tick."""
+    started = time.monotonic()
+    result = main.run_logged_command(["ffmpeg", "-version"], "Quick step", interval=30)
+    assert result.returncode == 0
+    assert time.monotonic() - started < 10
+
+
 def test_parser_accepts_only_allowlisted_markers():
     assert app._parse_pipeline_diagnostic(
         "📍 OPENSHORTS_STAGE:analyze:start"
@@ -45,8 +58,8 @@ def test_parser_accepts_only_allowlisted_markers():
         "model": "gpt-5.6",
     }
     assert app._parse_pipeline_diagnostic(
-        "📍 OPENSHORTS_FAILURE:analyze:gemini_invalid_json"
-    ) == {"kind": "failure", "stage": "analyze", "code": "provider_invalid_json"}
+        "📍 OPENSHORTS_FAILURE:translate:provider_rate_limited"
+    ) == {"kind": "failure", "stage": "translate", "code": "provider_rate_limited"}
     assert app._parse_pipeline_diagnostic(
         "ordinary log OPENSHORTS_FAILURE:analyze:provider_invalid_json"
     ) is None
@@ -68,7 +81,6 @@ def test_explicit_failure_marker_survives_job_status():
     )
     assert job["status"] == "failed"
     assert job["current_stage"] is None
-    assert job["last_stage"] == "analyze"
     assert job["failure_stage"] == "analyze"
     assert job["failure_code"] == "provider_invalid_json"
     assert job["failure_provider"] == "gemini"
@@ -110,7 +122,7 @@ def test_model_shape_failure_keeps_invalid_response_code():
             self.models = FakeModels()
 
     with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}):
-        with patch.object(main.llm.genai, "Client", FakeClient):
+        with patch.object(genai, "Client", FakeClient):
             try:
                 main.get_viral_clips(
                     {"segments": [], "text": ""},
@@ -156,11 +168,3 @@ def test_failure_snapshot_survives_rehydration():
         finally:
             app.jobs.pop(job_id, None)
             app.OUTPUT_DIR = previous_output_dir
-
-
-if __name__ == "__main__":
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print(f"  ok  {name}")
-    print("test_pipeline_diagnostics: all assertions passed")

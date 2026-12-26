@@ -20,7 +20,8 @@
 //
 // Signing: on macOS the identity is left to electron-builder's automatic
 // discovery, which picks the "Developer ID Application" cert from the login
-// keychain. Set CSC_IDENTITY_AUTO_DISCOVERY=false to produce an unsigned build.
+// keychain. Set CSC_IDENTITY_AUTO_DISCOVERY=false and OPENSHORTS_SKIP_NOTARIZE=1
+// to produce an unsigned build.
 // Windows builds are unsigned for now — there is no code-signing certificate,
 // so SmartScreen shows a "Windows protected your PC" warning on first run.
 // That is expected; buying an EV/OV cert and setting CSC_LINK + CSC_KEY_PASSWORD
@@ -33,8 +34,8 @@
 // assembled or smoke-tested from macOS. See .github/workflows/desktop-windows.yml.
 
 const path = require('node:path');
-const fs = require('node:fs');
 const { execFileSync } = require('node:child_process');
+const loadEnv = require('./scripts/load-env');
 const prunePythonBytecode = require('./scripts/prune-python-bytecode');
 const checkMacUpdateZip = require('./scripts/check-mac-update-zip');
 const { updateFeed, validateMacUpdateConfig, writeMacUpdateConfig } = require('./scripts/mac-update-config');
@@ -53,27 +54,11 @@ const { updateFeed, validateMacUpdateConfig, writeMacUpdateConfig } = require('.
 // mapping electron-builder finds no credentials, logs "skipped macOS
 // notarization", and happily ships unstapled artifacts. 1.0.17 was built that
 // way and needed the DMGs notarized by hand afterwards.
-const DEFAULT_TEAM_ID = '257JN3YM2Y';
-
-const loadNotarizeCredentials = () => {
-  const envPath = path.join(__dirname, '.env');
-  if (fs.existsSync(envPath)) {
-    for (const line of fs.readFileSync(envPath, 'utf8').split('\n')) {
-      const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)$/);
-      if (!m) continue;
-      const [, key, rawValue] = m;
-      if (process.env[key]) continue; // a real env var always wins
-      process.env[key] = rawValue.trim().replace(/^["']|["']$/g, '');
-    }
-  }
-  // Map .env's name onto the one electron-builder actually reads.
-  if (!process.env.APPLE_APP_SPECIFIC_PASSWORD && process.env.APP_SPECIFIC_PASSWORD) {
-    process.env.APPLE_APP_SPECIFIC_PASSWORD = process.env.APP_SPECIFIC_PASSWORD;
-  }
-  if (!process.env.APPLE_TEAM_ID) process.env.APPLE_TEAM_ID = DEFAULT_TEAM_ID;
-};
-
-loadNotarizeCredentials();
+loadEnv();
+// Map .env's name onto the one electron-builder actually reads.
+if (!process.env.APPLE_APP_SPECIFIC_PASSWORD && process.env.APP_SPECIFIC_PASSWORD) {
+  process.env.APPLE_APP_SPECIFIC_PASSWORD = process.env.APP_SPECIFIC_PASSWORD;
+}
 
 // Opt out deliberately (local test builds): OPENSHORTS_SKIP_NOTARIZE=1.
 const notarizeSkipped = process.env.OPENSHORTS_SKIP_NOTARIZE === '1';
@@ -82,8 +67,6 @@ const notarizeSkipped = process.env.OPENSHORTS_SKIP_NOTARIZE === '1';
 // backstop below — afterSign does NOT always run (see there).
 const verifiedApps = new Set();
 
-// electron-builder calls this for each target platform+arch, so both are
-// authoritative; the env var is only a fallback for direct/manual invocations.
 const stageFor = (platform, arch) => {
   if (platform === 'win32') return '../desktop-stage-win-x64';
   return arch === 'x64' ? '../desktop-stage-x64' : '../desktop-stage';
@@ -93,17 +76,13 @@ module.exports = {
   appId: 'com.openopusclip.desktop',
   productName: 'openOpusClip',
   asar: true,
-  files: ['main.js', 'preload.js', 'telemetry.js', 'updater-categories.js', 'youtube-auth.js', 'package.json'],
-
-  // Resolved per-platform/arch in the beforePack hook below.
-  extraResources: [
-    {
-      from: stageFor(process.env.OPENSHORTS_TARGET_PLATFORM, process.env.OPENSHORTS_TARGET_ARCH),
-      to: 'stage',
-    },
-  ],
+  files: ['main.js', 'preload.js', 'telemetry.js', 'updater-categories.js', 'youtube-auth.js', 'python-cache.js', 'package.json'],
 
   mac: {
+    // `false` is the only thing that stops electron-builder notarizing. Without
+    // it, a Mac with credentials in electron/.env still uploads the whole app
+    // to Apple and waits, even though OPENSHORTS_SKIP_NOTARIZE=1 was set.
+    ...(notarizeSkipped ? { notarize: false } : {}),
     category: 'public.app-category.video',
     // The bundled MLX libraries require macOS 14 or later.
     minimumSystemVersion: '14.0.0',
@@ -118,8 +97,8 @@ module.exports = {
     // This is the single biggest cost in packaging. @electron/osx-sign walks the
     // whole bundle and spawns one `codesign` process PER FILE, and each one makes
     // a network round-trip to Apple's timestamp server. Our staged runtime is
-    // ~40,000 files, of which only ~420 are actual binaries (.so/.dylib/
-    // extensionless executables). The other ~39,000 are Python source, bytecode
+    // ~40,000 files, of which only a few percent are actual binaries
+    // (.so/.dylib/extensionless executables). The rest are Python source, bytecode
     // caches, C headers, and JSON — ~11,000 .py and ~10,000 .pyc alone. Signing
     // those individually is what turned packaging into a 10-20 minute job.
     //
@@ -204,9 +183,6 @@ module.exports = {
 
   publish: updateFeed,
 
-  // Swap in the correct stage before each target is packed. electron-builder
-  // reads extraResources per-target, so mutating it here is what makes a single
-  // `--arm64 --x64` invocation bundle the right runtime in each .app.
   // Refuse to ship a macOS build that was not notarized.
   //
   // The failure this guards is SILENT: with no credentials electron-builder
@@ -271,6 +247,9 @@ module.exports = {
     return [];
   },
 
+  // Swap in the correct stage before each target is packed. electron-builder
+  // reads extraResources per-target, so mutating it here is what makes a single
+  // `--arm64 --x64` invocation bundle the right runtime in each .app.
   beforePack: async (context) => {
     // Use builder-util's own enum->name mapping rather than comparing the
     // numeric Arch value by hand (ia32=0, x64=1, armv7l=2, arm64=3).

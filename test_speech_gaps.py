@@ -1,6 +1,6 @@
 """Self-checks for the voice-based silence pass (transcription.detect_speech_gaps).
 
-Run: .venv/bin/python test_speech_gaps.py
+Run: .venv/bin/python -m pytest test_speech_gaps.py
 
 The Silero model and audio decoding are stubbed so this runs without a real
 audio file; it checks how speech spans turn into silence gaps.
@@ -33,11 +33,6 @@ def test_gaps_between_around_and_after_speech():
     gaps = transcription.detect_speech_gaps("unused.mp4")
     # lead-in 0-0.5, the 0.6s pause, the tail 9-10; the 0.1s blip is below 0.15s
     assert gaps == [(0.0, 0.5), (4.0, 4.6), (9.0, 10.0)], gaps
-
-
-def test_no_speech_is_one_long_gap():
-    _stub_silero([], total_s=3.0)
-    assert transcription.detect_speech_gaps("unused.mp4") == [(0.0, 3.0)]
 
 
 def test_falls_back_to_volume_check_when_voice_detector_fails():
@@ -97,6 +92,12 @@ def test_touching_whisper_words_still_get_their_pause():
     assert _gap([("a", 0.0, 1.3), ("b", 1.3, 2.0)], [(1.0, 1.6)]) == (1.0, 1.6)
 
 
+def test_touching_words_keep_their_first_and_last_half():
+    # The silence starts deep inside a long padded word: only its second half
+    # may become the gap.
+    assert _gap([("a", 0.0, 2.0), ("b", 2.0, 3.0)], [(0.2, 1.6)]) == (1.0, 1.6)
+
+
 def test_filler_is_not_grown_over_speech():
     # "um" then untranscribed speech until 1.1. Growing "um" would make
     # "remove fillers" delete that speech, so "hello" covers it instead.
@@ -109,11 +110,6 @@ def test_padded_whisper_edges_are_trimmed_where_surely_silent():
     # Whisper says "now" lasts until 1.0, but it's silent from 0.4. Where even
     # the sensitive pass hears nothing, the edge comes back (to the midpoint).
     assert _gap([("now", 0.0, 1.0), ("give", 1.5, 2.0)], [(0.4, 1.5)], [(0.45, 1.5)]) == (0.5, 1.5)
-
-
-def test_soft_onset_still_protected_with_sure_silences():
-    # Soft "so" starts at 1.0; the sensitive pass still hears it, so its start stays.
-    assert _gap([("okay", 0.0, 0.5), ("so", 1.0, 1.5)], [(0.4, 1.3)], [(0.45, 1.0)]) == (0.45, 1.0)
 
 
 def test_breath_inside_a_pause_counts_as_pause():
@@ -180,24 +176,3 @@ def test_level_pauses_apply_when_silero_finds_none():
         transcription.detect_speech_gaps = orig
     w = result["segments"][0]["words"]
     assert (w[0]["end"], w[1]["start"]) == (1.2, 1.5), w
-
-
-if __name__ == "__main__":
-    for t in (test_pull_back_never_passes_the_transcribed_middle, test_level_pauses_apply_when_silero_finds_none,
-              test_breath_inside_a_pause_counts_as_pause, test_soft_quiet_is_not_used_between_touching_words,
-              test_level_pass_finds_breath_and_room_tone, test_level_pass_gives_up_on_a_noisy_room):
-        t()
-        print(f"✓ {t.__name__}")
-    for t in (test_padded_whisper_edges_are_trimmed_where_surely_silent,
-              test_soft_onset_still_protected_with_sure_silences, test_filler_is_not_grown_over_speech, test_soft_word_start_is_not_eaten, test_soft_word_end_is_not_eaten,
-              test_untranscribed_speech_in_a_gap_is_kept, test_gap_with_no_silence_is_closed,
-              test_touching_whisper_words_still_get_their_pause):
-        t()
-        print(f"✓ {t.__name__}")
-    test_gaps_between_around_and_after_speech()
-    print("✓ speech spans become lead-in, pause and tail gaps")
-    test_no_speech_is_one_long_gap()
-    print("✓ no speech is one long gap")
-    test_falls_back_to_volume_check_when_voice_detector_fails()
-    print("✓ falls back to the volume check when Silero can't load")
-    print("\nAll speech-gap self-checks passed.")

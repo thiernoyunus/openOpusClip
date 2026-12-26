@@ -1,4 +1,4 @@
-import type { CropRect, CameraKeyframe, FaceTrack } from "./types";
+import type { CropRect, CameraKeyframe, FaceTrack, FramingSegment } from "./types";
 
 // --- pure helpers (deterministic per frame: required for server rendering) ---
 
@@ -37,7 +37,7 @@ export const interpolateCrop = (
   const i = lowerBoundByFrame(keyframes, frame);
   const a = keyframes[i - 1];
   const b = keyframes[i];
-  const t = b.frame === a.frame ? 0 : (frame - a.frame) / (b.frame - a.frame);
+  const t = (frame - a.frame) / (b.frame - a.frame);
   return {
     x: lerp(a.x, b.x, t),
     y: lerp(a.y, b.y, t),
@@ -103,13 +103,13 @@ const medianFaceSize = (
       (s) => s.frame >= range.from && s.frame < range.to
     );
     // A clip with no samples of its own still needs a size to draw with:
-    // widen to the gap-fallback reach, then give up and use the whole track.
+    // widen to the gap-fallback reach. Nothing there either means
+    // smoothedFaceRect finds no face at all, so the size is never used.
     if (scoped.length === 0) {
       scoped = track.samples.filter(
         (s) => s.frame >= range.from - SAMPLE_REACH && s.frame < range.to + SAMPLE_REACH
       );
     }
-    if (scoped.length === 0) scoped = track.samples;
   }
   const mid = (xs: number[]) => xs.sort((a, b) => a - b)[xs.length >> 1];
   const size = {
@@ -129,8 +129,8 @@ const atCenter = (
 
 /**
  * Smoothed face rect at a frame: the face CENTER averaged over a
- * +/-SMOOTH_WINDOW source-frame window, at the median SIZE for the same
- * window. `range` is the clip being rendered (omitted = the whole track); both
+ * +/-SMOOTH_WINDOW source-frame window, at the clip's one median SIZE (see
+ * medianFaceSize). `range` is the clip being rendered (omitted = the whole track); both
  * the average and the median stay inside it, because a face track can survive
  * a scene cut and averaging across one would open the new shot framed
  * somewhere between the two positions. Falls back to the nearest sample within
@@ -220,4 +220,55 @@ export const centerCrop = (
     w: cropWpx / srcW,
     h: cropHpx / srcH,
   };
+};
+
+export interface PanelRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  /** Screen/gameplay capture panel: show the whole frame (contain), not a face crop. */
+  content?: boolean;
+}
+
+/** Panel grid per layout for a canvas of width x height px. */
+export const panelsForLayout = (
+  layout: FramingSegment["layout"],
+  width: number,
+  height: number
+): PanelRect[] => {
+  switch (layout) {
+    case "split":
+      return [
+        { left: 0, top: 0, width, height: height / 2 },
+        { left: 0, top: height / 2, width, height: height / 2 },
+      ];
+    case "three":
+      return [
+        { left: 0, top: 0, width, height: height / 3 },
+        { left: 0, top: height / 3, width, height: height / 3 },
+        { left: 0, top: (2 * height) / 3, width, height: height / 3 },
+      ];
+    case "four":
+      return [
+        { left: 0, top: 0, width: width / 2, height: height / 2 },
+        { left: width / 2, top: 0, width: width / 2, height: height / 2 },
+        { left: 0, top: height / 2, width: width / 2, height: height / 2 },
+        { left: width / 2, top: height / 2, width: width / 2, height: height / 2 },
+      ];
+    case "screenshare":
+      // screen capture on top 60%, speaker bottom 40%
+      return [
+        { left: 0, top: 0, width, height: height * 0.6, content: true },
+        { left: 0, top: height * 0.6, width, height: height * 0.4 },
+      ];
+    case "gameplay":
+      // speaker top 30%, gameplay bottom 70%
+      return [
+        { left: 0, top: 0, width, height: height * 0.3 },
+        { left: 0, top: height * 0.3, width, height: height * 0.7, content: true },
+      ];
+    default:
+      return [{ left: 0, top: 0, width, height }];
+  }
 };

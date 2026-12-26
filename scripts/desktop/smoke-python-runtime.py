@@ -9,6 +9,7 @@ onnxruntime; the real failure only appears when the VAD model is created.
 import argparse
 import importlib.util
 import os
+import sys
 import tempfile
 
 
@@ -27,7 +28,7 @@ os.environ["OPENSHORTS_UPLOAD_DIR"] = os.path.join(smoke_tmp.name, "uploads")
 os.environ["OPENSHORTS_OUTPUT_DIR"] = os.path.join(smoke_tmp.name, "output")
 # A packaged app's Resources directory is read-only after signing. Never let a
 # verification run create or rewrite __pycache__ files inside that bundle.
-os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+sys.dont_write_bytecode = True
 
 import numpy as np
 import torch
@@ -41,7 +42,6 @@ import yt_dlp
 import fastapi
 import PIL
 import scenedetect
-import boto3
 import httpx
 import keyring
 from google import genai
@@ -62,7 +62,6 @@ import transcription_worker
 import transcription
 import word_align
 import ffmpeg_utils
-import s3_uploader
 
 # Apple Silicon uses MLX Whisper first and only falls back to Faster-Whisper on
 # failure, so check that optional native backend when this stage includes it.

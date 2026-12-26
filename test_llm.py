@@ -3,6 +3,8 @@
 import json
 
 import httpx
+import pytest
+from google import genai
 
 import llm
 
@@ -62,7 +64,7 @@ def test_openai_compatible_call_returns_gemini_shape(monkeypatch):
     }))
     ai = llm.build_settings(provider="openrouter", api_key="k", model="x-ai/grok-4.7")
     resp = llm.make_client(ai).models.generate_content(
-        model=ai.model, contents="prompt", config=llm.genai.types.GenerateContentConfig(
+        model=ai.model, contents="prompt", config=genai.types.GenerateContentConfig(
             response_mime_type="application/json"))
     assert json.loads(resp.text) == {"shorts": []}
     assert calls[0]["url"] == "https://openrouter.ai/api/v1/chat/completions"
@@ -98,6 +100,14 @@ def test_claude_uses_native_messages_api(monkeypatch):
     assert resp.usage_metadata.prompt_token_count == 10
 
 
+def test_anthropic_format_without_a_key_sends_no_empty_bearer(monkeypatch):
+    calls = _stub_post(monkeypatch, _Resp(200, {"content": [], "usage": {}}))
+    ai = llm.build_settings(provider="custom", model="m", base_url="http://localhost:1234/v1",
+                            api_format="anthropic")
+    llm.make_client(ai).generate(ai.model, "p", wants_json=False)
+    assert calls[0]["headers"] == {"anthropic-version": "2023-06-01"}
+
+
 def test_errors_lead_with_status_code_for_retry_logic(monkeypatch):
     _stub_post(monkeypatch, _Resp(429, {"error": "rate limited"}))
     ai = llm.build_settings(provider="deepseek", api_key="k", model="deepseek-v4-pro")
@@ -128,12 +138,9 @@ def test_model_list_filters_and_orders(monkeypatch):
     ]
 
 
-def test_trailer_cost_total_survives_providers_without_prices(monkeypatch):
-    """DeepSeek run crashed adding None costs; the total is now just unknown."""
-    import main
-    assert main._sum_costs([None, None]) is None
-    assert main._sum_costs([0.5, None]) is None
-    assert main._sum_costs([0.5, 0.25]) == 0.75
+def test_read_timeouts_are_retried():
+    """httpx words a read timeout as "timed out", without the word "timeout"."""
+    assert llm.is_retryable_provider_error(httpx.ReadTimeout("The read operation timed out"))
 
 
 def test_failure_labels_follow_the_chosen_provider(monkeypatch):
@@ -160,7 +167,7 @@ def test_gemini_list_keeps_only_gemini_text_models(monkeypatch):
                                    "gemini-2.5-flash-preview-tts", "gemma-4-27b-it",
                                    "gemini-2.5-flash-native-audio-latest", "gemini-live-2.5-flash")]
 
-    monkeypatch.setattr(llm.genai, "Client", Client)
+    monkeypatch.setattr(genai, "Client", Client)
     ai = llm.build_settings(api_key="k", require_model=False)
     assert sorted(m["id"] for m in llm.list_models(ai)) == ["gemini-3.1-pro-preview", "gemini-3.6-flash"]
 
@@ -192,3 +199,7 @@ def test_built_in_providers_ignore_a_requested_base_url():
         ai = llm.build_settings(provider=provider, api_key="k", model="m",
                                 base_url="https://attacker.example/v1")
         assert ai.base_url == llm.PROVIDERS[provider]["base_url"]
+
+
+if __name__ == "__main__":  # without this, `python test_llm.py` "passes" having run nothing
+    raise SystemExit(pytest.main([__file__]))

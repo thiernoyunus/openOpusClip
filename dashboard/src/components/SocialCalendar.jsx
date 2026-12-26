@@ -1,12 +1,13 @@
-import { useState, useEffect, useCallback } from 'react';
-import { Calendar, ChevronLeft, ChevronRight, RotateCcw, Loader2, X, Trash2, Clock, ExternalLink, Instagram, Youtube, Video, Globe, AlertCircle, Eye, Heart, MessageCircle, Share2, TrendingUp, Users } from 'lucide-react';
+import { useState, useEffect, useCallback, useRef } from 'react';
+import { Calendar, ChevronLeft, ChevronRight, RotateCcw, Loader2, X, Trash2, Clock, ExternalLink, AlertCircle, Eye, Heart, MessageCircle, Share2, TrendingUp, Users } from 'lucide-react';
 import { getApiUrl } from '../config';
+import { readErrorMessage } from '../lib/readErrorMessage';
+import { parseZernioError } from '../lib/zernioError';
+import { PlatformIcon } from './social';
 
-const PlatformIcon = ({ platform, size = 13 }) => {
-  if (platform === 'tiktok') return <Video size={size} className="text-cyan-400" />;
-  if (platform === 'instagram') return <Instagram size={size} className="text-pink-400" />;
-  if (platform === 'youtube') return <Youtube size={size} className="text-red-400" />;
-  return <Globe size={size} className="text-zinc-400" />;
+const failure = async (res) => {
+  const detail = await readErrorMessage(res, `the server answered ${res.status}`);
+  return new Error(parseZernioError(detail)?.error || detail);
 };
 
 const STATUS_STYLES = {
@@ -26,69 +27,118 @@ const fmtNum = (n) => {
   return String(n);
 };
 
+// The last answers from Zernio, so coming back shows them at once while a fresh
+// copy loads. Memory only: gone on page reload, never written to storage.
+const MAX_REMEMBERED = 24;
+let rememberedPosts = new Map(); // Zernio key + month -> posts
+const rememberedStats = new Map(); // Zernio key + account -> analytics
+
+const remember = (map, key, value) => {
+  map.delete(key); // re-adding moves it to the newest end
+  map.set(key, value);
+  if (map.size > MAX_REMEMBERED) map.delete(map.keys().next().value);
+};
+
+// A new Map rather than clear(), so a request already under way can tell that
+// its answer may predate the change.
+const forgetPosts = () => { rememberedPosts = new Map(); };
+
 export default function SocialCalendar({ zernioKey, accounts = [], onGoToSettings }) {
   const [view, setView] = useState('calendar'); // 'calendar' | 'analytics'
   const [cursor, setCursor] = useState(() => { const d = new Date(); d.setDate(1); d.setHours(0, 0, 0, 0); return d; });
   const [posts, setPosts] = useState([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(false); // false | 'first' | 'refresh'
   const [error, setError] = useState(null);
   const [selectedPost, setSelectedPost] = useState(null);
   const [rescheduleDate, setRescheduleDate] = useState('');
   const [busy, setBusy] = useState(false);
+  const [changes, setChanges] = useState(0); // bumped after a reschedule/delete to reload
+  // Number of the newest request; replies to older ones are ignored.
+  const postsRequest = useRef(0);
+  const statsRequest = useRef(0);
 
   // Analytics state
   const [statsAccountId, setStatsAccountId] = useState('all');
   const [stats, setStats] = useState(null);
-  const [statsLoading, setStatsLoading] = useState(false);
+  const [statsLoading, setStatsLoading] = useState(false); // same values as loading
   const [statsError, setStatsError] = useState(null);
 
   const headers = { 'X-Zernio-Key': zernioKey };
 
   const monthBounds = (d) => {
-    const from = new Date(d.getFullYear(), d.getMonth(), 1);
-    const to = new Date(d.getFullYear(), d.getMonth() + 1, 0);
+    // A day wider on each side: these become UTC days, and the grid keeps only
+    // the posts that fall in this month locally.
+    const from = new Date(d.getFullYear(), d.getMonth(), 0);
+    const to = new Date(d.getFullYear(), d.getMonth() + 1, 2);
     const iso = (x) => x.toISOString().slice(0, 10);
     return { dateFrom: iso(from), dateTo: iso(to) };
   };
 
   const fetchPosts = useCallback(async () => {
     if (!zernioKey) return;
-    setLoading(true);
+    const request = ++postsRequest.current;
+    const { dateFrom, dateTo } = monthBounds(cursor);
+    const key = `${zernioKey}|${dateFrom}`;
+    const known = rememberedPosts.get(key);
+    if (known) setPosts(known);
+    setLoading(known ? 'refresh' : 'first');
     setError(null);
     try {
-      const { dateFrom, dateTo } = monthBounds(cursor);
-      const res = await fetch(getApiUrl(`/api/social/posts?dateFrom=${dateFrom}&dateTo=${dateTo}&limit=100`), { headers });
-      if (!res.ok) throw new Error(await res.text());
-      const data = await res.json();
-      setPosts(Array.isArray(data) ? data : data.posts || []);
+      let askedWith, data;
+      do { // ask again if a post was changed while waiting
+        askedWith = rememberedPosts;
+        const res = await fetch(getApiUrl(`/api/social/posts?dateFrom=${dateFrom}&dateTo=${dateTo}&limit=100`), { headers });
+        if (!res.ok) throw await failure(res);
+        data = await res.json();
+        if (request !== postsRequest.current) return;
+      } while (askedWith !== rememberedPosts);
+      const fresh = Array.isArray(data) ? data : data.posts || [];
+      remember(rememberedPosts, key, fresh);
+      setPosts(fresh);
     } catch (e) {
+      if (request !== postsRequest.current) return;
       setError(`Could not load posts: ${e.message}`);
-      setPosts([]);
+      setPosts(rememberedPosts.get(key) || []);
     } finally {
-      setLoading(false);
+      if (request === postsRequest.current) setLoading(false);
     }
   }, [zernioKey, cursor]);
 
-  useEffect(() => { if (view === 'calendar') fetchPosts(); }, [fetchPosts, view]);
+  useEffect(() => { if (view === 'calendar') fetchPosts(); }, [fetchPosts, view, changes]);
 
   const fetchStats = useCallback(async () => {
     if (!zernioKey) return;
-    setStatsLoading(true);
+    const request = ++statsRequest.current;
+    const key = `${zernioKey}|${statsAccountId}`;
+    const known = rememberedStats.get(key);
+    setStats(known || null);
+    setStatsLoading(known ? 'refresh' : 'first');
     setStatsError(null);
     try {
       const qs = statsAccountId !== 'all' ? `?accountId=${statsAccountId}` : '';
       const res = await fetch(getApiUrl(`/api/social/analytics${qs}`), { headers });
-      if (!res.ok) throw new Error(await res.text());
-      setStats(await res.json());
+      if (!res.ok) throw await failure(res);
+      const fresh = await res.json();
+      if (request !== statsRequest.current) return;
+      remember(rememberedStats, key, fresh);
+      setStats(fresh);
     } catch (e) {
-      setStatsError(`Could not load analytics: ${e.message}`);
-      setStats(null);
+      if (request === statsRequest.current) setStatsError(`Could not load analytics: ${e.message}`);
     } finally {
-      setStatsLoading(false);
+      if (request === statsRequest.current) setStatsLoading(false);
     }
   }, [zernioKey, statsAccountId]);
 
   useEffect(() => { if (view === 'analytics') fetchStats(); }, [fetchStats, view]);
+
+  // Take the changed post off the screen, forget every month (it may have moved
+  // to another one) and reload whichever month is showing now.
+  const afterPostChanged = (id) => {
+    forgetPosts();
+    setPosts((shown) => shown.filter((p) => p._id !== id));
+    setSelectedPost(null);
+    setChanges((n) => n + 1);
+  };
 
   const handleReschedule = async () => {
     if (!selectedPost || !rescheduleDate) return;
@@ -102,9 +152,8 @@ export default function SocialCalendar({ zernioKey, accounts = [], onGoToSetting
           timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         }),
       });
-      if (!res.ok) throw new Error(await res.text());
-      setSelectedPost(null);
-      fetchPosts();
+      if (!res.ok) throw await failure(res);
+      afterPostChanged(selectedPost._id);
     } catch (e) {
       alert(`Reschedule failed: ${e.message}`);
     } finally {
@@ -118,9 +167,8 @@ export default function SocialCalendar({ zernioKey, accounts = [], onGoToSetting
     setBusy(true);
     try {
       const res = await fetch(getApiUrl(`/api/social/posts/${selectedPost._id}`), { method: 'DELETE', headers });
-      if (!res.ok) throw new Error(await res.text());
-      setSelectedPost(null);
-      fetchPosts();
+      if (!res.ok) throw await failure(res);
+      afterPostChanged(selectedPost._id);
     } catch (e) {
       alert(`Delete failed: ${e.message}`);
     } finally {
@@ -196,12 +244,17 @@ export default function SocialCalendar({ zernioKey, accounts = [], onGoToSetting
               <button onClick={() => setView('analytics')} className={`px-3 py-1.5 border-l border-edge transition-colors ${view === 'analytics' ? 'bg-surface2 text-fg' : 'text-muted hover:text-fg'}`}>Analytics</button>
             </div>
           </div>
-          <button
-            onClick={() => (view === 'calendar' ? fetchPosts() : fetchStats())}
-            className="flex items-center gap-1.5 text-xs text-muted hover:text-fg border border-edge hover:bg-white/5 px-2.5 py-1.5 rounded-lg transition-colors"
-          >
-            <RotateCcw size={13} /> Refresh
-          </button>
+          <div className="flex items-center gap-3">
+            {(view === 'calendar' ? loading : statsLoading) === 'refresh' && (
+              <span role="status" className="text-[11px] text-muted">Refreshing…</span>
+            )}
+            <button
+              onClick={() => (view === 'calendar' ? fetchPosts() : fetchStats())}
+              className="flex items-center gap-1.5 text-xs text-muted hover:text-fg border border-edge hover:bg-white/5 px-2.5 py-1.5 rounded-lg transition-colors"
+            >
+              <RotateCcw size={13} /> Refresh
+            </button>
+          </div>
         </div>
 
         {view === 'calendar' && (
@@ -258,12 +311,12 @@ export default function SocialCalendar({ zernioKey, accounts = [], onGoToSetting
               })}
             </div>
 
-            {loading && (
+            {loading === 'first' && (
               <div className="flex items-center justify-center gap-2 text-muted text-xs py-6">
                 <Loader2 size={14} className="animate-spin" /> Loading posts...
               </div>
             )}
-            {!loading && posts.length === 0 && !error && (
+            {!loading && Object.keys(postsByDay).length === 0 && !error && (
               <p className="text-center text-xs text-muted py-6">No posts scheduled this month. Use the Share button on a clip to schedule one.</p>
             )}
           </>
@@ -296,7 +349,7 @@ export default function SocialCalendar({ zernioKey, accounts = [], onGoToSetting
               </div>
             )}
 
-            {statsLoading ? (
+            {statsLoading === 'first' ? (
               <div className="flex items-center justify-center gap-2 text-muted text-xs py-16">
                 <Loader2 size={14} className="animate-spin" /> Loading analytics...
               </div>
@@ -372,7 +425,7 @@ export default function SocialCalendar({ zernioKey, accounts = [], onGoToSetting
               <Clock size={13} />
               {new Date(selectedPost.scheduledFor || selectedPost.publishedAt || selectedPost.createdAt).toLocaleString()}
               <span className="flex items-center gap-1.5 ml-auto">
-                {(selectedPost.platforms || []).map((pl, i) => <PlatformIcon key={i} platform={pl.platform} />)}
+                {(selectedPost.platforms || []).map((pl, i) => <PlatformIcon key={i} platform={pl.platform} size={13} />)}
               </span>
             </div>
 

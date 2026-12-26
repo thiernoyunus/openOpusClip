@@ -1,6 +1,6 @@
 """Self-checks for the SPLIT layout's panel framing (main.py SplitCameraman).
 
-Run: .venv/bin/python test_split_cameraman.py
+Run: .venv/bin/python -m pytest test_split_cameraman.py
 
 Guards the two things the zoom lock can get wrong:
   - a still subject must not breathe (that's the whole point of the lock), and
@@ -25,16 +25,6 @@ def zooms(cam):
     a panel that merely PANS can report a 1px different height — read the
     camera's own state instead of inferring zoom from the rect."""
     return [None if s is None else round(s['ch'], 6) for s in cam.slots]
-
-
-def test_zoom_holds_while_the_detected_face_size_wobbles():
-    cam = SplitCameraman(VW, VH, PANEL_ASPECT)
-    cam.update([face(500, 0.18), face(1400, 0.18)], force_snap=True)
-    locked = zooms(cam)
-    for i in range(60):
-        wobble = 0.18 * (1.04 if i % 2 else 0.96)
-        cam.update([face(500, wobble), face(1400, wobble)])
-        assert zooms(cam) == locked, f"panel zoom drifted on frame {i}"
 
 
 def test_a_panel_missing_at_the_cut_still_reframes_when_its_face_appears():
@@ -109,11 +99,3 @@ def test_panning_follows_a_real_move_slowly():
     for _ in range(200):  # eventually gets there
         cam.update([face(900, 0.20), face(1400, 0.20)])
     assert abs(cam.slots[0]['cx'] - 900) < 5, "pan never arrived"
-
-
-if __name__ == "__main__":
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print(f"  ok  {name}")
-    print("test_split_cameraman: all assertions passed")

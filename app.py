@@ -1,10 +1,16 @@
 import os
+import errno
+import ssl
+import tempfile
+from contextlib import suppress
+from fastapi.routing import APIRoute
 import uuid
 import subprocess
 import threading
 import json
 import shutil
 import glob
+import hmac
 import re
 import signal
 import time
@@ -13,17 +19,19 @@ import sys
 import queue as _queue
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
-from typing import Dict, Optional, List
+from typing import Dict, List, Literal, Optional
 from urllib.parse import quote, unquote, urlparse
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, Header, BackgroundTasks
+from http.cookiejar import CookieJar, DefaultCookiePolicy
+
+import httpx
+from fastapi import FastAPI, UploadFile, File, Form, Body, HTTPException, Request, Header, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from s3_uploader import upload_job_artifacts, delete_job_files, upload_job_file
-import transcription
+from ffmpeg_utils import ffprobe_json
 from transcription import WHISPER_ALIASES, WHISPER_MODELS
-from gemini_models import DEFAULT_GEMINI_MODEL, get_gemini_model
 import llm
 import translate as translate_mod
 import chatgpt_auth
@@ -34,6 +42,13 @@ except ImportError:  # Optional until the app environment is upgraded.
     keyring = None
 
 load_dotenv()
+
+# Windows pipes default to the system code page, where printing an emoji raises.
+# The env var covers every child process; this process has already started.
+os.environ.setdefault("PYTHONUTF8", "1")
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
 
 # Constants
 # Overridable so the app can run inside a read-only packaged bundle (e.g. a
@@ -46,8 +61,13 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 # Configuration
 # One job at a time by default — safe for laptops. Set higher (e.g. 4-5) on
 # servers with plenty of RAM/cores; each job is a full main.py subprocess.
+JOB_POLL_SECONDS = 2.0  # how often run_job checks on a running job
 MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "1"))
 MAX_FILE_SIZE_MB = 2048  # 2GB limit
+# Set by the desktop app at every launch; empty (= no path hand-over) elsewhere.
+# Popped so the job processes we start don't inherit it.
+LOCAL_FILE_SECRET = os.environ.pop("OPENSHORTS_LOCAL_FILE_SECRET", "")
+local_files: Dict[str, str] = {}  # one-time token -> our copy in UPLOAD_DIR
 # Output projects are kept until the user deletes them by default. Set
 # JOB_RETENTION_SECONDS > 0 to auto-purge finished projects older than that many
 # seconds (0 / unset = permanent). Raw uploads are transient inputs and still get
@@ -80,21 +100,14 @@ PIPELINE_FAILURE_CODES = frozenset({
     "metadata_missing", "youtube_auth_required", "process_exit",
     "backend_execution_error", "unknown",
 })
-PIPELINE_FAILURE_CODE_ALIASES = {
-    # Accept markers from a worker that was started just before an app update.
-    "gemini_missing_api_key": "provider_missing_credentials",
-    "gemini_request_error": "provider_request_error",
-    "gemini_invalid_json": "provider_invalid_json",
-    "gemini_invalid_response": "provider_invalid_response",
-    "gemini_error": "provider_error",
-}
 _PIPELINE_PROVIDER_VALUE = r"[A-Za-z0-9][A-Za-z0-9._/-]{0,63}"
 _PIPELINE_MODEL_VALUE = r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}"
+_PIPELINE_STAGE_NAMES = "|".join(sorted(PIPELINE_STAGES))
 _PIPELINE_STAGE_RE = re.compile(
-    r"(?:📍\s*)?OPENSHORTS_STAGE:(download|transcribe|analyze|extract|reframe|finalize):(start|done)\s*$"
+    rf"(?:📍\s*)?OPENSHORTS_STAGE:({_PIPELINE_STAGE_NAMES}):(start|done)\s*$"
 )
 _PIPELINE_FAILURE_RE = re.compile(
-    rf"(?:📍\s*)?OPENSHORTS_FAILURE:(download|transcribe|analyze|extract|reframe|finalize):([a-z0-9_]+)"
+    rf"(?:📍\s*)?OPENSHORTS_FAILURE:({_PIPELINE_STAGE_NAMES}):([a-z0-9_]+)"
     rf"(?::({_PIPELINE_PROVIDER_VALUE})(?::({_PIPELINE_MODEL_VALUE}))?)?\s*$"
 )
 
@@ -105,7 +118,6 @@ def _parse_pipeline_diagnostic(line):
     failure = _PIPELINE_FAILURE_RE.fullmatch(text)
     if failure:
         stage, code, provider, model = failure.groups()
-        code = PIPELINE_FAILURE_CODE_ALIASES.get(code, code)
         if code in PIPELINE_FAILURE_CODES:
             diagnostic = {"kind": "failure", "stage": stage, "code": code}
             if provider:
@@ -130,7 +142,6 @@ def _record_pipeline_diagnostic(job, line):
 
     if diagnostic["kind"] == "stage":
         stage = diagnostic["stage"]
-        job["last_stage"] = stage
         if diagnostic["state"] == "start":
             job["current_stage"] = stage
             job["last_started_stage"] = stage
@@ -144,15 +155,7 @@ def _record_pipeline_diagnostic(job, line):
     job["failure_model"] = diagnostic.get("model")
 
 
-def _safe_diagnostic_context(value):
-    """Keep provider/model values bounded even when set outside marker parsing."""
-    if value is None:
-        return None
-    value = str(value).strip()
-    return value if re.fullmatch(_PIPELINE_MODEL_VALUE, value) else "unknown"
-
-
-def _set_job_failure(job, stage=None, code=None, exit_code=None, provider=None, model=None):
+def _set_job_failure(job, stage=None, code=None, exit_code=None):
     """Finalize a job's safe diagnostic fields without retaining raw errors."""
     resolved_stage = (
         stage
@@ -163,15 +166,18 @@ def _set_job_failure(job, stage=None, code=None, exit_code=None, provider=None, 
     )
     job["failure_stage"] = resolved_stage if resolved_stage in PIPELINE_STAGES else "unknown"
     resolved_code = code or job.get("failure_code") or "process_exit"
-    resolved_code = PIPELINE_FAILURE_CODE_ALIASES.get(resolved_code, resolved_code)
+    if resolved_code == "process_exit":
+        for line in reversed(job.get("logs", [])):
+            if re.search(r"falling back to|OPENSHORTS_STAGE:", line, re.I):
+                break
+            if re.search(r"\[Errno 28\]|: No space left on device\b|: There is not enough space on the disk", line, re.I):
+                resolved_code = "disk_full"
+                break
+    if resolved_code == "disk_full" and not any(line.startswith("💾 Not enough free disk space") for line in job["logs"]):
+        job["logs"].append(f"💾 OpenShorts ran out of disk space. {_SPACE_ACTION}")
     job["failure_code"] = resolved_code if resolved_code in PIPELINE_FAILURE_CODES else "unknown"
-    # A terminal failure must not leave the status looking active. Keep
-    # last_stage and failure_stage intact for the diagnostic summary.
+    # A terminal failure must not leave the status looking active.
     job["current_stage"] = None
-    if provider is not None:
-        job["failure_provider"] = _safe_diagnostic_context(provider)
-    if model is not None:
-        job["failure_model"] = _safe_diagnostic_context(model)
     if exit_code is not None:
         job["failure_exit_code"] = exit_code
 
@@ -182,18 +188,7 @@ jobs: Dict[str, Dict] = {}
 # is fine — a task is short-lived and the frontend polls it immediately after start.
 extend_tasks: Dict[str, Dict] = {}
 extend_tasks_lock = threading.Lock()
-# Semester to limit concurrency to MAX_CONCURRENT_JOBS
 concurrency_semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
-
-
-def _request_gemini_model(request: Request) -> str:
-    """Validate the model selected by the browser at the API boundary."""
-    try:
-        return get_gemini_model(
-            request.headers.get("X-Gemini-Model") or DEFAULT_GEMINI_MODEL
-        )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
 
 
 def _request_ai(request: Request, allow_env_key: bool = False) -> "llm.LLMSettings":
@@ -205,6 +200,7 @@ def _request_ai(request: Request, allow_env_key: bool = False) -> "llm.LLMSettin
     if allow_env_key and not ai.api_key and ai.provider == "gemini":
         ai.api_key = os.environ.get("GEMINI_API_KEY", "")
     if ai.provider == "chatgpt":
+        _require_local(request)
         if not chatgpt_auth.status()["plan_usage"]:
             raise HTTPException(status_code=400, detail="Sign in with ChatGPT in Settings first.")
         return ai
@@ -213,54 +209,6 @@ def _request_ai(request: Request, allow_env_key: bool = False) -> "llm.LLMSettin
         raise HTTPException(status_code=400, detail=f"Missing API key for {ai.label}. Add it in Settings.")
     return ai
 
-
-def _relocate_root_job_artifacts(job_id: str, job_output_dir: str) -> bool:
-    """
-    Backward-compat rescue:
-    If main.py accidentally wrote metadata/clips into OUTPUT_DIR root (e.g. output/<jobid>_...),
-    move them into output/<job_id>/ so the API can find and serve them.
-    """
-    try:
-        os.makedirs(job_output_dir, exist_ok=True)
-        root = OUTPUT_DIR
-        pattern = os.path.join(root, f"{job_id}_*_metadata.json")
-        meta_candidates = sorted(glob.glob(pattern), key=lambda p: os.path.getmtime(p), reverse=True)
-        if not meta_candidates:
-            return False
-
-        # Move the newest metadata and its associated clips.
-        metadata_path = meta_candidates[0]
-        base_name = os.path.basename(metadata_path).replace("_metadata.json", "")
-
-        # Move metadata
-        dest_metadata = os.path.join(job_output_dir, os.path.basename(metadata_path))
-        if os.path.abspath(metadata_path) != os.path.abspath(dest_metadata):
-            shutil.move(metadata_path, dest_metadata)
-
-        # Move any clips that match the same base_name into the job folder
-        clip_pattern = os.path.join(root, f"{base_name}_clip_*.mp4")
-        for clip_path in glob.glob(clip_pattern):
-            dest_clip = os.path.join(job_output_dir, os.path.basename(clip_path))
-            if os.path.abspath(clip_path) != os.path.abspath(dest_clip):
-                shutil.move(clip_path, dest_clip)
-
-        # Move framing metadata (editor re-frame data) alongside the clips
-        framing_pattern = os.path.join(root, f"{base_name}_clip_*.framing.json")
-        for framing_path in glob.glob(framing_pattern):
-            dest_framing = os.path.join(job_output_dir, os.path.basename(framing_path))
-            if os.path.abspath(framing_path) != os.path.abspath(dest_framing):
-                shutil.move(framing_path, dest_framing)
-
-        # Also move any temp_ clips that might remain
-        temp_clip_pattern = os.path.join(root, f"temp_{base_name}_clip_*.mp4")
-        for clip_path in glob.glob(temp_clip_pattern):
-            dest_clip = os.path.join(job_output_dir, os.path.basename(clip_path))
-            if os.path.abspath(clip_path) != os.path.abspath(dest_clip):
-                shutil.move(clip_path, dest_clip)
-
-        return True
-    except Exception:
-        return False
 
 def _video_url(job_id: str, filename: str) -> str:
     """Build a /videos/ URL, percent-encoding the filename so a title with
@@ -309,6 +257,37 @@ def _safe_job_id(job_id: str) -> bool:
     return bool(job_id) and job_id not in (".", "..") and job_id not in RESERVED_OUTPUT_DIRS \
         and "/" not in job_id and "\\" not in job_id and os.path.basename(job_id) == job_id
 
+def _job_dir(job_id: str) -> str:
+    """The project's folder, refusing an id that is not a plain folder name."""
+    if not _safe_job_id(job_id):
+        raise HTTPException(status_code=400, detail="Invalid job id")
+    return os.path.join(OUTPUT_DIR, job_id)
+
+
+def _write_json(path: str, data, **dump_options) -> None:
+    """Replace a JSON file in one step, so a crash can't leave it half written."""
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, **dump_options)
+    os.replace(tmp, path)
+
+
+def _load_metadata(output_dir: str):
+    """(path, data) of the project's clip metadata, or (None, None) without one."""
+    matches = glob.glob(os.path.join(output_dir, "*_metadata.json"))
+    if not matches:
+        return None, None
+    with open(matches[0]) as f:
+        return matches[0], json.load(f)
+
+
+# What result.json keeps of a job, besides its status and retry_spec.
+_SNAPSHOT_FIELDS = (
+    "source_type", "result", "created_at", "started_at", "completed_at", "duration_seconds",
+    "failure_stage", "failure_code", "failure_provider", "failure_model", "failure_exit_code",
+)
+
+
 def _persist_result(job_id: str) -> None:
     """Snapshot result or failure diagnostics so a restart does not erase them.
 
@@ -321,27 +300,14 @@ def _persist_result(job_id: str) -> None:
         out_dir = os.path.join(OUTPUT_DIR, job_id)
         if not os.path.isdir(out_dir):
             return
-        tmp = os.path.join(out_dir, "result.json.tmp")
-        snapshot = {
-            "status": job.get("status", "completed"),
-            "source_type": job.get("source_type"),
-            "result": job.get("result"),
-            "created_at": job.get("created_at"),
-            "started_at": job.get("started_at"),
-            "completed_at": job.get("completed_at"),
-            "duration_seconds": job.get("duration_seconds"),
-            "failure_stage": job.get("failure_stage"),
-            "failure_code": job.get("failure_code"),
-            "failure_provider": job.get("failure_provider"),
-            "failure_model": job.get("failure_model"),
-            "failure_exit_code": job.get("failure_exit_code"),
-            "retry_spec": job.get("retry_spec") if job.get("status") == "failed" else None,
-        }
-        with open(tmp, 'w') as f:
-            json.dump(snapshot, f)
-        os.replace(tmp, os.path.join(out_dir, "result.json"))
-    except Exception:
-        pass
+        status = job.get("status", "completed")
+        _write_json(os.path.join(out_dir, "result.json"), {
+            "status": status,
+            **{key: job.get(key) for key in _SNAPSHOT_FIELDS},
+            "retry_spec": job.get("retry_spec") if status == "failed" else None,
+        })
+    except Exception as e:
+        print(f"⚠️ Could not save the project's result ({job_id}): {e}")
 
 def _load_persisted_result(job_id: str):
     """Load a persisted result snapshot from disk, or None."""
@@ -351,7 +317,16 @@ def _load_persisted_result(job_id: str):
     try:
         if os.path.isfile(path):
             with open(path) as f:
-                return json.load(f)
+                snap = json.load(f)
+            clips = (snap.get("result") or {}).get("clips")
+            if clips and snap.get("status") == "failed":
+                # Older versions saved a failed project's finished clips without
+                # the gaps, which points clip actions at the wrong clip.
+                output_dir = os.path.dirname(path)
+                meta_path, data = _load_metadata(output_dir)
+                if data and len(clips) < len(data.get("shorts") or []):
+                    snap["result"] = _project_result(job_id, output_dir, meta_path, data, ready_only=True)
+            return snap
     except Exception:
         return None
     return None
@@ -372,23 +347,25 @@ def _job_from_snapshot(snap: dict) -> dict:
     """Rebuild an in-memory job from its result.json snapshot (after a restart)."""
     return {
         "status": snap.get("status", "completed"),
-        "source_type": snap.get("source_type"),
+        **{key: snap.get(key) for key in _SNAPSHOT_FIELDS},
         "logs": [],
-        "current_stage": None,
-        "last_stage": None,
-        "last_started_stage": None,
-        "failure_stage": snap.get("failure_stage"),
-        "failure_code": snap.get("failure_code"),
-        "failure_provider": snap.get("failure_provider"),
-        "failure_model": snap.get("failure_model"),
-        "failure_exit_code": snap.get("failure_exit_code"),
-        "created_at": snap.get("created_at"),
-        "started_at": snap.get("started_at"),
-        "completed_at": snap.get("completed_at"),
-        "duration_seconds": snap.get("duration_seconds"),
-        "result": snap.get("result"),
         "retry_spec": snap.get("retry_spec"),
     }
+
+def _prune_uploads(now: float) -> None:
+    """Delete raw uploads past their TTL, except those a job still reads."""
+    in_use = {
+        os.path.abspath(job["retry_spec"]["upload_path"])
+        for job in list(jobs.values())
+        if job.get("status") in ("queued", "processing") and (job.get("retry_spec") or {}).get("upload_path")
+    }
+    for filename in os.listdir(UPLOAD_DIR):
+        file_path = os.path.join(UPLOAD_DIR, filename)
+        try:
+            if os.path.abspath(file_path) not in in_use and now - os.path.getmtime(file_path) > UPLOAD_RETENTION_SECONDS:
+                os.remove(file_path)
+        except OSError:
+            pass
 
 async def cleanup_jobs():
     """Background task to remove old raw uploads and (optionally) old projects.
@@ -397,7 +374,6 @@ async def cleanup_jobs():
     uploads are always cleaned on UPLOAD_RETENTION_SECONDS since they're just the
     transient input to a job.
     """
-    import time
     if JOB_RETENTION_SECONDS > 0:
         print(f"🧹 Cleanup task started (projects auto-purge after {JOB_RETENTION_SECONDS}s).")
     else:
@@ -420,28 +396,9 @@ async def cleanup_jobs():
                             if job_id in jobs:
                                 del jobs[job_id]
 
-                # Cleanup SaaSShorts jobs from memory
-                try:
-                    saas_expired = [
-                        jid for jid, jdata in list(saas_jobs.items())
-                        if jdata.get("status") in ("completed", "failed")
-                        and jdata.get("output_dir")
-                        and os.path.isdir(jdata["output_dir"])
-                        and now - os.path.getmtime(jdata["output_dir"]) > JOB_RETENTION_SECONDS
-                    ]
-                    for jid in saas_expired:
-                        del saas_jobs[jid]
-                except NameError:
-                    pass
-
             # Cleanup raw uploads (transient inputs) on their own TTL.
             if UPLOAD_RETENTION_SECONDS > 0:
-                for filename in os.listdir(UPLOAD_DIR):
-                    file_path = os.path.join(UPLOAD_DIR, filename)
-                    try:
-                        if now - os.path.getmtime(file_path) > UPLOAD_RETENTION_SECONDS:
-                             os.remove(file_path)
-                    except Exception: pass
+                _prune_uploads(now)
 
         except Exception as e:
             print(f"⚠️ Cleanup error: {e}")
@@ -483,31 +440,15 @@ async def run_job_wrapper(job_id):
 # main.py subprocesses via env var. Keeps the model loaded once across every
 # transcribe() call. See transcription_worker.py for the protocol.
 
-# Skip booting the worker when transcription is explicitly disabled (CI / tests).
-_WHISPER_WORKER_ENABLED = os.environ.get("OPENSHORTS_WHISPER_WORKER", "1").strip() != "0"
 _whisper_worker_proc = None
 _whisper_worker_lock = threading.Lock()
-
-
-def _pick_free_port():
-    """Bind port 0, let the kernel assign one, release. Best-effort: a tiny
-    race window exists between release and the worker binding it, so we still
-    retry connection from the client side via transcription.get_worker_client."""
-    import socket as _socket
-    s = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
 
 
 # Cap how long we'll wait for a freshly spawned worker to announce READY.
 # Model loading happens lazily on the first *job*, not at boot, so this only
 # needs to cover process startup + socket bind -- a few seconds in practice.
 # Bounded so a broken worker can't block whoever is waiting on it forever.
-_WHISPER_WORKER_READY_TIMEOUT_S = float(
-    os.environ.get("WHISPER_WORKER_READY_TIMEOUT", "30")
-)
+_WHISPER_WORKER_READY_TIMEOUT_S = 30.0
 
 
 def _read_ready_line(stream, timeout_s):
@@ -551,19 +492,13 @@ def _start_whisper_worker():
     (main.py) inherit it. Worker is best-effort: if it fails to boot we keep
     running with inline transcription rather than refuse to serve requests."""
     global _whisper_worker_proc
-    if not _WHISPER_WORKER_ENABLED:
-        print("ℹ️  Whisper worker disabled via OPENSHORTS_WHISPER_WORKER=0; "
-              "transcription will run inline.")
-        return
     with _whisper_worker_lock:
         if _whisper_worker_proc is not None and _whisper_worker_proc.poll() is None:
             return  # already running
-        port = _pick_free_port()
         env = os.environ.copy()
-        env["OPENSHORTS_WHISPER_WORKER_PORT"] = str(port)
-        env.setdefault("OPENSHORTS_WHISPER_WORKER_HOST", "127.0.0.1")
-        # Make sure subprocesses (main.py) inherit the worker address too.
-        os.environ["OPENSHORTS_WHISPER_WORKER_PORT"] = str(port)
+        # 0 = the worker picks a free port and announces it. Set even on a
+        # restart, when os.environ still holds the previous worker's port.
+        env["OPENSHORTS_WHISPER_WORKER_PORT"] = "0"
         cmd = [sys.executable, "-u", "transcription_worker.py"]
         try:
             proc = subprocess.Popen(
@@ -589,44 +524,24 @@ def _start_whisper_worker():
     # hangs during startup -- e.g. the same kind of stuck model download this
     # whole timeout/watchdog pair exists to catch -- can't block whoever
     # called us (including the watchdog, on the event loop) forever.
-    try:
-        line = _read_ready_line(proc.stdout, _WHISPER_WORKER_READY_TIMEOUT_S)
-    except Exception as exc:
-        print(f"⚠️  Whisper worker handshake failed: {exc}; "
-              f"transcription will run inline.")
-        _kill_and_reap(proc)
-        _clear_whisper_worker_proc(proc)
-        return
-    if line is None:
-        print(f"⚠️  Whisper worker didn't announce READY within "
-              f"{_WHISPER_WORKER_READY_TIMEOUT_S:.0f}s; killing it and "
-              f"falling back to inline transcription.")
-        _kill_and_reap(proc)
-        _clear_whisper_worker_proc(proc)
-        return
-    if not line:
-        print("⚠️  Whisper worker exited before announcing READY; "
-              "transcription will run inline.")
-        _kill_and_reap(proc)
-        _clear_whisper_worker_proc(proc)
-        return
-    announcement = line.decode("utf-8", errors="replace").strip()
+    line = _read_ready_line(proc.stdout, _WHISPER_WORKER_READY_TIMEOUT_S)
+    announcement = (line or b"").decode("utf-8", errors="replace").strip()
     if not announcement.startswith("READY "):
-        print(f"⚠️  Unexpected Whisper worker banner: {announcement!r}; "
-              f"transcription will run inline.")
+        reason = (f"nothing announced within {_WHISPER_WORKER_READY_TIMEOUT_S:.0f}s" if line is None
+                  else f"unexpected banner {announcement!r}" if line else "it exited early")
+        print(f"⚠️  Whisper worker did not start ({reason}); transcription will run inline.")
         _kill_and_reap(proc)
         _clear_whisper_worker_proc(proc)
         return
-    announced_port = int(announcement.split()[1])
-    if announced_port != port:
-        # Shouldn't happen with port=0; defensive.
-        os.environ["OPENSHORTS_WHISPER_WORKER_PORT"] = str(announced_port)
+    port = int(announcement.split()[1])
+    # Subprocesses (main.py) inherit the worker address from here.
+    os.environ["OPENSHORTS_WHISPER_WORKER_PORT"] = str(port)
     def drain_worker_output(stream):
         for output in iter(stream.readline, b""):
             sys.stdout.buffer.write(output)
             sys.stdout.buffer.flush()
     threading.Thread(target=drain_worker_output, args=(proc.stdout,), daemon=True).start()
-    print(f"🎙️  Whisper worker ready on 127.0.0.1:{announced_port} (pid {proc.pid})")
+    print(f"🎙️  Whisper worker ready on 127.0.0.1:{port} (pid {proc.pid})")
 
 
 def _clear_whisper_worker_proc(proc):
@@ -649,28 +564,19 @@ def _stop_whisper_worker():
             return
         _whisper_worker_proc = None
     if proc.poll() is None:
-        try:
-            proc.terminate()
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        except Exception:
-            pass
+        _kill_and_reap(proc)
 
 
 async def _watch_whisper_worker():
     """Poll the worker subprocess and respawn it if it ever exits on its
     own (crash, or transcription_worker.py's timeout self-exit). Idle
     polling only -- restart is cheap (model reloads lazily on next job)."""
-    if not _WHISPER_WORKER_ENABLED:
-        return
     while True:
         await asyncio.sleep(5)
         proc = _whisper_worker_proc
         if proc is not None and proc.poll() is not None:
             print(f"⚠️  Whisper worker (pid {proc.pid}) exited unexpectedly "
                   f"(code {proc.returncode}); restarting.")
-            transcription.reset_worker_client()
             # _start_whisper_worker() is blocking (subprocess spawn + a
             # bounded but still synchronous wait for READY) -- run it off
             # the event loop so a slow-to-start replacement can't stall
@@ -704,24 +610,50 @@ async def lifespan(app: FastAPI):
             kill_job_process(running_id)
         _stop_whisper_worker()
         watchdog_task.cancel()
+        await _close_zernio_client()
 
 app = FastAPI(lifespan=lifespan)
 
-# Enable CORS for frontend
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# The dashboard is served from this server's own address (directly, or through
+# the Vite proxy). Only a dashboard hosted somewhere else (VITE_API_URL) needs
+# its origin listed here, comma separated: "https://clips.example.com".
+ALLOWED_ORIGINS = [o.strip().rstrip("/") for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()]
+
+
+def _from_allowed_page(request: Request) -> bool:
+    """False when a browser sent this request for some other website's page."""
+    origin = request.headers.get("origin")
+    if not origin or origin in ALLOWED_ORIGINS:
+        return True  # No Origin: not a browser page (Electron, MCP, scripts).
+    # Pages can set neither header, so both are safe to trust. Sec-Fetch-Site
+    # covers reverse proxies that rewrite Host without X-Forwarded-Host.
+    if request.headers.get("sec-fetch-site") == "same-origin":
+        return True
+    host = urlparse(origin).netloc
+    return bool(host) and host in (request.headers.get("host"), request.headers.get("x-forwarded-host"))
+
+
+# CORS only stops other sites from reading replies; a plain form POST still
+# reaches the server, so writes check where they come from.
+@app.middleware("http")
+async def refuse_other_sites(request: Request, call_next):
+    if request.method not in ("GET", "HEAD", "OPTIONS") and not _from_allowed_page(request):
+        return JSONResponse(status_code=403, content={
+            "detail": "Requests from this website are not allowed. Add its address to ALLOWED_ORIGINS on the server."})
+    return await call_next(request)
+
+
+if ALLOWED_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=ALLOWED_ORIGINS,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 # Mount static files for serving videos
 app.mount("/videos", StaticFiles(directory=OUTPUT_DIR), name="videos")
-
-class ProcessRequest(BaseModel):
-    url: str
-
 
 class YouTubeAccessRequest(BaseModel):
     cookie_file: Optional[str] = None
@@ -731,20 +663,14 @@ def _classify_failure(job):
     """Return the YouTube sign-in recovery category for a failed URL job."""
     if job.get('source_type') != 'youtube_url':
         return None
-    logs = '\n'.join(job.get('logs', [])).lower()
-    if (job.get('failure_code') == 'youtube_auth_required'
-            or 'youtube_auth_required' in logs
-            or 'sign in to confirm' in logs
-            or 'http error 403' in logs):
-        return 'youtube_auth_required'
-    return None
+    return 'youtube_auth_required' if job.get('failure_code') == 'youtube_auth_required' else None
 
 
 def enqueue_output(out, job_id):
     """Reads output from a subprocess and appends it to jobs logs."""
     try:
         for line in iter(out.readline, b''):
-            decoded_line = line.decode('utf-8').strip()
+            decoded_line = line.decode('utf-8', errors='replace').strip()
             if decoded_line:
                 print(f"📝 [Job Output] {decoded_line}")
                 if job_id in jobs:
@@ -754,6 +680,54 @@ def enqueue_output(out, job_id):
         print(f"Error reading output for job {job_id}: {e}")
     finally:
         out.close()
+
+def _project_result(job_id: str, output_dir: str, meta_path: str, data: dict, ready_only: bool = False) -> dict:
+    """The job result for a metadata file: one entry per clip, in metadata order.
+
+    The browser and every clip endpoint address a clip by its position here, so
+    a clip that can't be shown keeps its slot: {"deleted": True}, or with
+    ready_only {"pending": True} while its video is not on disk."""
+    base_name = os.path.basename(meta_path).replace("_metadata.json", "")
+    clips = []
+    for i, clip in enumerate(data.get("shorts") or []):
+        if clip.get("deleted"):
+            clips.append({"deleted": True})
+            continue
+        clip_filename = f"{base_name}_clip_{i + 1}.mp4"
+        clip_path = os.path.join(output_dir, clip_filename)
+        # main.py moves the finished video into place, so a file that is there is complete.
+        if ready_only and not (os.path.exists(clip_path) and os.path.getsize(clip_path) > 0):
+            clips.append({"pending": True})
+            continue
+        # apply_render stores the edited video's URL in the metadata: keep it.
+        clip.setdefault("video_url", _video_url(job_id, clip_filename))
+        _attach_editor_urls(clip, job_id, output_dir, base_name, i + 1)
+        clips.append(clip)
+    return {"clips": clips, "cost_analysis": data.get("cost_analysis")}
+
+
+def _publish_ready_clips(job_id: str, output_dir: str) -> None:
+    """Show the clips finished so far while the rest are still being made."""
+    try:
+        meta_path, data = _load_metadata(output_dir)
+        if data:
+            result = _project_result(job_id, output_dir, meta_path, data, ready_only=True)
+            if any(not clip.get("pending") for clip in result["clips"]):
+                jobs[job_id]["result"] = result
+    except Exception:
+        pass  # The metadata may be half written; the next pass reads it again.
+
+
+def _fail_job(job_id: str, message: str, **failure) -> None:
+    job = jobs[job_id]
+    job['status'] = 'failed'
+    job['completed_at'] = time.time()
+    job['duration_seconds'] = job['completed_at'] - (job.get('started_at') or job.get('created_at') or job['completed_at'])
+    _set_job_failure(job, **failure)
+    job['logs'].append(message)
+    _keep_source_for_retry(job_id)
+    _persist_result(job_id)
+
 
 async def run_job(job_id, job_data):
     """Executes the subprocess for a specific job."""
@@ -803,42 +777,9 @@ async def run_job(job_id, job_data):
         
         # Async wait for process with incremental updates
         while process.poll() is None:
-            await asyncio.sleep(2)
+            await asyncio.sleep(JOB_POLL_SECONDS)
             
-            # Check for partial results every 2 seconds
-            # Look for metadata file
-            try:
-                json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
-                if json_files:
-                    target_json = json_files[0]
-                    # Read metadata (it might be being written to, so simple try/except or just read)
-                    # Use a lock or just robust read? json.load might fail if file is partial.
-                    # Usually main.py writes it once at start (based on my review).
-                    if os.path.getsize(target_json) > 0:
-                        with open(target_json, 'r') as f:
-                            data = json.load(f)
-                            
-                        base_name = os.path.basename(target_json).replace('_metadata.json', '')
-                        clips = data.get('shorts', [])
-                        cost_analysis = data.get('cost_analysis')
-                        
-                        # Check which clips actually exist on disk
-                        ready_clips = []
-                        for i, clip in enumerate(clips):
-                             clip_filename = f"{base_name}_clip_{i+1}.mp4"
-                             clip_path = os.path.join(output_dir, clip_filename)
-                             if os.path.exists(clip_path) and os.path.getsize(clip_path) > 0:
-                                 # Checking if file is growing? For now assume if it exists and main.py moves it there, it's done.
-                                 # main.py writes to temp_... then moves to final name. So presence means ready!
-                                 clip['video_url'] = _video_url(job_id, clip_filename)
-                                 _attach_editor_urls(clip, job_id, output_dir, base_name, i + 1)
-                                 ready_clips.append(clip)
-                        
-                        if ready_clips:
-                             jobs[job_id]['result'] = {'clips': ready_clips, 'cost_analysis': cost_analysis}
-            except Exception:
-                # Ignore read errors during processing
-                pass
+            _publish_ready_clips(job_id, output_dir)
 
         # The child can exit before the reader thread has consumed its final
         # marker. Drain that tail before deciding which stage failed.
@@ -856,66 +797,27 @@ async def run_job(job_id, job_data):
             jobs[job_id]['duration_seconds'] = jobs[job_id]['completed_at'] - jobs[job_id].get('started_at', jobs[job_id]['completed_at'])
             jobs[job_id]['logs'].append(f"Process finished successfully in {jobs[job_id]['duration_seconds']:.1f}s.")
             
-            # Start S3 upload in background (silent, non-blocking)
-            loop = asyncio.get_event_loop()
-            loop.run_in_executor(None, upload_job_artifacts, output_dir, job_id)
-            
             # Translate jobs write subtitles.json instead of clip metadata.
             if os.path.isfile(os.path.join(output_dir, translate_mod.SUBTITLES_FILE)):
-                jobs[job_id]['result'] = {'translation': _translation_summary(job_id, output_dir)}
+                jobs[job_id]['result'] = {'translation': True}
                 _persist_result(job_id)
                 return
 
-            # Find result JSON
-            json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
-            if not json_files:
-                # Backward-compat rescue if outputs were written to OUTPUT_DIR root
-                if _relocate_root_job_artifacts(job_id, output_dir):
-                    json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
-            if json_files:
-                target_json = json_files[0] 
-                with open(target_json, 'r') as f:
-                    data = json.load(f)
-                
-                # Enhance result with video URLs
-                base_name = os.path.basename(target_json).replace('_metadata.json', '')
-                clips = data.get('shorts', [])
-                cost_analysis = data.get('cost_analysis')
-
-                for i, clip in enumerate(clips):
-                     clip_filename = f"{base_name}_clip_{i+1}.mp4"
-                     clip['video_url'] = _video_url(job_id, clip_filename)
-                     _attach_editor_urls(clip, job_id, output_dir, base_name, i + 1)
-
-                jobs[job_id]['result'] = {'clips': clips, 'cost_analysis': cost_analysis}
+            meta_path, data = _load_metadata(output_dir)
+            if data is not None:
+                jobs[job_id]['result'] = _project_result(job_id, output_dir, meta_path, data)
                 _persist_result(job_id)  # snapshot so the project survives a restart
             else:
-                 jobs[job_id]['status'] = 'failed'
-                 jobs[job_id]['completed_at'] = time.time()
-                 jobs[job_id]['duration_seconds'] = jobs[job_id]['completed_at'] - jobs[job_id].get('started_at', jobs[job_id]['completed_at'])
-                 _set_job_failure(jobs[job_id], stage='finalize', code='metadata_missing')
-                 jobs[job_id]['logs'].append("No metadata file generated.")
-                 _keep_source_for_retry(job_id)
-                 _persist_result(job_id)
+                _fail_job(job_id, "No metadata file generated.", stage='finalize', code='metadata_missing')
         else:
-            jobs[job_id]['status'] = 'failed'
-            jobs[job_id]['completed_at'] = time.time()
-            jobs[job_id]['duration_seconds'] = jobs[job_id]['completed_at'] - jobs[job_id].get('started_at', jobs[job_id]['completed_at'])
-            _set_job_failure(jobs[job_id], exit_code=returncode)
-            jobs[job_id]['logs'].append(f"Process failed with exit code {returncode}")
-            _keep_source_for_retry(job_id)
-            _persist_result(job_id)
+            _publish_ready_clips(job_id, output_dir)  # clips finished since the last pass
+            _fail_job(job_id, f"Process failed with exit code {returncode}", exit_code=returncode)
 
     except Exception as e:
         if job_id not in jobs:
             return  # cancelled mid-run
-        jobs[job_id]['status'] = 'failed'
-        jobs[job_id]['completed_at'] = time.time()
-        jobs[job_id]['duration_seconds'] = jobs[job_id]['completed_at'] - jobs[job_id].get('started_at', jobs[job_id].get('created_at', jobs[job_id]['completed_at']))
-        _set_job_failure(jobs[job_id], code='backend_execution_error')
-        jobs[job_id]['logs'].append(f"Execution error: {str(e)}")
-        _keep_source_for_retry(job_id)
-        _persist_result(job_id)
+        disk_full = isinstance(e, OSError) and e.errno == errno.ENOSPC
+        _fail_job(job_id, f"Execution error: {str(e)}", code='disk_full' if disk_full else 'backend_execution_error')
 
 @app.get("/api/config")
 async def get_config():
@@ -951,6 +853,19 @@ async def save_mcp_credentials(x_gemini_key: Optional[str] = Header(None, alias=
     except Exception:
         raise HTTPException(status_code=503, detail="Local credential storage is unavailable")
     return {"saved": True}
+
+@app.delete("/api/mcp/credentials")
+async def delete_mcp_credentials():
+    """Forget the key the local MCP uses, when the user removes it in Settings."""
+    if keyring is None:
+        return {"removed": False}
+    try:
+        keyring.delete_password(MCP_KEYRING_SERVICE, MCP_KEYRING_USERNAME)
+    except keyring.errors.PasswordDeleteError:
+        return {"removed": False}
+    except Exception:
+        raise HTTPException(status_code=503, detail="Local credential storage is unavailable")
+    return {"removed": True}
 
 def _job_env(ai, transcription_engine, soniox_key=None):
     """Subprocess env for a main.py run: AI key/model, cookies, transcriber."""
@@ -1049,18 +964,93 @@ def _keep_source_for_retry(job_id: str) -> None:
         resume = _read_resume(output_dir)
         resume["input_video"] = os.path.abspath(dest)
         resume["input_owned"] = True
-        tmp = os.path.join(output_dir, RESUME_FILE + ".tmp")
-        with open(tmp, "w") as f:
-            json.dump(resume, f)
-        os.replace(tmp, os.path.join(output_dir, RESUME_FILE))
+        _write_json(os.path.join(output_dir, RESUME_FILE), resume)
     except (OSError, ValueError) as e:
         print(f"⚠️ Could not keep the upload for retry ({job_id}): {e}")
 
 
-@app.post("/api/process")
+_SPACE_ACTION = "Free up disk space on the computer running OpenShorts, then try again."
+
+
+def _check_upload_space(size, *, before_upload):
+    if size > MAX_FILE_SIZE_MB * 1024**2:
+        raise HTTPException(413, f"File too large. Max size {MAX_FILE_SIZE_MB}MB")
+    # Large uploads are temporarily stored by the form reader before we copy them.
+    paths = [UPLOAD_DIR]
+    if before_upload and size > 1024**2:
+        paths.append(tempfile.gettempdir())
+    required = {}
+    for path in paths:
+        try:
+            device = os.stat(path).st_dev
+            free = shutil.disk_usage(path).free
+        except OSError:
+            continue  # The actual write still reports any failure.
+        required[device] = required.get(device, 0) + size
+        if free < required[device]:
+            need = (required[device] + 1024**2 - 1) // 1024**2
+            raise HTTPException(507, f"Saving this video needs about {need:,} MiB of free space "
+                                f"including temporary copies. Only {free // 1024**2:,} MiB is available. "
+                                + _SPACE_ACTION)
+
+
+@app.get("/api/process/space")
+async def upload_space(size: int):
+    if size < 0:
+        raise HTTPException(400, "Invalid file size")
+    _check_upload_space(size, before_upload=True)
+    return {"ok": True}
+
+
+class _ProcessRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def process(request):
+            # FastAPI saves the whole upload before calling the endpoint, so
+            # refuse here what the headers alone can rule out (no key, too large).
+            _request_ai(request)
+            length = request.headers.get("content-length", "")
+            # 1 MB of slack for the other form fields around the file.
+            if length.isdigit() and int(length) > (MAX_FILE_SIZE_MB + 1) * 1024**2:
+                raise HTTPException(413, f"File too large. Max size {MAX_FILE_SIZE_MB}MB")
+            try:
+                return await handle(request)
+            except Exception as exc:
+                # FastAPI wraps errors while reading the form in an HTTP 400.
+                cause = exc
+                while cause is not None:
+                    if isinstance(cause, OSError) and cause.errno == errno.ENOSPC:
+                        raise HTTPException(507, f"OpenShorts ran out of disk space. {_SPACE_ACTION} "
+                                            f"[Errno {errno.ENOSPC}]") from exc
+                    cause = cause.__cause__
+                raise
+        return process
+
+
+async def _save_upload(file, path):
+    if file.size is not None:
+        _check_upload_space(file.size, before_upload=False)
+    target = open(path, "xb")
+    try:
+        with target:
+            size = 0
+            while content := await file.read(1024**2):
+                size += len(content)
+                if size > MAX_FILE_SIZE_MB * 1024**2:
+                    raise HTTPException(413, f"File too large. Max size {MAX_FILE_SIZE_MB}MB")
+                target.write(content)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(path)
+        raise
+
+
+
 async def process_endpoint(
     request: Request,
     file: Optional[UploadFile] = File(None),
+    local_file: Optional[str] = Form(None),
     url: Optional[str] = Form(None),
     acknowledged: Optional[str] = Form(None),
     whisper_model: Optional[str] = Form("base"),
@@ -1149,7 +1139,7 @@ async def process_endpoint(
         # junk/legacy value can't make the job exit before the engine runs.
         whisper_model = "base"
 
-    if not url and not file:
+    if not url and not file and not local_file:
         raise HTTPException(status_code=400, detail="Must provide URL or File")
 
     if not ack_flag:
@@ -1158,48 +1148,39 @@ async def process_endpoint(
     if url and DISABLE_YOUTUBE_URL:
         raise HTTPException(status_code=403, detail="YouTube URL ingest is disabled on this deployment. Please upload a file you own.")
 
-    # Capture attestation context for legal record (IP + timestamp + UA)
+    local_path = None
+    if local_file and not url:
+        local_path = local_files.pop(local_file, None)
+        if not local_path or not os.path.isfile(local_path):
+            # The dashboard answers a 410 by uploading the file normally.
+            raise HTTPException(status_code=410, detail="The file is no longer available. Please add it again.")
+
     client_ip = request.client.host if request.client else "unknown"
     fwd = request.headers.get("x-forwarded-for")
     if fwd:
         client_ip = fwd.split(",")[0].strip()
-    user_agent = request.headers.get("user-agent", "")
-    attestation = {
-        "acknowledged": True,
-        "ip": client_ip,
-        "user_agent": user_agent,
-        "timestamp": time.time(),
-        "source": "url" if url else "file",
-    }
 
-    job_id = str(uuid.uuid4())
+    # A handed-over file is already named after its token, so the job takes it as its id.
+    job_id = local_file if local_path else str(uuid.uuid4())
     job_output_dir = os.path.join(OUTPUT_DIR, job_id)
-    os.makedirs(job_output_dir, exist_ok=True)
-
-    # Prepare Command
-    cmd = [sys.executable, "-u", "main.py"] # -u for unbuffered
+    cmd = [sys.executable, "-u", "main.py"]
     env = _job_env(ai, transcription_engine, soniox_key)
     input_path = None
 
+    os.mkdir(job_output_dir)
     if url:
         cmd.extend(["-u", url])
+    elif local_path:
+        input_path = local_path
+        cmd.extend(["-i", input_path])
     else:
-        # Save uploaded file with size limit check
-        input_path = os.path.join(UPLOAD_DIR, f"{job_id}_{file.filename}")
-
-        # Read file in chunks to check size
-        size = 0
-        limit_bytes = MAX_FILE_SIZE_MB * 1024 * 1024
-
-        with open(input_path, "wb") as buffer:
-            while content := await file.read(1024 * 1024): # Read 1MB chunks
-                size += len(content)
-                if size > limit_bytes:
-                    os.remove(input_path)
-                    shutil.rmtree(job_output_dir)
-                    raise HTTPException(status_code=413, detail=f"File too large. Max size {MAX_FILE_SIZE_MB}MB")
-                buffer.write(content)
-
+        input_path = os.path.join(UPLOAD_DIR, f"{job_id}_{os.path.basename(file.filename or 'video')}")
+        try:
+            await _save_upload(file, input_path)
+        except BaseException:
+            with suppress(OSError):
+                os.rmdir(job_output_dir)  # Only if still empty.
+            raise
         cmd.extend(["-i", input_path])
 
     cmd.extend(["--whisper-model", whisper_model])
@@ -1227,22 +1208,19 @@ async def process_endpoint(
     if smart_placement_flag:
         cmd.append("--smart-placement")
     if mode == "translate":
-        # Free text from the form, passed as single argv entries (no shell).
-        cmd.extend(["--source-language", _language_arg(source_language, "auto")])
-        cmd.extend(["--target-language", _language_arg(target_language, "English")])
-        if translate_notes and str(translate_notes).strip():
-            cmd.extend(["--translate-notes", str(translate_notes).strip()[:2000]])
         # The editor plays and exports from original.mp4, so always keep it.
         env["OPENSHORTS_KEEP_ORIGINAL"] = "1"
     elif translate_clips_flag:
         cmd.append("--translate-clips")
+    if mode == "translate" or translate_clips_flag:
+        # Free text from the form, passed as single argv entries (no shell).
         cmd.extend(["--source-language", _language_arg(source_language, "auto")])
         cmd.extend(["--target-language", _language_arg(target_language, "English")])
         if translate_notes and str(translate_notes).strip():
             cmd.extend(["--translate-notes", str(translate_notes).strip()[:2000]])
     cmd.extend(["-o", job_output_dir])
 
-    print(f"[attestation] job={job_id} ip={attestation['ip']} source={attestation['source']} ack=true")
+    print(f"[attestation] job={job_id} ip={client_ip} source={'url' if url else 'file'} ack=true")
 
     # What Retry needs to rebuild this command later with fresh keys. cmd is
     # [python, -u, main.py, <-u url | -i path>, ...options..., -o dir]. No
@@ -1259,26 +1237,66 @@ async def process_endpoint(
         'status': 'queued',
         'source_type': 'youtube_url' if url else 'local_file',
         'logs': [f"Job {job_id} queued."],
-        'current_stage': None,
-        'last_stage': None,
-        'last_started_stage': None,
-        'failure_stage': None,
-        'failure_code': None,
-        'failure_provider': None,
-        'failure_model': None,
-        'failure_exit_code': None,
         'cmd': cmd,
         'env': env,
         'output_dir': job_output_dir,
-        'attestation': attestation,
         'created_at': time.time(),
         'retry_spec': retry_spec,
-        'mode': mode,
     }
 
     await job_queue.put(job_id)
 
     return {"job_id": job_id, "status": "queued"}
+
+app.router.add_api_route("/api/process", process_endpoint, methods=["POST"], route_class_override=_ProcessRoute)
+
+
+def _copy_local_file(src: str, dest: str) -> None:
+    """Copy a user's file, instantly where the disk supports it.
+
+    Never a hard link: original.mp4 stays in the project for good, so it would
+    change or break whenever the user saved over their own file.
+    """
+    if sys.platform == "darwin":
+        # -c clones on APFS (no data copied). It can refuse a file on another
+        # drive, which then gets a normal copy.
+        if subprocess.run(["/bin/cp", "-c", src, dest], capture_output=True).returncode:
+            shutil.copyfile(src, dest)
+        os.chflags(dest, 0)  # a Finder-locked source must not make our copy undeletable
+        os.utime(dest)  # the upload sweep goes by age, and a clone keeps the old date
+    else:
+        shutil.copyfile(src, dest)
+
+
+@app.post("/api/local-file")
+def hand_over_local_file(request: Request, path: str = Body(..., embed=True)):
+    """Desktop app only: take a picked video by path instead of uploading it.
+
+    Reading a path off the wire is only safe from our own Electron process, so
+    this needs the secret it generated at launch (never given to the page).
+    Without that secret (Docker, browser) the endpoint is off. The reply is a
+    one-time token for /api/process, not the path.
+    """
+    if not LOCAL_FILE_SECRET:
+        raise HTTPException(status_code=404)
+    sent = request.headers.get("X-Local-File-Secret", "")
+    if not hmac.compare_digest(sent.encode(), LOCAL_FILE_SECRET.encode()):
+        raise HTTPException(status_code=403)
+    token = str(uuid.uuid4())
+    dest = os.path.join(UPLOAD_DIR, f"{token}_{os.path.basename(path)}")
+    try:
+        if not os.path.isabs(path) or not os.path.isfile(path):
+            raise HTTPException(status_code=400, detail="Not a file")
+        if os.path.getsize(path) > MAX_FILE_SIZE_MB * 1024 * 1024:
+            raise HTTPException(status_code=413, detail=f"File too large. Max size {MAX_FILE_SIZE_MB}MB")
+        _copy_local_file(path, dest)
+    except (OSError, ValueError) as e:
+        if os.path.exists(dest):
+            os.remove(dest)
+        raise HTTPException(status_code=400, detail=f"Could not copy the file ({type(e).__name__})")
+    local_files[token] = dest
+    return {"token": token}
+
 
 @app.get("/api/status/all")
 async def get_all_status():
@@ -1301,7 +1319,7 @@ async def get_all_status():
         projects.append({
             "job_id": job_id,
             "status": job.get("status", "unknown"),
-            "clip_count": len(result.get("clips") or []),
+            "clip_count": sum(not (c.get("deleted") or c.get("pending")) for c in result.get("clips") or []),
             "created_at": job.get("created_at"),
             "completed_at": job.get("completed_at"),
         })
@@ -1339,7 +1357,6 @@ async def get_status(job_id: str):
         "elapsed_seconds": (completed_at or now) - started_at if started_at else None,
         "duration_seconds": duration_seconds,
         "current_stage": job.get("current_stage"),
-        "last_stage": job.get("last_stage"),
         "failure_stage": job.get("failure_stage"),
         "failure_code": job.get("failure_code"),
         "failure_provider": job.get("failure_provider"),
@@ -1377,6 +1394,12 @@ def kill_process_tree(process, grace_seconds: float = 5.0) -> bool:
     """
     if process is None or process.poll() is not None:
         return False
+    if sys.platform == "win32":  # no process groups there; taskkill walks the tree
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=grace_seconds)
+        return True
     try:
         pgid = os.getpgid(process.pid)
     except (ProcessLookupError, PermissionError, OSError):
@@ -1430,10 +1453,6 @@ async def delete_job(job_id: str):
         shutil.rmtree(job_path, ignore_errors=True)
         removed = not os.path.lexists(job_path)
     jobs.pop(job_id, None)
-    try:
-        saas_jobs.pop(job_id, None)
-    except NameError:
-        pass
     return {"success": True, "removed": removed, "missing": missing, "cancelled": cancelled}
 
 def _clip_file_names(output_dir: str, base_name: str, clip_number: int, clip: dict) -> list:
@@ -1462,30 +1481,20 @@ def _clip_file_names(output_dir: str, base_name: str, clip_number: int, clip: di
 
 @app.delete("/api/jobs/{job_id}/clips/{clip_index}")
 async def delete_clip(job_id: str, clip_index: int):
-    """Permanently delete ONE clip: its files on disk, its backup copies in S3,
-    and its entry in the project.
+    """Permanently delete ONE clip: its files on disk and its entry
+    in the project.
 
     The clip's SLOT is kept (as a tombstone) instead of closing the gap: the
     posting service, the editor and the browser all refer to a clip by its
     position, so renumbering the survivors would quietly point them at the
     wrong video."""
-    if not _safe_job_id(job_id):
-        raise HTTPException(status_code=400, detail="Invalid job id")
+    output_dir = _job_dir(job_id)
 
     if job_id not in jobs:
         snap = _load_persisted_result(job_id)
         if snap is None:
             raise HTTPException(status_code=404, detail="Job not found")
-        jobs[job_id] = {
-            "status": snap.get("status", "completed"),
-            "logs": [],
-            "failure_stage": snap.get("failure_stage"),
-            "failure_code": snap.get("failure_code"),
-            "failure_provider": snap.get("failure_provider"),
-            "failure_model": snap.get("failure_model"),
-            "failure_exit_code": snap.get("failure_exit_code"),
-            "result": snap.get("result"),
-        }
+        jobs[job_id] = _job_from_snapshot(snap)
 
     result = jobs[job_id].get("result") or {}
     clips = result.get("clips")
@@ -1494,16 +1503,28 @@ async def delete_clip(job_id: str, clip_index: int):
 
     clip = clips[clip_index] or {}
     if clip.get("deleted"):
-        return {"success": True, "already_deleted": True, "removed_files": 0,
-                "s3_deleted": 0, "s3_failed": 0}
+        return {"success": True, "already_deleted": True, "removed_files": 0}
 
-    output_dir = os.path.join(OUTPUT_DIR, job_id)
-    meta_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
-    base_name = os.path.basename(meta_files[0]).replace("_metadata.json", "") if meta_files else None
+    if clip.get("pending"):
+        raise HTTPException(status_code=409, detail="This clip isn't ready yet.")
 
-    names = _clip_file_names(output_dir, base_name, clip_index + 1, clip) if base_name else []
+    # 1. The metadata file is the durable record — a "more clips" run rebuilds
+    #    the project from it, so the tombstone has to live there too. Written
+    #    before any file goes: if this fails, nothing has been deleted.
+    names = []
+    try:
+        meta_path, data = _load_metadata(output_dir)
+        if data:
+            base_name = os.path.basename(meta_path).replace("_metadata.json", "")
+            names = _clip_file_names(output_dir, base_name, clip_index + 1, clip)
+            shorts = data.get("shorts") or []
+            if clip_index < len(shorts) and isinstance(shorts[clip_index], dict):
+                shorts[clip_index]["deleted"] = True
+                _write_json(meta_path, data, indent=2)
+    except (OSError, ValueError) as e:
+        raise HTTPException(status_code=500, detail=f"Could not delete this clip: {e}")
 
-    # 1. Files on disk.
+    # 2. Files on disk.
     out_root = os.path.abspath(output_dir)
     removed = 0
     for name in names:
@@ -1516,49 +1537,21 @@ async def delete_clip(job_id: str, clip_index: int):
         except OSError:
             pass
 
-    # 2. The metadata file is the durable record — a "more clips" run rebuilds
-    #    the project from it, so the tombstone has to live there too.
-    if meta_files:
-        try:
-            with open(meta_files[0]) as f:
-                data = json.load(f)
-            shorts = data.get("shorts") or []
-            if 0 <= clip_index < len(shorts) and isinstance(shorts[clip_index], dict):
-                shorts[clip_index]["deleted"] = True
-                tmp = meta_files[0] + ".tmp"
-                with open(tmp, "w") as f:
-                    json.dump(data, f, indent=2)
-                os.replace(tmp, meta_files[0])
-        except (OSError, ValueError, json.JSONDecodeError):
-            pass
-
     # 3. In-memory + snapshot.
     clips[clip_index] = {"deleted": True}
     _persist_result(job_id)
 
-    # 4. Backup copies. Deleting means deleting everywhere, so a failure here
-    #    is reported rather than swallowed — the caller tells the user. The
-    #    project's metadata is backed up too, so push the tombstoned version up
-    #    as well — otherwise the backup still lists a clip that is gone.
-    s3_deleted, s3_failed = await asyncio.to_thread(delete_job_files, job_id, names)
-    # upload_job_file is a no-op when no bucket is configured.
-    for path in filter(None, [meta_files[0] if meta_files else None,
-                              os.path.join(output_dir, "result.json")]):
-        if os.path.isfile(path):
-            await asyncio.to_thread(upload_job_file, job_id, path)
-
-    return {"success": True, "removed_files": removed,
-            "s3_deleted": s3_deleted, "s3_failed": s3_failed}
+    return {"success": True, "removed_files": removed}
 
 
 # --- Generate more clips (post-hoc, on a COMPLETED job) ---------------------
-def _recover_aspect_ratio(output_dir: str) -> str:
+def _recover_aspect_ratio(output_dir: str, pattern: str = "*.framing.json") -> str:
     """Recover the project's output aspect ratio from an existing clip's
     framing.json (outputWidth/outputHeight -> nearest preset). Defaults to
     '9:16' when nothing readable is found — new clips just use the standard.
     Keep the preset ratios in sync with main.ASPECT_PRESETS."""
     presets = {"9:16": 1080 / 1920, "1:1": 1.0, "4:5": 1080 / 1350, "16:9": 1920 / 1080}
-    for fp in sorted(glob.glob(os.path.join(output_dir, "*.framing.json"))):
+    for fp in sorted(glob.glob(os.path.join(output_dir, pattern))):
         try:
             with open(fp) as f:
                 fr = json.load(f)
@@ -1586,12 +1579,10 @@ def _merge_more_clips(job_id: str, output_dir: str, meta_path: str, scratch_dir:
     existing = data.get("shorts", [])
     E = len(existing)
 
-    scratch_meta_files = glob.glob(os.path.join(scratch_dir, "*_metadata.json"))
-    if not scratch_meta_files:
+    scratch_meta_path, scratch_data = _load_metadata(scratch_dir)
+    if scratch_meta_path is None:
         raise RuntimeError("more-clips run produced no metadata")
-    with open(scratch_meta_files[0]) as f:
-        scratch_data = json.load(f)
-    scratch_base = os.path.basename(scratch_meta_files[0]).replace("_metadata.json", "")
+    scratch_base = os.path.basename(scratch_meta_path).replace("_metadata.json", "")
     new_shorts = scratch_data.get("shorts", [])
     if not new_shorts:
         return 0
@@ -1630,32 +1621,18 @@ def _merge_more_clips(job_id: str, output_dir: str, meta_path: str, scratch_dir:
                         ec[k] = ec.get(k, 0) + nc[k]
                     except TypeError:
                         pass
-    tmp = meta_path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(data, f, indent=2)
-    os.replace(tmp, meta_path)
+    _write_json(meta_path, data, indent=2)
 
-    # 3. Rebuild the in-memory result from the full (merged) shorts list, exactly
-    #    like run_job's completion path — robust even if the job was resurrected
-    #    from disk with a partial/empty in-memory result.
+    # 3. Rebuild the in-memory result from the full (merged) shorts list — robust
+    #    even if the job was resurrected from disk with a partial/empty one.
     job = jobs.get(job_id)
     if job is not None:
-        clips = []
-        for i, clip in enumerate(data["shorts"]):
-            if clip.get("deleted"):
-                # A deleted clip keeps its slot so nothing after it is renumbered.
-                clips.append({"deleted": True})
-                continue
-            clip_filename = f"{base_name}_clip_{i + 1}.mp4"
-            clip["video_url"] = _video_url(job_id, clip_filename)
-            _attach_editor_urls(clip, job_id, output_dir, base_name, i + 1)
-            clips.append(clip)
-        job["result"] = {"clips": clips, "cost_analysis": data.get("cost_analysis")}
+        job["result"] = _project_result(job_id, output_dir, meta_path, data)
 
     return len(new_shorts)
 
 
-def _more_clips_worker(job_id: str, count, ai: "llm.LLMSettings"):
+def _more_clips_worker(job_id: str, ai: "llm.LLMSettings"):
     """Blocking worker (runs in an executor thread): spawn main.py in more-clips
     mode, stream its logs into the job, then merge the new clips. Always lands
     the job back on 'completed' — a failed run must never damage existing
@@ -1670,15 +1647,14 @@ def _more_clips_worker(job_id: str, count, ai: "llm.LLMSettings"):
             j.setdefault("logs", []).append(msg)
         print(f"📝 [more-clips {job_id}] {msg}")
 
+    if job_id not in jobs:
+        return  # deleted while waiting for a slot
     try:
         os.makedirs(scratch_dir, exist_ok=True)
-        meta_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
-        if not meta_files:
+        meta_path, meta = _load_metadata(output_dir)
+        if meta is None:
             _log("No metadata found; keeping existing clips unchanged.")
             return
-        meta_path = meta_files[0]
-        with open(meta_path) as f:
-            meta = json.load(f)
         transcript = meta.get("transcript")
         # Parse defensively: one malformed clip shouldn't abort the whole run.
         # A range we fail to parse just isn't excluded (the overlap post-filter
@@ -1706,19 +1682,27 @@ def _more_clips_worker(job_id: str, count, ai: "llm.LLMSettings"):
             "--exclude-ranges", exclude_path,
             "--aspect-ratio", aspect_ratio,
         ]
-        if count:
-            cmd += ["--num-clips", str(count)]
         # A project made with translated captions gets translated new clips too.
         tr = meta.get("translate_clips") or {}
         if tr.get("target_language"):
             cmd += ["--translate-clips",
                     "--source-language", _language_arg(tr.get("source_language"), "auto"),
                     "--target-language", _language_arg(tr.get("target_language"), "English")]
+            if tr.get("notes"):
+                cmd += ["--translate-notes", tr["notes"]]
         env = os.environ.copy()
         llm.settings_to_env(ai, env)
 
         _log(f"Analyzing the transcript for new viral moments (excluding {len(exclude_ranges)} existing range(s))...")
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=os.getcwd())
+        # Own process group and registered on the job, so a cancel stops it and
+        # its ffmpeg children (see run_job).
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=os.getcwd(),
+                                start_new_session=True)
+        job = jobs.get(job_id)
+        if job is None:
+            kill_process_tree(proc)
+            return
+        job["process"] = proc
         # Reuse the run_job log pump: reads the child's merged stdout into logs.
         t_log = threading.Thread(target=enqueue_output, args=(proc.stdout, job_id))
         t_log.daemon = True
@@ -1727,8 +1711,7 @@ def _more_clips_worker(job_id: str, count, ai: "llm.LLMSettings"):
         deadline = time.time() + 15 * 60  # generous cap; heavy ffmpeg/detection work
         while proc.poll() is None:
             if time.time() > deadline:
-                proc.kill()
-                proc.wait()  # reap it; a killed-but-unwaited child lingers as a zombie
+                kill_process_tree(proc)
                 _log("More-clips run timed out; existing clips are unchanged.")
                 return
             time.sleep(1)
@@ -1740,14 +1723,6 @@ def _more_clips_worker(job_id: str, count, ai: "llm.LLMSettings"):
 
         added = _merge_more_clips(job_id, output_dir, meta_path, scratch_dir)
         _log(f"Added {added} new clip(s)." if added else "No new clips were added.")
-        if added:
-            # Back up the appended clips + rewritten metadata, same as run_job's
-            # completion path — otherwise the bucket keeps stale metadata that
-            # omits the new clips. Fire-and-forget (no-ops when S3 is unset) so
-            # the user sees results without waiting on the upload.
-            threading.Thread(
-                target=upload_job_artifacts, args=(output_dir, job_id), daemon=True
-            ).start()
     except Exception as e:
         # The original metadata/result is untouched on any failure (merge is
         # all-or-nothing and raises before rewriting metadata).
@@ -1761,18 +1736,10 @@ def _more_clips_worker(job_id: str, count, ai: "llm.LLMSettings"):
         shutil.rmtree(scratch_dir, ignore_errors=True)
 
 
-async def _run_more_clips_task(job_id: str, count, ai: "llm.LLMSettings"):
-    # Acquire the SAME asyncio semaphore that gates run_job so a more-clips run
-    # counts against MAX_CONCURRENT_JOBS — a semaphore slot (vs. a bare thread)
-    # is the right fit here because this is heavy ffmpeg/detection work that
-    # must not oversubscribe the machine alongside a normal job. We stay in
-    # async land for the gate and offload the blocking subprocess+merge to a
-    # thread via run_in_executor.
+async def _run_more_clips_task(job_id: str, ai: "llm.LLMSettings"):
+    # Same semaphore as run_job: this is just as heavy, so it counts against MAX_CONCURRENT_JOBS.
     async with concurrency_semaphore:
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(
-            None, _more_clips_worker, job_id, count, ai
-        )
+        await asyncio.to_thread(_more_clips_worker, job_id, ai)
 
 
 RETRY_STAGE_LABELS = {
@@ -1805,10 +1772,12 @@ def _retry_has_saved_data(output_dir: str, job: dict) -> bool:
         if "_clip_" not in name and not name.startswith(("clip_", "trailer_seg_")):
             allowed.add(name)
 
-    # A reply saved during a failed AI request is diagnostic, not an edit.
+    # A reply saved during a failed AI request is diagnostic, not an edit, and
+    # an interrupted yt-dlp download leaves partial and not yet merged files.
+    disposable = re.compile(r"ai_reply_attempt_\d+\.txt|.*\.(part|part-Frag\d+|ytdl|f\d+\.\w+)")
     try:
         return any(
-            name not in allowed and not re.fullmatch(r"ai_reply_attempt_\d+\.txt", name)
+            name not in allowed and not disposable.fullmatch(name)
             for name in os.listdir(output_dir)
         )
     except OSError:
@@ -1819,11 +1788,9 @@ def _retry_has_saved_data(output_dir: str, job: dict) -> bool:
 async def retry_job(job_id: str, request: Request):
     """Rerun a FAILED job from the stage it reached, with the AI key/model in
     this request's headers (so a fixed key or a different model applies).
-    Returns 202-style {status: queued}; the frontend polls /api/status."""
-    if not _safe_job_id(job_id):
-        raise HTTPException(status_code=400, detail="Invalid job id")
+    Returns {status: queued}; the frontend polls /api/status."""
+    output_dir = _job_dir(job_id)
     ai = _request_ai(request)
-    output_dir = os.path.join(OUTPUT_DIR, job_id)
     if not os.path.isdir(output_dir):
         raise HTTPException(status_code=404, detail="Job not found")
 
@@ -1869,7 +1836,7 @@ async def retry_job(job_id: str, request: Request):
     cmd.extend(spec.get("option_args") or [])
     cmd.extend(["-o", output_dir])
     retry_env = _job_env(ai, engine, soniox_key)
-    if job.get("mode") == "translate" or "translate" in (spec.get("option_args") or []):
+    if "translate" in (spec.get("option_args") or []):
         # The Translate editor plays and burns from the kept original.
         retry_env["OPENSHORTS_KEEP_ORIGINAL"] = "1"
 
@@ -1878,7 +1845,6 @@ async def retry_job(job_id: str, request: Request):
         "logs": [RETRY_STAGE_LABELS[point]],
         "result": None,
         "current_stage": None,
-        "last_stage": None,
         "last_started_stage": None,
         "failure_stage": None,
         "failure_code": None,
@@ -1901,36 +1867,21 @@ async def retry_job(job_id: str, request: Request):
 async def more_clips(job_id: str, request: Request):
     """Generate additional viral clips for a COMPLETED job from its saved
     transcript, excluding ranges already used, and append them to the results.
-    Returns 202 immediately; the frontend polls /api/status as usual."""
+    Returns immediately; the frontend polls /api/status as usual."""
     ai = _request_ai(request)
-    if not _safe_job_id(job_id):
-        raise HTTPException(status_code=400, detail="Invalid job id")
-
-    # Optional {"count": int} body, clamped 1..10; omitted => AI decides.
-    count = None
-    if "application/json" in request.headers.get("content-type", ""):
-        try:
-            body = await request.json()
-            if isinstance(body, dict) and body.get("count") is not None:
-                count = max(1, min(10, int(body["count"])))
-        except (ValueError, TypeError, json.JSONDecodeError):
-            count = None
-
-    output_dir = os.path.join(OUTPUT_DIR, job_id)
+    output_dir = _job_dir(job_id)
     if not os.path.isdir(output_dir):
         raise HTTPException(status_code=404, detail="Job not found")
 
     if not os.path.isfile(os.path.join(output_dir, "original.mp4")):
         raise HTTPException(status_code=400, detail="The original video is no longer available for this project. Process the video again to generate more clips.")
 
-    meta_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
-    if not meta_files:
-        raise HTTPException(status_code=400, detail="This project has no saved clip metadata to build on.")
     try:
-        with open(meta_files[0]) as f:
-            meta = json.load(f)
-    except Exception:
+        _, meta = _load_metadata(output_dir)
+    except (OSError, ValueError):
         raise HTTPException(status_code=400, detail="Could not read this project's clip metadata.")
+    if meta is None:
+        raise HTTPException(status_code=400, detail="This project has no saved clip metadata to build on.")
     if not meta.get("transcript"):
         raise HTTPException(status_code=400, detail="This project was created before transcripts were saved, so more clips can't be generated. Process the video again.")
 
@@ -1945,9 +1896,7 @@ async def more_clips(job_id: str, request: Request):
     # Resurrect / patch the in-memory job (it may be gone after a restart) so it
     # keeps showing the existing clips while the new ones are generated.
     if job is None:
-        snap = _load_persisted_result(job_id)
-        job = {"status": "completed", "logs": [], "result": (snap or {}).get("result")}
-        jobs[job_id] = job
+        job = jobs[job_id] = _job_from_snapshot(_load_persisted_result(job_id) or {})
     elif job.get("result") is None:
         snap = _load_persisted_result(job_id)
         if snap:
@@ -1956,29 +1905,17 @@ async def more_clips(job_id: str, request: Request):
     job["status"] = "processing"
     job["logs"].append("Generating more clips...")
 
-    asyncio.create_task(_run_more_clips_task(job_id, count, ai))
+    asyncio.create_task(_run_more_clips_task(job_id, ai))
     return {"status": "processing"}
 
 
 from editor import VideoEditor
 # --- "Extend a clip": pull an arbitrary section of the full original into a short ---
 
-def _ffprobe_json(path: str) -> dict:
-    """Run ffprobe and return the parsed JSON (streams + format), or {} on error."""
-    try:
-        out = subprocess.check_output([
-            "ffprobe", "-v", "quiet", "-print_format", "json",
-            "-show_streams", "-show_format", path,
-        ], stderr=subprocess.DEVNULL)
-        return json.loads(out.decode("utf-8", "replace"))
-    except (subprocess.CalledProcessError, OSError, ValueError, json.JSONDecodeError):
-        return {}
-
-
 def _probe_media(path: str) -> dict:
     """Video + audio stream parameters of a media file, for matching an
     extension segment to the clip's editor source before concatenation."""
-    info = _ffprobe_json(path)
+    info = ffprobe_json(path)
     v = next((s for s in info.get("streams", []) if s.get("codec_type") == "video"), {})
     a = next((s for s in info.get("streams", []) if s.get("codec_type") == "audio"), {})
     # fps from "num/den" avg_frame_rate (fall back to r_frame_rate).
@@ -2002,8 +1939,6 @@ def _probe_media(path: str) -> dict:
         "width": int(v.get("width") or 0),
         "height": int(v.get("height") or 0),
         "fps": fps,
-        "pix_fmt": v.get("pix_fmt") or "yuv420p",
-        "has_audio": bool(a),
         "audio_rate": int(a.get("sample_rate") or 48000) if a else 48000,
         "audio_channels": int(a.get("channels") or 2) if a else 2,
         "duration": duration,
@@ -2014,7 +1949,7 @@ def _probe_frame_count(path: str, fps: float) -> int:
     """Number of video frames in a file. Prefers the container's nb_frames, then
     an exact decoded count, then duration×fps — so the appended clip's source
     range lands on the real concat boundary."""
-    info = _ffprobe_json(path)
+    info = ffprobe_json(path)
     v = next((s for s in info.get("streams", []) if s.get("codec_type") == "video"), {})
     nb = v.get("nb_frames")
     if nb and str(nb).isdigit() and int(nb) > 0:
@@ -2034,22 +1969,39 @@ def _probe_frame_count(path: str, fps: float) -> int:
     return max(1, round(dur * (fps or 30.0)))
 
 
+def _load_framing(output_dir: str, clip_index: int) -> dict:
+    """The clip's saved framing, or {} when it is missing or unreadable."""
+    for path in glob.glob(os.path.join(output_dir, f"*_clip_{clip_index + 1}.framing.json")):
+        try:
+            with open(path) as f:
+                framing = json.load(f)
+            return framing if isinstance(framing, dict) else {}
+        except (OSError, ValueError):
+            break
+    return {}
+
+
 def _clip_caption_origin(output_dir: str, clip_index: int):
     """(captionsOriginFrame, source fps) for a clip, read from its framing.json.
     captionsOriginFrame is the padded-source frame that the clip's absolute start
     maps to — the anchor caption ms are measured against."""
-    origin, fps = 0, 30.0
-    matches = glob.glob(os.path.join(output_dir, f"*_clip_{clip_index + 1}.framing.json"))
-    if matches:
-        try:
-            with open(matches[0]) as f:
-                framing = json.load(f)
-            if isinstance(framing, dict):
-                origin = framing.get("captionsOriginFrame", framing.get("clipInFrame", 0)) or 0
-                fps = (framing.get("source") or {}).get("fps") or 30.0
-        except (OSError, json.JSONDecodeError):
-            pass
+    framing = _load_framing(output_dir, clip_index)
+    origin = framing.get("captionsOriginFrame", framing.get("clipInFrame", 0)) or 0
+    fps = (framing.get("source") or {}).get("fps") or 30.0
     return int(origin), float(fps)
+
+
+def _caption_words(transcript: dict, start_sec: float, end_sec: float, to_ms) -> list:
+    """Caption words spoken in [start_sec, end_sec); to_ms maps an absolute second
+    to the caption's own time."""
+    captions = []
+    for w in translate_mod.clip_transcript(transcript, start_sec, end_sec)["segments"][0]["words"]:
+        cap = {"text": w.get("word", "").strip(), "startMs": to_ms(w["start"]), "endMs": to_ms(w["end"])}
+        # Only Soniox tags each word with its language.
+        if w.get("language"):
+            cap["language"] = w["language"]
+        captions.append(cap)
+    return captions
 
 
 def _extension_caption_words(ext: dict, transcript: dict, captions_origin: int, src_fps: float):
@@ -2062,22 +2014,11 @@ def _extension_caption_words(ext: dict, transcript: dict, captions_origin: int, 
     start_sec = float(ext.get("start_sec", 0.0))
     end_sec = float(ext.get("end_sec", 0.0))
     frame_offset = int(ext.get("frameOffset", 0))
-    words = []
-    for segment in transcript.get("segments", []):
-        for w in segment.get("words", []):
-            ws, we = w.get("start"), w.get("end")
-            if ws is not None and we is not None and we > start_sec and ws < end_sec:
-                fs = frame_offset + round((ws - start_sec) * src_fps)
-                fe = frame_offset + round((we - start_sec) * src_fps)
-                cap = {
-                    "text": w.get("word", "").strip(),
-                    "startMs": int((fs - captions_origin) / src_fps * 1000),
-                    "endMs": int((fe - captions_origin) / src_fps * 1000),
-                }
-                if w.get("language"):
-                    cap["language"] = w["language"]
-                words.append(cap)
-    return words
+
+    def to_ms(t):
+        frame = frame_offset + round((t - start_sec) * src_fps)
+        return int((frame - captions_origin) / src_fps * 1000)
+    return _caption_words(transcript, start_sec, end_sec, to_ms)
 
 
 class ExtendClipRequest(BaseModel):
@@ -2093,14 +2034,10 @@ async def get_source_transcript(job_id: str):
     """Full-video transcript (segments with word-level, ABSOLUTE-second timings)
     plus the original duration and whether original.mp4 is available — powers the
     Extend-a-clip picker."""
-    if not _safe_job_id(job_id):
-        raise HTTPException(status_code=400, detail="Invalid job id")
-    output_dir = os.path.join(OUTPUT_DIR, job_id)
-    json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
-    if not json_files:
+    output_dir = _job_dir(job_id)
+    _, data = _load_metadata(output_dir)
+    if data is None:
         raise HTTPException(status_code=404, detail="Metadata not found")
-    with open(json_files[0]) as f:
-        data = json.load(f)
     transcript = data.get("transcript")
     if not transcript:
         raise HTTPException(status_code=400, detail="Transcript not found in metadata")
@@ -2109,8 +2046,7 @@ async def get_source_transcript(job_id: str):
     has_original = os.path.exists(original_path)
     duration = 0.0
     if has_original:
-        loop = asyncio.get_running_loop()
-        duration = (await loop.run_in_executor(None, _probe_media, original_path))["duration"]
+        duration = (await asyncio.to_thread(_probe_media, original_path))["duration"]
     if not duration:
         # Fall back to the last transcript word so the picker still renders a range
         # even if the original probe is momentarily unavailable.
@@ -2143,13 +2079,11 @@ async def get_source_transcript(job_id: str):
 def _clip_translation(output_dir: str, clip_index: int):
     """The clip's translation settings ({target_language, ...}) when it was made
     with "Translate captions", else None."""
-    json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
-    if not json_files:
-        return None
     try:
-        with open(json_files[0]) as f:
-            data = json.load(f)
-    except (OSError, json.JSONDecodeError):
+        _, data = _load_metadata(output_dir)
+    except (OSError, ValueError):
+        return None
+    if data is None:
         return None
     shorts = data.get("shorts") or []
     if not (0 <= clip_index < len(shorts)) or not shorts[clip_index].get("translation"):
@@ -2188,7 +2122,7 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
 
     tmp_paths = []
     try:
-        from ffmpeg_utils import video_codec_args  # matches how _source.mp4 was encoded
+        from ffmpeg_utils import concat_command, video_codec_args, write_concat_list  # matches how _source.mp4 was encoded
 
         output_dir = os.path.join(OUTPUT_DIR, job_id)
         original_path = os.path.join(output_dir, "original.mp4")
@@ -2209,9 +2143,7 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
         cues = None
         translation = _clip_translation(output_dir, clip_index)
         if translation and ai is not None:
-            json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
-            with open(json_files[0]) as f:
-                transcript = json.load(f).get("transcript") or {}
+            transcript = _load_metadata(output_dir)[1].get("transcript") or {}
             try:
                 cues = translate_mod.translate_clip(
                     transcript, start_sec, end_sec, llm.make_client(ai), ai.model,
@@ -2245,23 +2177,12 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
         # 2. Concat the segment onto the end of the editor source.
         list_path = os.path.join(output_dir, f".extend_{task_id}_list.txt")
         tmp_paths.append(list_path)
-        def _concat_quote(p):
-            # ffmpeg concat demuxer: single-quote the path and escape any
-            # embedded single quote (paths can carry a video title's apostrophe).
-            return os.path.abspath(p).replace("'", "'\\''")
-        with open(list_path, "w") as f:
-            f.write(f"file '{_concat_quote(source_path)}'\n")
-            f.write(f"file '{_concat_quote(seg_path)}'\n")
+        write_concat_list(list_path, [source_path, seg_path])
         combined_path = os.path.join(output_dir, f".extend_{task_id}_out.mp4")
         tmp_paths.append(combined_path)
 
         def _concat(reencode):
-            cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_path]
-            if reencode:
-                cmd += [*video_codec_args("intermediate", keyframe_interval=15), "-c:a", "aac"]
-            else:
-                cmd += ["-c", "copy"]
-            cmd.append(combined_path)
+            cmd = concat_command(list_path, combined_path, reencode)
             return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
         cat = _concat(reencode=False)
@@ -2278,12 +2199,10 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
             return _fail("The extended source did not grow — nothing was added.")
 
         # 4. Record the extension + build caption words for the appended range.
-        json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
+        meta_path, data = _load_metadata(output_dir)
         origin, src_fps = _clip_caption_origin(output_dir, clip_index)
         words = []
-        if json_files:
-            with open(json_files[0]) as f:
-                data = json.load(f)
+        if data is not None:
             transcript = data.get("transcript") or {}
             ext_record = {
                 "start_sec": start_sec,
@@ -2294,10 +2213,7 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
             shorts = data.get("shorts", [])
             if 0 <= clip_index < len(shorts):
                 shorts[clip_index].setdefault("extensions", []).append(ext_record)
-                tmp_meta = json_files[0] + ".tmp"
-                with open(tmp_meta, "w") as f:
-                    json.dump(data, f, indent=2)
-                os.replace(tmp_meta, json_files[0])
+                _write_json(meta_path, data, indent=2)
             if cues is not None:
                 words = _translated_extension_words(ext_record, cues, origin, src_fps)
             else:
@@ -2309,15 +2225,7 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
         # back to inserting a plain fill clip, as before.
         analysis = None
         try:
-            aspect = "9:16"
-            framing_matches = glob.glob(os.path.join(output_dir, f"*_clip_{clip_index + 1}.framing.json"))
-            if framing_matches:
-                with open(framing_matches[0]) as f:
-                    fr = json.load(f)
-                aspect = {
-                    (1080, 1920): "9:16", (1080, 1080): "1:1",
-                    (1080, 1350): "4:5", (1920, 1080): "16:9",
-                }.get((fr.get("outputWidth"), fr.get("outputHeight")), "9:16")
+            aspect = _recover_aspect_ratio(output_dir, f"*_clip_{clip_index + 1}.framing.json")
             analysis_path = os.path.join(output_dir, f".extend_{task_id}_analysis.json")
             tmp_paths.append(analysis_path)
             cmd = [
@@ -2366,7 +2274,6 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
                     "words": words,
                     "clips": new_clips,
                     "faceTracks": (analysis or {}).get("faceTracks") or [],
-                    "originalStartSec": start_sec,
                 },
             }
     except Exception as e:  # noqa: BLE001 — surface any failure to the poller
@@ -2385,9 +2292,7 @@ async def extend_clip(job_id: str, clip_index: int, req: ExtendClipRequest, back
                       request: Request):
     """Kick off appending a section [start_sec, end_sec) of the full original
     video onto the end of this clip's editor source. Returns a task_id to poll."""
-    if not _safe_job_id(job_id):
-        raise HTTPException(status_code=400, detail="Invalid job id")
-    output_dir = os.path.join(OUTPUT_DIR, job_id)
+    output_dir = _job_dir(job_id)
     original_path = os.path.join(output_dir, "original.mp4")
     if not os.path.exists(original_path):
         raise HTTPException(
@@ -2395,8 +2300,7 @@ async def extend_clip(job_id: str, clip_index: int, req: ExtendClipRequest, back
             detail="Original video not available for this project — process the video again to enable Extend.",
         )
     start_sec, end_sec = float(req.start_sec), float(req.end_sec)
-    loop = asyncio.get_running_loop()
-    duration = (await loop.run_in_executor(None, _probe_media, original_path))["duration"] or 0.0
+    duration = (await asyncio.to_thread(_probe_media, original_path))["duration"] or 0.0
     if not (0 <= start_sec < end_sec):
         raise HTTPException(status_code=422, detail="start_sec must be >= 0 and less than end_sec")
     if duration and end_sec > duration + 0.5:
@@ -2417,7 +2321,11 @@ async def extend_clip(job_id: str, clip_index: int, req: ExtendClipRequest, back
         for tid, t in list(extend_tasks.items()):
             if now - t.get("created_at", 0) > 3600:
                 extend_tasks.pop(tid, None)
-        extend_tasks[task_id] = {"status": "pending", "created_at": now}
+        # Two at once would each build on the same source; the last one to finish
+        # would drop the other's footage.
+        if any(t["status"] == "pending" and t["clip"] == (job_id, clip_index) for t in extend_tasks.values()):
+            raise HTTPException(status_code=409, detail="This clip is already being extended. Wait for it to finish, then try again.")
+        extend_tasks[task_id] = {"status": "pending", "created_at": now, "clip": (job_id, clip_index)}
     background_tasks.add_task(_run_extend_task, task_id, job_id, clip_index, start_sec, end_sec, ai)
     return {"task_id": task_id}
 
@@ -2436,14 +2344,10 @@ async def get_clip_transcript(job_id: str, clip_index: int):
     """Return word-level captions for a specific clip, formatted for Remotion."""
     # No in-memory job check: everything below reads from disk, and the editor
     # must keep working for jobs that survived a backend restart.
-    output_dir = os.path.join(OUTPUT_DIR, job_id)
-    json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
-
-    if not json_files:
+    output_dir = _job_dir(job_id)
+    _, data = _load_metadata(output_dir)
+    if data is None:
         raise HTTPException(status_code=404, detail="Metadata not found")
-
-    with open(json_files[0], 'r') as f:
-        data = json.load(f)
 
     transcript = data.get('transcript')
     if not transcript:
@@ -2457,43 +2361,18 @@ async def get_clip_transcript(job_id: str, clip_index: int):
     clip_start = clip_data.get('start', 0)
     clip_end = clip_data.get('end', 0)
 
-    # If this clip's framing.json already carries injected captions (Podcast
-    # Trailer mode pre-writes retimed DOAC captions whose order/length differ
+    # If this clip's framing.json already carries captions (saved by the editor,
+    # or pre-written by a trailer or a translation, whose order/length differ
     # from the original transcript), return THOSE verbatim. The editor edits
     # captions by index into framing.subtitles.captions, so the transcript panel
     # must show the same list — re-deriving from the original transcript would
-    # misalign indices and corrupt the captions on edit. Normal clips have no
-    # injected subtitles, so they fall through to transcript-derived words.
-    framing_files = glob.glob(os.path.join(output_dir, f"*_clip_{clip_index + 1}.framing.json"))
-    if framing_files:
-        try:
-            with open(framing_files[0], 'r') as f:
-                framing = json.load(f)
-            injected = (framing.get('subtitles') or {}).get('captions')
-            if injected:
-                return {
-                    "captions": injected,
-                    "durationSec": clip_end - clip_start,
-                    "language": transcript.get('language', 'en'),
-                }
-        except (OSError, json.JSONDecodeError):
-            pass  # fall through to transcript-derived captions
+    # misalign indices and corrupt the captions on edit.
+    injected = (_load_framing(output_dir, clip_index).get('subtitles') or {}).get('captions')
+    if injected:
+        return {"captions": injected, "durationSec": clip_end - clip_start}
 
-    # Extract words within clip range and convert to CaptionWord format
-    captions = []
-    for segment in transcript.get('segments', []):
-        for word_info in segment.get('words', []):
-            if word_info['end'] > clip_start and word_info['start'] < clip_end:
-                cap = {
-                    "text": word_info.get('word', '').strip(),
-                    "startMs": int((max(0, word_info['start'] - clip_start)) * 1000),
-                    "endMs": int((max(0, word_info['end'] - clip_start)) * 1000),
-                }
-                # Soniox emits a per-word language tag (multilingual clips); pass
-                # it through when present. Whisper output omits it — harmless.
-                if word_info.get('language'):
-                    cap["language"] = word_info['language']
-                captions.append(cap)
+    captions = _caption_words(transcript, clip_start, clip_end,
+                              lambda t: int(max(0, t - clip_start) * 1000))
 
     # Append caption words for any sections the user pulled in via "Extend a clip".
     # These live at the END of the padded _source.mp4, so their timings can't be
@@ -2505,13 +2384,7 @@ async def get_clip_transcript(job_id: str, clip_index: int):
         for ext in extensions:
             captions.extend(_extension_caption_words(ext, transcript, origin, src_fps))
 
-    duration_sec = clip_end - clip_start
-
-    return {
-        "captions": captions,
-        "durationSec": duration_sec,
-        "language": transcript.get('language', 'en'),
-    }
+    return {"captions": captions, "durationSec": clip_end - clip_start}
 
 
 # --- Translate section --------------------------------------------------------
@@ -2530,25 +2403,10 @@ def _language_arg(value, default):
 
 
 def _translation_dir(job_id: str) -> str:
-    if not _safe_job_id(job_id):
-        raise HTTPException(status_code=400, detail="Invalid job id")
-    out = os.path.join(OUTPUT_DIR, job_id)
+    out = _job_dir(job_id)
     if not os.path.isfile(os.path.join(out, translate_mod.SUBTITLES_FILE)):
         raise HTTPException(status_code=404, detail="No translation for this project")
     return out
-
-
-def _translation_summary(job_id: str, output_dir: str) -> dict:
-    try:
-        data = translate_mod.load(output_dir)
-    except (OSError, ValueError):
-        data = {}
-    return {
-        "video_url": _video_url(job_id, "original.mp4"),
-        "title": data.get("title"),
-        "target_language": data.get("target_language"),
-        "cue_count": len(data.get("cues") or []),
-    }
 
 
 def _clean_cues(raw) -> list:
@@ -2603,11 +2461,6 @@ async def get_translation(job_id: str):
     out = _translation_dir(job_id)
     data = translate_mod.load(out)
     data["video_url"] = _video_url(job_id, data.get("video") or "original.mp4")
-    data["rules"] = {
-        "max_line": translate_mod.MAX_LINE, "max_lines": translate_mod.MAX_LINES,
-        "max_cps": translate_mod.MAX_CPS, "min_duration": translate_mod.MIN_DURATION,
-        "max_duration": translate_mod.MAX_DURATION, "min_gap": translate_mod.MIN_GAP,
-    }
     return data
 
 
@@ -2632,7 +2485,6 @@ async def save_translation(job_id: str, request: Request):
 @app.get("/api/translate/{job_id}/download")
 async def download_translation(job_id: str, format: str = "srt", original: str = "0",
                                start: Optional[str] = None, end: Optional[str] = None):
-    from fastapi.responses import Response
     out = _translation_dir(job_id)
     data = translate_mod.load(out)
     include = {"1": True, "only": "only"}.get(original, False)
@@ -2681,7 +2533,7 @@ async def retranslate_cue(job_id: str, request: Request):
     instruction = str(body.get("instruction") or "").strip()[:300]
     notes = "\n".join(x for x in [data.get("notes") or "", instruction and f"For this line: {instruction}"] if x)
     event = {"start": cue["start"], "end": cue["end"], "source": cue["source"]}
-    context = [{"start": c["start"], "end": c["end"], "source": c["source"], "text": translate_mod._plain(c["text"])}
+    context = [{"start": c["start"], "end": c["end"], "source": c["source"], "text": translate_mod._clean(c["text"])}
                for c in cues[max(0, index - 6):index]]
 
     def work():
@@ -2694,8 +2546,7 @@ async def retranslate_cue(job_id: str, request: Request):
         return event.get("text", "")
 
     try:
-        loop = asyncio.get_event_loop()
-        text = await loop.run_in_executor(None, work)
+        text = await asyncio.to_thread(work)
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"{ai.label} could not translate this line: {str(e)[:200]}")
     return {"text": translate_mod.wrap(text)}
@@ -2724,7 +2575,6 @@ def _translate_export_worker(task_id: str, job_id: str, out: str, params: dict):
             os.path.join(out, name), style=style["preset"], size=style["size"],
             position=style["position"], show_source=style["show_source"],
             aspect=params["aspect"], start=params["start"], end=params["end"],
-            fonts_dir=os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts"),
             on_progress=progress,
         )
         srt_name = name.replace(".mp4", ".srt")
@@ -2773,8 +2623,6 @@ RENDER_SERVICE_URL = os.getenv("RENDER_SERVICE_URL", "http://localhost:3100")
 @app.post("/api/render")
 async def proxy_render(request: Request):
     """Proxy render requests to the Node.js Remotion render service."""
-    import httpx
-    from fastapi.responses import JSONResponse
     body = await request.json()
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
@@ -2788,8 +2636,6 @@ async def proxy_render(request: Request):
 @app.get("/api/render/{render_id}")
 async def proxy_render_status(render_id: str):
     """Proxy render status polling to the Node.js Remotion render service."""
-    import httpx
-    from fastapi.responses import JSONResponse
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.get(f"{RENDER_SERVICE_URL}/render/{render_id}")
@@ -2804,6 +2650,8 @@ async def list_ai_models(request: Request):
         ai = llm.settings_from_headers(request.headers, require_model=False)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    if ai.provider == "chatgpt":
+        _require_local(request)
     try:
         models = await asyncio.to_thread(llm.list_models, ai)
     except chatgpt_auth.NotSignedIn as e:
@@ -2815,10 +2663,12 @@ async def list_ai_models(request: Request):
 
 def _require_local(request: Request):
     # The ChatGPT tokens belong to whoever runs this computer; a public deployment
-    # must not let visitors sign the server into (or out of) someone's plan.
-    host = (request.client.host if request.client else "") or ""
+    # must not let visitors sign the server into (or out of) someone's plan, use it,
+    # or read its email. uvicorn takes the client address from X-Forwarded-For when a
+    # local proxy (the Vite dev server) sends it, so phones on the network are not local.
+    host = ((request.client.host if request.client else "") or "").removeprefix("::ffff:")
     if host not in ("127.0.0.1", "::1", "localhost") and not os.environ.get("CHATGPT_ALLOW_REMOTE"):
-        raise HTTPException(status_code=403, detail="Sign in with ChatGPT only works in the desktop app or a local run.")
+        raise HTTPException(status_code=403, detail="Sign in with ChatGPT only works on the computer running OpenShorts.")
 
 
 @app.post("/api/ai/chatgpt/login")
@@ -2833,7 +2683,8 @@ async def chatgpt_login(request: Request):
 
 
 @app.get("/api/ai/chatgpt/status")
-async def chatgpt_status():
+async def chatgpt_status(request: Request):
+    _require_local(request)
     return chatgpt_auth.status()
 
 
@@ -2851,7 +2702,6 @@ class CaptionEnhanceRequest(BaseModel):
 async def enhance_captions(
     req: CaptionEnhanceRequest,
     request: Request,
-    x_gemini_key: Optional[str] = Header(None, alias="X-Gemini-Key")
 ):
     """AI emoji + keyword highlight pass over caption words (text-only Gemini).
 
@@ -2861,17 +2711,8 @@ async def enhance_captions(
     """
     ai = _request_ai(request, allow_env_key=True)
 
-    if not req.words:
-        return {"emojis": {}, "highlights": []}
-
     try:
-        def run_enhance():
-            editor = VideoEditor(ai=ai)
-            return editor.get_caption_enhancements(req.words)
-
-        loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(None, run_enhance)
-        return result or {"emojis": {}, "highlights": []}
+        return await asyncio.to_thread(lambda: VideoEditor(ai=ai).get_caption_enhancements(req.words))
     except Exception as e:
         print(f"❌ Caption Enhancement Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -2888,7 +2729,6 @@ class BrollSuggestRequest(BaseModel):
 async def suggest_broll(
     req: BrollSuggestRequest,
     request: Request,
-    x_gemini_key: Optional[str] = Header(None, alias="X-Gemini-Key")
 ):
     """AI b-roll auto-placement pass over caption words (text-only Gemini).
 
@@ -2898,28 +2738,19 @@ async def suggest_broll(
     """
     ai = _request_ai(request, allow_env_key=True)
 
-    if not req.words:
-        return {"suggestions": []}
-
+    words = [{"text": w.text, "startMs": w.startMs} for w in req.words]
     try:
-        def run_suggest():
-            editor = VideoEditor(ai=ai)
-            words = [{"text": w.text, "startMs": w.startMs} for w in req.words]
-            return editor.get_broll_suggestions(words)
-
-        loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(None, run_suggest)
-        return {"suggestions": result or []}
+        return {"suggestions": await asyncio.to_thread(lambda: VideoEditor(ai=ai).get_broll_suggestions(words))}
     except Exception as e:
         print(f"❌ B-roll Suggestion Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
-# --- Clip framing (non-destructive editor, docs/video-editor-plan.md §2) ---
+# --- Clip framing (non-destructive editor, schema: remotion/src/lib/types.ts) ---
 
 FRAMING_LAYOUTS = {"fill", "fit", "split", "three", "four", "screenshare", "gameplay"}
 
 def _find_framing_path(job_id: str, clip_index: int) -> str:
-    output_dir = os.path.join(OUTPUT_DIR, job_id)
+    output_dir = _job_dir(job_id)
     matches = glob.glob(os.path.join(output_dir, f"*_clip_{clip_index + 1}.framing.json"))
     if not matches:
         raise HTTPException(status_code=404, detail="Framing data not found for this clip")
@@ -2943,19 +2774,13 @@ def _panel_crops_valid(panel_crops) -> bool:
     return all(pc is None or _crop_rect_valid(pc) for pc in panel_crops)
 
 def _validate_framing_features(framing: dict) -> Optional[str]:
-    """Optional feature payloads shared by all framing versions — light shape
+    """Optional feature payloads — light shape
     checks (the composition tolerates missing fields, so only reject obviously
     malformed types)."""
-    for key in ("textOverlays", "broll"):
-        if key in framing and not isinstance(framing[key], list):
-            return f"{key} must be a list"
+    if "textOverlays" in framing and not isinstance(framing["textOverlays"], list):
+        return "textOverlays must be a list"
     if len(framing.get("textOverlays", [])) > 5:
         return "at most 5 text overlays are allowed"
-    if len(framing.get("broll", [])) > 3:
-        return "at most 3 b-roll inserts are allowed"
-    music = framing.get("music")
-    if music is not None and not isinstance(music, dict):
-        return "music must be an object or null"
     transitions = framing.get("transitions")
     if transitions is not None and not isinstance(transitions, dict):
         return "transitions must be an object"
@@ -2999,7 +2824,7 @@ def _validate_framing(framing: dict) -> Optional[str]:
     """Returns an error message, or None if the framing config is valid."""
     if not isinstance(framing, dict):
         return "Framing must be an object"
-    if framing.get("version") not in (1, 2, 3):
+    if framing.get("version") != 3:  # the editor upgrades older files when it loads them
         return "Unsupported framing version"
     source = framing.get("source")
     if not isinstance(source, dict):
@@ -3017,76 +2842,7 @@ def _validate_framing(framing: dict) -> Optional[str]:
     if not isinstance(framing.get("faceTracks"), list):
         return "faceTracks must be a list"
 
-    # v3: ordered clip list is the source of truth (no contiguity/coverage rules).
-    if framing.get("version") == 3 or isinstance(framing.get("clips"), list):
-        err = _validate_framing_clips(framing, duration)
-        if err:
-            return err
-        return _validate_framing_features(framing)
-
-    # --- v1/v2: contiguous, source-ordered segments + cuts ---
-    clip_in = framing.get("clipInFrame", 0)
-    clip_out = framing.get("clipOutFrame", duration)
-    if not isinstance(clip_in, int) or not isinstance(clip_out, int):
-        return "clipInFrame/clipOutFrame must be integers"
-    if not (0 <= clip_in < clip_out <= duration):
-        return "clip bounds out of range"
-    cuts = framing.get("cuts", [])
-    if not isinstance(cuts, list):
-        return "cuts must be a list"
-    prev_cut_end = clip_in
-    kept = clip_out - clip_in
-    for i, cut in enumerate(cuts):
-        if not isinstance(cut, dict):
-            return f"cuts[{i}] must be an object"
-        cs, ce = cut.get("startFrame"), cut.get("endFrame")
-        if not isinstance(cs, int) or not isinstance(ce, int) or ce <= cs:
-            return f"cuts[{i}] has an invalid frame range"
-        if cs < prev_cut_end or ce > clip_out:
-            return f"cuts[{i}] is out of order or outside the clip bounds"
-        prev_cut_end = ce
-        kept -= ce - cs
-    if kept < 2:
-        return "cuts cannot remove the entire clip"
-
-    segments = framing.get("segments")
-    if not isinstance(segments, list) or not segments:
-        return "segments must be a non-empty list"
-    prev_end = clip_in
-    for i, seg in enumerate(segments):
-        if not isinstance(seg, dict):
-            return f"segments[{i}] must be an object"
-        if seg.get("layout") not in FRAMING_LAYOUTS:
-            return f"segments[{i}].layout must be one of {sorted(FRAMING_LAYOUTS)}"
-        start, end = seg.get("startFrame"), seg.get("endFrame")
-        if not isinstance(start, int) or not isinstance(end, int) or end <= start:
-            return f"segments[{i}] has an invalid frame range"
-        if start != prev_end:
-            return f"segments[{i}] is not contiguous with the previous segment"
-        prev_end = end
-        if not isinstance(seg.get("trackedFaceIds"), list):
-            return f"segments[{i}].trackedFaceIds must be a list"
-        keyframes = seg.get("cameraKeyframes")
-        if not isinstance(keyframes, list):
-            return f"segments[{i}].cameraKeyframes must be a list"
-        for kf in keyframes:
-            if not _crop_rect_valid(kf):
-                return f"segments[{i}] has an out-of-bounds camera keyframe"
-        manual = seg.get("manualCrop")
-        if manual is not None and not _crop_rect_valid(manual):
-            return f"segments[{i}].manualCrop is out of bounds"
-        if not _panel_crops_valid(seg.get("panelCrops")):
-            return f"segments[{i}].panelCrops is invalid"
-    if prev_end != clip_out:
-        return "segments must cover the clip bounds exactly"
-
-    return _validate_framing_features(framing)
-
-@app.get("/api/clips/{job_id}/{clip_index}/framing")
-async def get_clip_framing(job_id: str, clip_index: int):
-    framing_path = _find_framing_path(job_id, clip_index)
-    with open(framing_path, 'r') as f:
-        return json.load(f)
+    return _validate_framing_clips(framing, duration) or _validate_framing_features(framing)
 
 @app.put("/api/clips/{job_id}/{clip_index}/framing")
 async def save_clip_framing(job_id: str, clip_index: int, request: Request):
@@ -3095,14 +2851,14 @@ async def save_clip_framing(job_id: str, clip_index: int, request: Request):
     error = _validate_framing(framing)
     if error:
         raise HTTPException(status_code=422, detail=error)
-    with open(framing_path, 'w') as f:
-        json.dump(framing, f)
+    _write_json(framing_path, framing)
     return {"success": True}
 
 class ApplyRenderRequest(BaseModel):
     job_id: str
     clip_index: int
     filename: str
+    edited_at: Optional[str] = None
 
 @app.post("/api/clips/apply-render")
 async def apply_render(req: ApplyRenderRequest):
@@ -3110,78 +2866,43 @@ async def apply_render(req: ApplyRenderRequest):
     Promote a render-service output file to be the clip's video. Mirrors the
     subtitle endpoint's bookkeeping: updates the in-memory job (when present)
     and the on-disk metadata so the results grid and downloads pick it up.
-    Also stamps rendered_edited_at from the framing's editedAt so clients can
-    skip re-rendering when the burn already matches the latest edit.
+    Also stores edited_at (the editedAt of the edits that were rendered) as
+    rendered_edited_at, so clients can skip re-rendering when the burn already
+    matches the latest edit. The client sends it because the saved framing may
+    have changed since the render started.
     """
-    if not _safe_job_id(req.job_id):
-        raise HTTPException(status_code=400, detail="Invalid job id")
+    output_dir = _job_dir(req.job_id)
     filename = os.path.basename(req.filename)
     if filename in ("", ".", ".."):
         raise HTTPException(status_code=400, detail="Invalid filename")
-    output_dir = os.path.join(OUTPUT_DIR, req.job_id)
     rendered_path = os.path.join(output_dir, filename)
     if not os.path.isfile(rendered_path) or os.path.getsize(rendered_path) == 0:
         raise HTTPException(status_code=404, detail=f"Rendered file not found: {filename}")
 
     new_video_url = _video_url(req.job_id, filename)
 
-    # Match this burn to the framing revision that produced it (if any).
-    edited_at = None
     try:
-        framing_path = _find_framing_path(req.job_id, req.clip_index)
-        with open(framing_path, 'r') as f:
-            framing_data = json.load(f)
-        if isinstance(framing_data, dict):
-            edited_at = framing_data.get('editedAt')
-    except HTTPException:
-        pass
+        meta_path, data = _load_metadata(output_dir)
+        clips = (data or {}).get('shorts', [])
+        if req.clip_index < len(clips):
+            clips[req.clip_index]['video_url'] = new_video_url
+            if req.edited_at:
+                clips[req.clip_index]['rendered_edited_at'] = req.edited_at
+            _write_json(meta_path, data, indent=2)
     except Exception as e:
-        print(f"⚠️ apply-render: could not read framing editedAt: {e}")
-
-    json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
-    if json_files:
-        try:
-            with open(json_files[0], 'r') as f:
-                data = json.load(f)
-            clips = data.get('shorts', [])
-            if req.clip_index < len(clips):
-                clips[req.clip_index]['video_url'] = new_video_url
-                if edited_at:
-                    clips[req.clip_index]['rendered_edited_at'] = edited_at
-                data['shorts'] = clips
-                with open(json_files[0], 'w') as f:
-                    json.dump(data, f, indent=4)
-        except Exception as e:
-            print(f"⚠️ apply-render: failed to update metadata.json: {e}")
+        print(f"⚠️ apply-render: failed to update metadata.json: {e}")
 
     job = jobs.get(req.job_id)
-    if job and 'result' in job and req.clip_index < len(job['result'].get('clips', [])):
+    if job and job.get('result') and req.clip_index < len(job['result'].get('clips', [])):
         job['result']['clips'][req.clip_index]['video_url'] = new_video_url
-        if edited_at:
-            job['result']['clips'][req.clip_index]['rendered_edited_at'] = edited_at
+        if req.edited_at:
+            job['result']['clips'][req.clip_index]['rendered_edited_at'] = req.edited_at
         _persist_result(req.job_id)  # keep the on-disk snapshot in sync with edits
 
     out = {"success": True, "new_video_url": new_video_url}
-    if edited_at:
-        out["rendered_edited_at"] = edited_at
+    if req.edited_at:
+        out["rendered_edited_at"] = req.edited_at
     return out
-
-@app.post("/api/clips/{job_id}/{clip_index}/audio")
-async def upload_clip_audio(job_id: str, clip_index: int, file: UploadFile = File(...)):
-    """Store an uploaded music track in the job dir for the editor (E6)."""
-    if not all(c.isalnum() or c in "-_" for c in job_id):
-        raise HTTPException(status_code=400, detail="Invalid job ID")
-    output_dir = os.path.join(OUTPUT_DIR, job_id)
-    if not os.path.isdir(output_dir):
-        raise HTTPException(status_code=404, detail="Job not found")
-    ext = os.path.splitext(file.filename or "")[1].lower() or ".mp3"
-    if ext not in (".mp3", ".m4a", ".wav", ".ogg", ".aac"):
-        raise HTTPException(status_code=400, detail="Unsupported audio format")
-    filename = f"clip_{clip_index}_music{ext}"
-    dest = os.path.join(output_dir, filename)
-    with open(dest, "wb") as out:
-        out.write(await file.read())
-    return {"url": _video_url(job_id, filename)}
 
 # Generic asset upload (B4): the editor's Audio and B-Roll panels post their own
 # uploaded sound effects, images, and video clips here. Extension -> kind is the
@@ -3202,9 +2923,7 @@ _ASSET_MAX_BYTES = 200 * 1024 * 1024  # 200 MB
 @app.post("/api/clips/{job_id}/{clip_index}/asset")
 async def upload_clip_asset(job_id: str, clip_index: int, file: UploadFile = File(...)):
     """Store an uploaded b-roll/SFX asset (audio | image | video) in the job dir."""
-    if not all(c.isalnum() or c in "-_" for c in job_id):
-        raise HTTPException(status_code=400, detail="Invalid job ID")
-    output_dir = os.path.join(OUTPUT_DIR, job_id)
+    output_dir = _job_dir(job_id)
     if not os.path.isdir(output_dir):
         raise HTTPException(status_code=404, detail="Job not found")
     ext = os.path.splitext(file.filename or "")[1].lower()
@@ -3226,19 +2945,12 @@ async def upload_clip_asset(job_id: str, clip_index: int, file: UploadFile = Fil
                 if written > _ASSET_MAX_BYTES:
                     raise HTTPException(status_code=413, detail="Asset exceeds the 200MB limit")
                 out.write(chunk)
-    except HTTPException:
-        if os.path.exists(dest):
-            os.remove(dest)  # don't leave a truncated asset behind
-        raise
     except Exception:
-        # Disk full, disconnect, etc. — never leave a half-written asset.
+        # Too big, disk full, disconnect, etc. — never leave a half-written asset.
         if os.path.exists(dest):
             os.remove(dest)
         raise
     return {"url": _video_url(job_id, filename), "kind": kind}
-
-import httpx
-import ssl
 
 # --- Zernio social integration (https://docs.zernio.com) ---
 ZERNIO_API = "https://zernio.com/api/v1"
@@ -3252,30 +2964,80 @@ def _zernio_headers(api_key: str) -> dict:
 # publishes after that references expired media and fails silently. Reject far-future
 # schedules/reschedules up front with a clear message.
 # ponytail: hard 7-day cap. Lift it only by uploading permanent media closer to publish time.
-def _reject_if_beyond_media_window(scheduled_date: Optional[str]):
+def _reject_if_beyond_media_window(scheduled_date: Optional[str], uploaded_at: Optional[str] = None):
+    """uploaded_at: when an existing post's media was uploaded; default is now."""
     if not scheduled_date:
         return
+
+    def parse(value):
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).replace(tzinfo=None)
     try:
-        when = datetime.fromisoformat(scheduled_date.replace("Z", "+00:00")).replace(tzinfo=None)
+        when = parse(scheduled_date)
     except (ValueError, AttributeError):
         raise HTTPException(status_code=400, detail=f"Invalid scheduled date: {scheduled_date}")
+    try:
+        uploaded = parse(uploaded_at)
+    except (ValueError, AttributeError):
+        uploaded = datetime.now()
     # Compare naively; hours of timezone slop don't matter at a 7-day boundary.
-    if when - datetime.now() > timedelta(days=7):
+    latest = uploaded + timedelta(days=7)
+    if when > latest:
         raise HTTPException(
             status_code=400,
-            detail="Zernio can only schedule up to 7 days out (uploaded media expires after that). Pick a sooner time.",
+            detail="Zernio deletes uploaded media after 7 days, so this post can't go out later than "
+                   f"{latest:%b %d, %H:%M}. Pick a sooner time.",
         )
+
+
+# One client shared by all Zernio reads, so they skip the connection setup. Tied to the event
+# loop that made it: its sockets can't be used (or closed) from another one.
+_zernio_client: Optional[httpx.AsyncClient] = None
+_zernio_client_loop = None
+
+
+def _zernio_read_client() -> httpx.AsyncClient:
+    global _zernio_client, _zernio_client_loop
+    loop = asyncio.get_running_loop()
+    if _zernio_client is None or _zernio_client_loop is not loop:
+        _zernio_client = httpx.AsyncClient(
+            timeout=60.0,
+            limits=httpx.Limits(max_keepalive_connections=20, keepalive_expiry=60.0),
+            # Accept no cookies: requests with different API keys share this client.
+            cookies=CookieJar(DefaultCookiePolicy(allowed_domains=[])),
+        )
+        _zernio_client_loop = loop
+    return _zernio_client
+
+
+async def _close_zernio_client():
+    global _zernio_client, _zernio_client_loop
+    client, loop = _zernio_client, _zernio_client_loop
+    _zernio_client = _zernio_client_loop = None
+    if client is not None and loop is asyncio.get_running_loop():
+        await client.aclose()
 
 
 async def _zernio_request(method: str, path: str, api_key: str, params: dict = None, json_body: dict = None):
     """Forward a request to Zernio and return its JSON, mapping errors to HTTP errors."""
-    async with httpx.AsyncClient(timeout=60.0) as client:
-        resp = await client.request(
+    def send(client):
+        return client.request(
             method, f"{ZERNIO_API}{path}",
             headers=_zernio_headers(api_key),
             params={k: v for k, v in (params or {}).items() if v is not None},
             json=json_body,
         )
+
+    resp = None
+    if method == "GET":
+        try:
+            resp = await send(_zernio_read_client())
+        except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError):
+            pass  # most likely an idle connection dropped by the other side: retry once below
+    # Writes always get a fresh connection and are never retried, so a dropped idle
+    # connection can't leave us unsure whether a post was published.
+    if resp is None:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await send(client)
     if resp.status_code >= 400:
         print(f"❌ Zernio {method} {path} -> {resp.status_code}: {resp.text[:500]}")
         raise HTTPException(status_code=resp.status_code, detail=f"Zernio API error: {resp.text}")
@@ -3285,7 +3047,7 @@ async def _zernio_request(method: str, path: str, api_key: str, params: dict = N
 def _zernio_upload_media(api_key: str, file_path: str, content_type: str) -> str:
     """Upload a local file to Zernio storage (presign + PUT), return its public URL.
 
-    Sync on purpose: called from threads (BackgroundTasks) and from run_in_executor.
+    Sync on purpose: called from a thread.
     """
     filename = os.path.basename(file_path)
     # A long upload over a flaky link dies with transport errors (TLS "bad record mac",
@@ -3322,39 +3084,12 @@ def _zernio_upload_media(api_key: str, file_path: str, content_type: str) -> str
     )
 
 
-YOUTUBE_VISIBILITIES = ("public", "private", "unlisted")
-
-
-def _youtube_visibility(value: Optional[str]) -> str:
-    """Validate a caller-supplied YouTube visibility. Empty/missing -> "public".
-
-    Trust boundary: this comes straight off the wire, so reject anything Zernio
-    (and YouTube) wouldn't accept instead of forwarding it blindly.
-    """
-    if not value:
-        return "public"
-    if value not in YOUTUBE_VISIBILITIES:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid YouTube visibility '{value}'. Must be one of: {', '.join(YOUTUBE_VISIBILITIES)}.",
-        )
-    return value
-
-
-def _instagram_thumb_offset(value) -> int:
-    """Milliseconds into the video to use as the Reel cover. Missing/bad -> 0 (first frame)."""
-    try:
-        return max(0, int(value))
-    except (TypeError, ValueError):
-        return 0
-
-
 class SocialAccountTarget(BaseModel):
     accountId: str
     platform: str
     # Per-account platform options (per-account, not per-platform: a user can
     # connect two YouTube channels and want different settings for each).
-    visibility: Optional[str] = None   # youtube: public | private | unlisted
+    visibility: Optional[Literal["public", "private", "unlisted"]] = None  # youtube
     thumbOffset: Optional[int] = None  # instagram: ms into the clip for the Reel cover
 
 
@@ -3397,34 +3132,23 @@ async def post_to_socials(req: SocialPostRequest):
             detail="Pinterest posting isn't supported yet (it needs a board). Deselect the Pinterest account and try again.",
         )
 
-    # Validate per-account options before the (potentially large) media upload.
-    for acc in req.accounts:
-        if acc.platform == "youtube":
-            _youtube_visibility(acc.visibility)
-
     try:
         clip = job['result']['clips'][req.clip_index]
+        if clip.get("pending") or clip.get("deleted"):
+            raise HTTPException(status_code=404, detail="This clip isn't available")
         # Prefer an explicit render filename (e.g. captions burn not applied to
-        # video_url); otherwise use the clip's current video_url.
-        if req.filename:
-            filename = os.path.basename(req.filename)
-            file_path = os.path.join(OUTPUT_DIR, req.job_id, filename)
-            if not os.path.exists(file_path):
-                raise HTTPException(status_code=404, detail=f"Rendered video not found: {filename}")
-        else:
-            # clip['video_url'] is "/videos/{job_id}/{filename}"; file lives in OUTPUT_DIR
-            filename = unquote(clip['video_url'].split('/')[-1])
-            file_path = os.path.join(OUTPUT_DIR, req.job_id, filename)
-            if not os.path.exists(file_path):
-                raise HTTPException(status_code=404, detail=f"Video file not found: {file_path}")
+        # video_url); otherwise use the clip's current "/videos/{job_id}/{filename}".
+        filename = os.path.basename(req.filename or unquote(clip['video_url']))
+        file_path = os.path.join(OUTPUT_DIR, req.job_id, filename)
+        if not os.path.exists(file_path):
+            raise HTTPException(status_code=404, detail=f"Video file not found: {filename}")
 
         final_title = req.title or clip.get('title') or clip.get('video_title_for_youtube_short') or 'Viral Short'
-        final_description = req.description or clip.get('video_description_for_instagram') or clip.get('video_description_for_tiktok') or "Check this out!"
+        final_description = req.description
+        if final_description is None:  # "" means the person cleared the caption
+            final_description = clip.get('video_description_for_instagram') or clip.get('video_description_for_tiktok') or ""
 
-        loop = asyncio.get_running_loop()
-        media_url = await loop.run_in_executor(
-            None, _zernio_upload_media, req.api_key, file_path, "video/mp4"
-        )
+        media_url = await asyncio.to_thread(_zernio_upload_media, req.api_key, file_path, "video/mp4")
 
         platforms = []
         for acc in req.accounts:
@@ -3432,22 +3156,23 @@ async def post_to_socials(req: SocialPostRequest):
             if acc.platform == "youtube":
                 entry["platformSpecificData"] = {
                     "title": final_title,
-                    "visibility": _youtube_visibility(acc.visibility),
+                    "visibility": acc.visibility or "public",
                 }
             elif acc.platform == "instagram":
                 # Only send it when the user actually picked a cover frame — a
                 # payload without it stays byte-identical to what we sent before.
-                offset = _instagram_thumb_offset(acc.thumbOffset)
+                offset = max(0, acc.thumbOffset or 0)
                 if offset:
                     entry["platformSpecificData"] = {"thumbOffset": offset}
             platforms.append(entry)
 
         post_payload = {
             "title": final_title,
-            "content": final_description,
             "platforms": platforms,
             "mediaItems": [{"type": "video", "url": media_url}],
         }
+        if final_description:
+            post_payload["content"] = final_description
         if req.scheduled_date:
             post_payload["scheduledFor"] = req.scheduled_date
             post_payload["timezone"] = req.timezone or "UTC"
@@ -3516,8 +3241,14 @@ async def list_social_posts(
 @app.put("/api/social/posts/{post_id}")
 async def update_social_post(post_id: str, body: dict, api_key: str = Header(..., alias="X-Zernio-Key")):
     """Update a scheduled post (e.g. reschedule: {scheduledFor, timezone})."""
-    # Same media-expiry ceiling as posting — a reschedule past the window would fail at publish.
-    _reject_if_beyond_media_window(body.get("scheduledFor"))
+    if body.get("scheduledFor"):
+        # The media was uploaded when the post was created, so its 7 days run from then.
+        try:
+            data = await _zernio_request("GET", f"/posts/{post_id}", api_key)
+            created_at = (data.get("post") or data).get("createdAt")
+        except HTTPException:
+            created_at = None
+        _reject_if_beyond_media_window(body["scheduledFor"], created_at)
     return await _zernio_request("PUT", f"/posts/{post_id}", api_key, json_body=body)
 
 
