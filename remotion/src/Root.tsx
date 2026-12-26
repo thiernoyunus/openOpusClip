@@ -2,7 +2,6 @@ import React from "react";
 import { Composition } from "remotion";
 import { ShortVideo } from "./compositions/ShortVideo";
 import type { ShortVideoProps } from "./lib/types";
-import { shortVideoPropsSchema } from "./lib/types";
 import { outputDurationFrames } from "./lib/edl";
 
 const DEFAULT_PROPS: ShortVideoProps = {
@@ -45,37 +44,6 @@ const DEFAULT_PROPS: ShortVideoProps = {
       emojiAnimation: "pop-in",
     },
   },
-  hook: {
-    text: "POV: You just discovered OpenOpusClips",
-    position: "top",
-    size: "M",
-    entranceAnimation: "spring",
-    displayDurationSec: 5,
-  },
-  effects: {
-    segments: [
-      {
-        startSec: 2,
-        endSec: 5,
-        zoom: 1.2,
-        zoomCenterX: 0.5,
-        zoomCenterY: 0.35,
-        brightness: 1.05,
-        contrast: 1.1,
-        saturate: 1.15,
-      },
-      {
-        startSec: 8,
-        endSec: 12,
-        zoom: 1.15,
-        zoomCenterX: 0.5,
-        zoomCenterY: 0.4,
-        brightness: 1,
-        contrast: 1,
-        saturate: 1,
-      },
-    ],
-  },
 };
 
 export const RemotionRoot: React.FC = () => {
@@ -83,7 +51,6 @@ export const RemotionRoot: React.FC = () => {
     <>
       <Composition
         id="ShortVideo"
-        schema={shortVideoPropsSchema}
         component={ShortVideo}
         durationInFrames={DEFAULT_PROPS.durationInFrames}
         fps={DEFAULT_PROPS.fps}
@@ -92,7 +59,8 @@ export const RemotionRoot: React.FC = () => {
         defaultProps={DEFAULT_PROPS}
         // The clip's real length: derive from the EDL when framing is present
         // (trims/cuts change duration), else honor the explicit prop.
-        calculateMetadata={({ props }) => {
+        calculateMetadata={({ props: rawProps }) => {
+          const props = rawProps as unknown as ShortVideoProps;
           const fps = props.fps || DEFAULT_PROPS.fps;
           const durationInFrames =
             props.framing && props.sourceVideoUrl

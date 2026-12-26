@@ -74,8 +74,6 @@ export default function RemotionPreview({
             width: compositionWidth,
             height: compositionHeight,
             subtitles,
-            hook: null,
-            effects: null,
         }),
         [videoUrl, sourceVideoUrl, framing, durationInFrames, compositionWidth, compositionHeight, subtitles]
     );

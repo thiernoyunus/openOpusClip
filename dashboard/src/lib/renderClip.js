@@ -58,8 +58,6 @@ export const editedClipProps = (clip, framing) => ({
     width: framing.outputWidth ?? 1080,
     height: framing.outputHeight ?? 1920,
     subtitles: framing.subtitles ?? null,
-    hook: null,
-    effects: null,
 });
 
 /**
@@ -116,8 +114,6 @@ export async function prepareClipFile({ clip, jobId, clipIndex, onProgress, onRe
             width: 1080,
             height: 1920,
             subtitles,
-            hook: null,
-            effects: null,
         };
     }
 

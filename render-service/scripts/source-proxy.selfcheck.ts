@@ -1,13 +1,24 @@
 /**
  * Self-check for the proxy sizing rule. Run with:
- *   npx tsx src/source-proxy.selfcheck.ts
+ *   npx tsx scripts/source-proxy.selfcheck.ts
  *
  * The rule must never ask for fewer pixels than a crop actually consumes —
  * that would make exports softer than they are today. Every case below is one
  * where an earlier version of this file got that wrong.
  */
 import assert from "node:assert";
-import { requiredSourceSize, isInside } from "./source-proxy.js";
+import { requiredSourceSize, isInside, panelsForLayout } from "../src/source-proxy.js";
+import { panelsForLayout as rendererPanels } from "../../remotion/src/compositions/ReframedVideo.js";
+
+// The panel table is a hand-kept copy of the renderer's; a drift would make
+// exports soft or slow.
+for (const layout of ["fill", "fit", "split", "three", "four", "screenshare", "gameplay"] as const) {
+  assert.deepStrictEqual(
+    panelsForLayout(layout).map((p) => [p.wFrac, p.hFrac, !!p.content]),
+    rendererPanels(layout, 1, 1).map((p) => [p.width, p.height, !!p.content]),
+    `${layout} panels differ from the renderer's`
+  );
+}
 
 const base = {
   source: { width: 3840, height: 2160 },
@@ -161,7 +172,7 @@ const track = (id: number, h: number) => ({
 }
 
 // A clip starting or ending in a tracking gap can be framed by a sample just
-// OUTSIDE its own range (smoothedFaceRect reaches ±12, or nearest within 45),
+// OUTSIDE its own range (smoothedFaceRect reaches ±36, or nearest within 45),
 // so those samples have to count toward sizing.
 {
   const framing = {

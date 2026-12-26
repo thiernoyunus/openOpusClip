@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Type, Bookmark, Check, Sparkles, Pencil, ArrowLeft, Wand2, Eraser, Loader2 } from 'lucide-react';
 import { defaultSubtitleConfig, saveDefaultCaptionStyle } from './useEditorState';
 import { CAPTION_TEMPLATES, resolveTemplateId, getCaptionTemplate } from '@remotion-src/lib/captionTemplates';
-import { SUBTITLE_FONTS } from '@remotion-src/lib/fonts';
+import { SUBTITLE_FONTS, BUNDLED_CAPTION_FONTS } from '@remotion-src/lib/fonts';
 import { getApiUrl } from '../../config';
 import { aiHeaders, hasAiKey } from '../../lib/aiSettings';
 import CaptionPreview from './CaptionPreview';
@@ -14,7 +14,11 @@ import wordInVideo from './wordInVideo';
 const POSITIONS = ['top', 'middle', 'bottom'];
 const HIGHLIGHTS = ['#FFDD00', '#3dd68c', '#FF5C5C', '#5CA8FF', '#00E5FF', '#FFD700', '#FFFFFF'];
 const TEXT_PRESETS = ['#FFFFFF', '#000000', '#FFDD00', '#FF4444', '#00FF88', '#00BBFF', '#FF69B4'];
-const FONT_OPTIONS = Object.keys(SUBTITLE_FONTS).map((f) => ({ v: f, l: f }));
+// Only fonts every renderer has. A saved project may still use a system font, so
+// that one stays selectable for it.
+const FONT_OPTIONS = Object.keys(SUBTITLE_FONTS).filter((f) => BUNDLED_CAPTION_FONTS.includes(f));
+const fontOptions = (current) =>
+    [...FONT_OPTIONS, ...(current && !FONT_OPTIONS.includes(current) ? [current] : [])].map((f) => ({ v: f, l: f }));
 const WEIGHTS = [
     { v: '', l: 'Default' },
     { v: 300, l: 'Light' },
@@ -499,6 +503,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
         const effUppercase = st.uppercase ?? currentTpl.uppercase ?? false;
         const effShadow = st.shadow ?? 'none';
         const bgOn = (st.bgOpacity ?? 0) > 0;
+        const alwaysBoxed = !!currentTpl.containerStyle;
         return (
             <div className="p-3">
                 <div className="flex items-center gap-2 mb-3">
@@ -514,7 +519,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                 <div className="space-y-3">
                     {/* Font + weight */}
                     <div className="grid grid-cols-2 gap-2">
-                        <SelectRow label="Font" options={FONT_OPTIONS} value={st.fontFamily} onChange={(v) => setStyle({ fontFamily: v })} />
+                        <SelectRow label="Font" options={fontOptions(st.fontFamily)} value={st.fontFamily} onChange={(v) => setStyle({ fontFamily: v })} />
                         <SelectRow label="Weight" options={WEIGHTS} value={st.fontWeight ?? ''} onChange={(v) => setStyle({ fontWeight: v ? Number(v) : undefined })} />
                     </div>
 
@@ -543,6 +548,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                     {placementSection}
 
                     {/* Stroke / outline */}
+                    {!currentTpl.fixedOutline && (
                     <div>
                         <span className="block text-[11px] text-muted mb-1.5">
                             Outline <span className="text-zinc-500 tabular-nums">({st.borderWidth ?? 0}px)</span>
@@ -562,6 +568,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                             />
                         </div>
                     </div>
+                    )}
 
                     {/* Drop shadow */}
                     <div>
@@ -690,27 +697,32 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                         />
                     ))}
 
-                    {/* Background box */}
+                    {/* Background box. Boxed styles always have one, so only its
+                        color can be changed. */}
                     <div>
                         <div className="flex items-center justify-between mb-1.5">
                             <span className="text-[11px] text-muted">Background box</span>
-                            <Switch checked={bgOn} onChange={(on) => setStyle({ bgOpacity: on ? 0.5 : 0 })} />
+                            {!alwaysBoxed && <Switch checked={bgOn} onChange={(on) => setStyle({ bgOpacity: on ? 0.5 : 0 })} />}
                         </div>
-                        {bgOn && (
+                        {(bgOn || alwaysBoxed) && (
                             <div className="flex items-center gap-3">
                                 <label className="relative w-8 h-8 rounded-lg border border-edge cursor-pointer overflow-hidden shrink-0" title="Background color">
                                     <div className="w-full h-full" style={{ backgroundColor: st.bgColor || '#000000' }} />
                                     <input type="color" value={toHex(st.bgColor)} onChange={(e) => setStyle({ bgColor: e.target.value })} className="absolute inset-0 opacity-0 cursor-pointer" />
                                 </label>
-                                <input
-                                    type="range"
-                                    min={10}
-                                    max={100}
-                                    value={Math.round((st.bgOpacity ?? 0) * 100)}
-                                    onChange={(e) => setStyle({ bgOpacity: Number(e.target.value) / 100 })}
-                                    className="flex-1 accent-white"
-                                />
-                                <span className="text-[10px] text-zinc-500 tabular-nums w-8 text-right">{Math.round((st.bgOpacity ?? 0) * 100)}%</span>
+                                {!alwaysBoxed && (
+                                    <>
+                                        <input
+                                            type="range"
+                                            min={10}
+                                            max={100}
+                                            value={Math.round((st.bgOpacity ?? 0) * 100)}
+                                            onChange={(e) => setStyle({ bgOpacity: Number(e.target.value) / 100 })}
+                                            className="flex-1 accent-white"
+                                        />
+                                        <span className="text-[10px] text-zinc-500 tabular-nums w-8 text-right">{Math.round((st.bgOpacity ?? 0) * 100)}%</span>
+                                    </>
+                                )}
                             </div>
                         )}
                     </div>

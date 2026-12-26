@@ -77,7 +77,6 @@ check remotion-types remotion npm run --silent build
 check remotion-tests remotion self_checks "src/lib/*.selfcheck.ts"
 check render-types render-service npx --no-install tsc --noEmit
 check render-tests render-service npm test --silent
-check render-proxy-tests render-service npx --no-install tsx src/source-proxy.selfcheck.ts
 check electron-tests electron self_checks "./*.selfcheck.js"
 # One file at a time with plain node. Under `node --test` the packaging tool's
 # own output sometimes garbles the runner's messages and a passing file fails.

@@ -300,6 +300,7 @@ function buildDevPlan() {
         OUTPUT_DIR: outputDir,
         REMOTION_BUNDLE_PATH: path.join(ROOT, 'remotion'),
         PORT: String(RENDERER_PORT),
+        HOST: '127.0.0.1', // some shells export HOST as the machine's name
       }),
       shellOnWindows: true,
     },
@@ -397,6 +398,7 @@ function buildPackagedPlan() {
       env: Object.assign({}, process.env, {
         ELECTRON_RUN_AS_NODE: '1',
         PORT: String(RENDERER_PORT),
+        HOST: '127.0.0.1', // some shells export HOST as the machine's name
         OUTPUT_DIR: outputDir,
         REMOTION_PREBUILT_BUNDLE: path.join(RES, 'remotion-bundle'),
         REMOTION_BROWSER_EXECUTABLE: chromeExecutable,
