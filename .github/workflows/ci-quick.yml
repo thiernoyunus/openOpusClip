@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(contains(github.event.head_commit.message, '[win]') && '["windows-latest"]' || '["windows-latest","macos-15-intel","macos-15"]') }}
+        os: ${{ fromJSON(contains(github.event.head_commit.message, '[win]') && '["windows-latest"]' || '["windows-latest","macos-14","macos-15"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     defaults: { run: { shell: bash } }
