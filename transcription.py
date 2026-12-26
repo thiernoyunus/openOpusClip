@@ -1,3 +1,4 @@
+import glob
 import importlib.util
 import json
 import re
@@ -938,8 +939,6 @@ def _snapshot_complete(folder, patterns):
     file name is present (config.json always), and every wildcard matches at
     least one non-empty file. Used only when the Hub can't be asked.
     preprocessor_config.json may be missing: most faster-whisper repos have none."""
-    import glob
-
     if not folder or not os.path.isdir(folder):
         return False
 
@@ -952,6 +951,40 @@ def _snapshot_complete(folder, patterns):
         return present("config.json") and present("*.safetensors", "*.npz")
     return present("config.json") and all(
         present(p) for p in patterns if p != "preprocessor_config.json")
+
+
+def _remove_abandoned_downloads(cache):
+    """Delete the partial model files of downloads that were cut off.
+
+    huggingface_hub gives every attempt its own <etag>.<random>.incomplete file
+    and never picks one up again, so quitting the app or deleting a project
+    mid-download would leave gigabytes behind each time. A running download
+    holds the lock of its file: those are left alone. Never raises.
+    """
+    try:
+        from huggingface_hub.utils import WeakFileLock
+    except ImportError:
+        return
+
+    for path in glob.glob(os.path.join(glob.escape(cache), "models--*", "blobs", "*.incomplete")):
+        blobs, name = os.path.split(path)
+        match = re.fullmatch(r"([^.]+)(\.[0-9a-f]{8})?\.incomplete", name)
+        if not match:
+            continue
+        etag, unique = match.groups()
+        # Older versions resume a plain <etag>.incomplete, so that one is only
+        # useless once the finished file is there too.
+        if not unique and not os.path.isfile(os.path.join(blobs, etag)):
+            continue
+        locks = os.path.join(cache, ".locks", os.path.basename(os.path.dirname(blobs)))
+        try:
+            os.makedirs(locks, exist_ok=True)
+            with WeakFileLock(os.path.join(locks, f"{etag}.lock"), timeout=0.1):
+                size = os.path.getsize(path)
+                os.remove(path)
+            print(f"🧹 Removed an unfinished model download ({_gb(size)}).", flush=True)
+        except Exception:
+            pass  # still downloading, or not ours to delete
 
 
 def ensure_model_downloaded(selected, model_size="base"):
@@ -969,6 +1002,7 @@ def ensure_model_downloaded(selected, model_size="base"):
         from huggingface_hub import constants, snapshot_download
     except ImportError:
         return  # the engine's own loader will report what's missing
+    _remove_abandoned_downloads(constants.HF_HUB_CACHE)
     try:
         folder = snapshot_download(repo, allow_patterns=patterns, local_files_only=True)
     except Exception:
