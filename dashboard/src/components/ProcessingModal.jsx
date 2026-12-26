@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { X, ArrowDown, Check, ChevronRight, Loader2, RotateCcw, Youtube } from 'lucide-react';
+import BlurScrim from './BlurScrim';
 import { stagesFromLogs, friendlyFailureFromLogs } from '../lib/projectHistory';
 
 // Colorize a log line the way Opus does: highlight quoted strings, dim routine
@@ -109,7 +110,7 @@ export default function ProcessingModal({
   const friendlyFailure = failed ? friendlyFailureFromLogs(logs) : null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-sm p-4" onClick={onClose}>
+    <BlurScrim tint="bg-black/55" className="z-50 p-4" onClick={onClose}>
       <div
         className="bg-surface border border-edge rounded-xl w-full max-w-xl max-h-[90vh] overflow-y-auto shadow-2xl animate-[fadeIn_0.2s_ease-out]"
         onClick={(e) => e.stopPropagation()}
@@ -291,6 +292,6 @@ export default function ProcessingModal({
           )}
         </div>
       </div>
-    </div>
+    </BlurScrim>
   );
 }
