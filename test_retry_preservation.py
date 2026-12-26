@@ -136,7 +136,7 @@ class RetryPreservationTests(RetryTestCase):
 
     def test_a_broken_off_download_does_not_block_retry(self):
         for name in ("Episode.f137.mp4.part", "Episode.f137.mp4.ytdl", "Episode.f140.m4a",
-                     "Episode.f137.mp4.part-Frag12"):
+                     "Episode.f137.mp4.part-Frag12", "Episode_metadata.json.tmp"):
             (self.folder / name).write_bytes(b"half a video")
         self.assertFalse(app._retry_has_saved_data(str(self.folder), self.job))
 

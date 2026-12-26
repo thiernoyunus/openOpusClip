@@ -1830,7 +1830,8 @@ def _retry_has_saved_data(output_dir: str, job: dict) -> bool:
 
     # A reply saved during a failed AI request is diagnostic, not an edit, and
     # an interrupted yt-dlp download leaves partial and not yet merged files.
-    disposable = re.compile(r"ai_reply_attempt_\d+\.txt|.*\.(part|part-Frag\d+|ytdl|f\d+\.\w+)")
+    # A .json.tmp never replaced the file it was written for.
+    disposable = re.compile(r"ai_reply_attempt_\d+\.txt|.*\.json\.tmp|.*\.(part|part-Frag\d+|ytdl|f\d+\.\w+)")
     try:
         return any(
             name not in allowed and not disposable.fullmatch(name)
