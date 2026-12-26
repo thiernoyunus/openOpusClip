@@ -594,25 +594,6 @@ export default function useEditorState() {
     });
 }
 
-/**
- * Face tracks visible inside a clip, sorted by coverage (how much of the clip's
- * source range they span). Used to decide which multi-person layouts are
- * possible and to offer panel assignments. Samples are recorded every ~2 frames.
- */
-export function tracksInClip(framing, clip) {
-    if (!framing || !clip) return [];
-    const len = Math.max(1, clip.sourceEnd - clip.sourceStart);
-    return framing.faceTracks
-        .map((t) => {
-            const inClip = t.samples.filter(
-                (s) => s.frame >= clip.sourceStart && s.frame < clip.sourceEnd
-            );
-            return { id: t.id, coverage: inClip.length / (len / 2) };
-        })
-        .filter((t) => t.coverage > 0.1)
-        .sort((a, b) => b.coverage - a.coverage);
-}
-
 /** Panels per layout — keep in sync with ReframedVideo.tsx panelsForLayout. */
 export const LAYOUT_PANELS = { fill: 1, fit: 1, split: 2, three: 3, four: 4, screenshare: 1, gameplay: 1 };
 
