@@ -503,6 +503,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
         const effUppercase = st.uppercase ?? currentTpl.uppercase ?? false;
         const effShadow = st.shadow ?? 'none';
         const bgOn = (st.bgOpacity ?? 0) > 0;
+        const alwaysBoxed = !!currentTpl.containerStyle;
         return (
             <div className="p-3">
                 <div className="flex items-center gap-2 mb-3">
@@ -547,6 +548,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                     {placementSection}
 
                     {/* Stroke / outline */}
+                    {!currentTpl.fixedOutline && (
                     <div>
                         <span className="block text-[11px] text-muted mb-1.5">
                             Outline <span className="text-zinc-500 tabular-nums">({st.borderWidth ?? 0}px)</span>
@@ -566,6 +568,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                             />
                         </div>
                     </div>
+                    )}
 
                     {/* Drop shadow */}
                     <div>
@@ -694,27 +697,32 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                         />
                     ))}
 
-                    {/* Background box */}
+                    {/* Background box. Boxed styles always have one, so only its
+                        color can be changed. */}
                     <div>
                         <div className="flex items-center justify-between mb-1.5">
                             <span className="text-[11px] text-muted">Background box</span>
-                            <Switch checked={bgOn} onChange={(on) => setStyle({ bgOpacity: on ? 0.5 : 0 })} />
+                            {!alwaysBoxed && <Switch checked={bgOn} onChange={(on) => setStyle({ bgOpacity: on ? 0.5 : 0 })} />}
                         </div>
-                        {bgOn && (
+                        {(bgOn || alwaysBoxed) && (
                             <div className="flex items-center gap-3">
                                 <label className="relative w-8 h-8 rounded-lg border border-edge cursor-pointer overflow-hidden shrink-0" title="Background color">
                                     <div className="w-full h-full" style={{ backgroundColor: st.bgColor || '#000000' }} />
                                     <input type="color" value={toHex(st.bgColor)} onChange={(e) => setStyle({ bgColor: e.target.value })} className="absolute inset-0 opacity-0 cursor-pointer" />
                                 </label>
-                                <input
-                                    type="range"
-                                    min={10}
-                                    max={100}
-                                    value={Math.round((st.bgOpacity ?? 0) * 100)}
-                                    onChange={(e) => setStyle({ bgOpacity: Number(e.target.value) / 100 })}
-                                    className="flex-1 accent-white"
-                                />
-                                <span className="text-[10px] text-zinc-500 tabular-nums w-8 text-right">{Math.round((st.bgOpacity ?? 0) * 100)}%</span>
+                                {!alwaysBoxed && (
+                                    <>
+                                        <input
+                                            type="range"
+                                            min={10}
+                                            max={100}
+                                            value={Math.round((st.bgOpacity ?? 0) * 100)}
+                                            onChange={(e) => setStyle({ bgOpacity: Number(e.target.value) / 100 })}
+                                            className="flex-1 accent-white"
+                                        />
+                                        <span className="text-[10px] text-zinc-500 tabular-nums w-8 text-right">{Math.round((st.bgOpacity ?? 0) * 100)}%</span>
+                                    </>
+                                )}
                             </div>
                         )}
                     </div>

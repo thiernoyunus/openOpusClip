@@ -3,6 +3,7 @@ import { cropForFace, smoothedFaceRect } from '@remotion-src/lib/reframe';
 import { panelsForLayout } from '@remotion-src/compositions/ReframedVideo';
 import { framingToClips, outputDurationFrames } from '@remotion-src/lib/edl';
 import { restoreRangeToClips } from './clipRestore';
+import { facesForPanels } from './panelFaces';
 
 const HISTORY_LIMIT = 50;
 const COALESCE_MS = 500;
@@ -74,11 +75,14 @@ export const editorReducer = (state, action) => {
             // the global layout menu. Switching layout clears any manual crop
             // because it belongs to the previous framing decision.
             const targetIds = new Set(action.clipIds || state.selectedIds);
-            const clips = state.framing.clips.map((c) =>
-                action.global || targetIds.has(c.id)
-                    ? { ...c, layout: action.layout, manualCrop: null, panelCrops: null }
-                    : c
-            );
+            const panels = panelsForLayout(action.layout, 1, 1);
+            const clips = state.framing.clips.map((c) => {
+                if (!action.global && !targetIds.has(c.id)) return c;
+                const trackedFaceIds = c.layout === action.layout
+                    ? c.trackedFaceIds
+                    : facesForPanels(panels, c.trackedFaceIds ?? [], tracksInClip(state.framing, c).map((t) => t.id));
+                return { ...c, layout: action.layout, trackedFaceIds, manualCrop: null, panelCrops: null };
+            });
             return withHistory({ ...state.framing, clips });
         }
         case 'SET_ASPECT': {

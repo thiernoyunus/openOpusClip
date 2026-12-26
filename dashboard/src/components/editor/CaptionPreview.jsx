@@ -5,7 +5,7 @@ import {
     captionWordSpacing,
     wordGrowth,
     useWordPush,
-    captionOutlineStyle,
+    captionBlockStyle,
 } from '@remotion-src/lib/captionTemplates';
 import { getFontStack, captionFontFaces } from '@remotion-src/lib/fonts';
 
@@ -120,7 +120,7 @@ export default function CaptionPreview({ templateId, animate = false }) {
     const style = { ...BASE_STYLE, ...template.defaultStyle, template: template.id };
     const fontStack = getFontStack(style.fontFamily);
     const uppercase = style.uppercase ?? template.uppercase ?? false;
-    const containerStyle = { ...captionOutlineStyle(template, style), ...(template.containerStyle?.(style) ?? {}) };
+    const containerStyle = captionBlockStyle(template, style);
 
     const spacing = captionWordSpacing(template, SAMPLE_WORDS, style);
 

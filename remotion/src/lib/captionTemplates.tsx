@@ -28,6 +28,7 @@ export interface WordRenderArgs {
   seed: number; // stable per-word seed for deterministic randomness
   isEmphasis?: boolean; // the one "key" word in the block (drives size-contrast styles)
   accentColor?: string; // per-word color override (e.g. DOAC emotion accent)
+  rtl?: boolean; // the caption line reads right to left
 }
 
 /** A per-template tunable surfaced as a slider in the customize panel. */
@@ -56,13 +57,18 @@ export interface CaptionTemplate {
    * caption block, so the slider works on all styles.
    */
   ownOutline?: boolean;
+  /** The outline is the look itself, so the Outline setting is hidden. */
+  fixedOutline?: boolean;
   uppercase?: boolean;
   grouping?: GroupingOptions;
   /** Applied to the style when this template is picked in the panel. */
   defaultStyle: Partial<SubtitleStyle>;
   /** Per-template tunables surfaced as extra sliders (e.g. animation speed). */
   extras?: CaptionExtra[];
-  /** Optional styling for the block wrapper (e.g. a background pill). */
+  /**
+   * The solid box a boxed style always draws, coloured by style.bgColor. Other
+   * styles get the optional "Background box" setting (see captionBlockStyle).
+   */
   containerStyle?: (style: SubtitleStyle) => React.CSSProperties;
   /**
    * Template draws its own vertical-stack layout (so the shared scaffold must
@@ -331,7 +337,6 @@ function classicTemplate(
       bgOpacity: 0,
       ...extra,
     },
-    containerStyle: boxStyle,
     activeScale: animation === "pop" ? 1.2 : 1,
     settledScale: animation === "pop" ? 1.04 : 1,
     renderWord: (args) => <ClassicWord {...args} animation={animation} />,
@@ -629,8 +634,11 @@ const EmojiPopWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, wo
   const scale = isActive ? interpolate(entrySpring(frame - wordStartFrame, fps), [0, 1], [1, 1.14]) : 1;
   const key = word.toLowerCase().replace(/[^a-z]/g, "");
   const emoji = EMOJI_MAP[key];
+  // The style's own thin edge, until the Outline setting (captionOutlineStyle)
+  // draws a real one behind the letters.
+  const stroke = style.borderWidth > 0 ? undefined : `3px ${style.borderColor}`;
   return (
-    <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 900, textTransform: uppercase ? "uppercase" : "none", display: "inline-block", transform: `scale(${scale})`, color: isActive ? EMOJI_ACCENTS[seed % EMOJI_ACCENTS.length] : style.fontColor, WebkitTextStroke: "3px #000000" }}>
+    <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 900, textTransform: uppercase ? "uppercase" : "none", display: "inline-block", transform: `scale(${scale})`, color: isActive ? EMOJI_ACCENTS[seed % EMOJI_ACCENTS.length] : style.fontColor, WebkitTextStroke: stroke }}>
       {word}
       {emoji ? <span style={{ WebkitTextStroke: "0", marginLeft: "0.18em" }}>{emoji}</span> : null}
     </span>
@@ -640,19 +648,18 @@ const EmojiPopWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, wo
 // kinetic-slam — each word slams down into place with an overshoot
 const KineticSlamWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, wordStartFrame, style, fontStack, uppercase }) => {
   const t = frame - wordStartFrame;
-  if (t < 0) return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, opacity: 0, display: "inline-block" }}>{word}</span>;
-  const p = spring({ frame: t, fps, config: { mass: 0.6, stiffness: 200, damping: 9 }, durationInFrames: 16 });
+  const p = spring({ frame: Math.max(0, t), fps, config: { mass: 0.6, stiffness: 200, damping: 9 }, durationInFrames: 16 });
   const y = interpolate(p, [0, 1], [-120, 0]);
-  const opacity = interpolate(t, [0, Math.max(1, Math.round(0.06 * fps))], [0, 1], { extrapolateRight: "clamp" });
+  const opacity = t < 0 ? 0 : interpolate(t, [0, Math.max(1, Math.round(0.06 * fps))], [0, 1], { extrapolateRight: "clamp" });
   return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 400, textTransform: uppercase ? "uppercase" : "none", display: "inline-block", transform: `translateY(${y}px)`, opacity, color: isActive ? style.highlightColor : style.fontColor, textShadow: "0 6px 18px rgba(0,0,0,0.5)" }}>{word}</span>;
 };
 
-// clip-wipe — each word is wiped in left-to-right
+// clip-wipe — each word is wiped in from its first letter
 const ClipWipeWord: React.FC<WordRenderArgs> = ({ word, isActive, isPast, frame, fps, wordStartFrame, style, fontStack, uppercase }) => {
   const t = frame - wordStartFrame;
   const reveal = t < 0 ? 100 : interpolate(t, [0, Math.max(1, Math.round(0.3 * fps))], [100, 0], { extrapolateRight: "clamp", easing: Easing.out(Easing.cubic) });
   const color = isActive ? style.highlightColor || "#FFD700" : isPast ? "rgba(255,255,255,0.45)" : style.fontColor;
-  return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 800, textTransform: uppercase ? "uppercase" : "none", display: "inline-block", clipPath: `inset(0 ${reveal}% 0 0)`, color, textShadow: "0 4px 14px rgba(0,0,0,0.5)" }}>{word}</span>;
+  return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 800, textTransform: uppercase ? "uppercase" : "none", display: "inline-block", clipPath: isRTL(word) ? `inset(0 0 0 ${reveal}%)` : `inset(0 ${reveal}% 0 0)`, color, textShadow: "0 4px 14px rgba(0,0,0,0.5)" }}>{word}</span>;
 };
 
 // blend-difference — text inverts against the footage via mix-blend-mode
@@ -706,18 +713,17 @@ const Extrude3DWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, w
 };
 
 // whip-blur — word streaks in from the side with directional motion-blur ghosts
-const WhipBlurWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, wordStartFrame, style, fontStack, uppercase }) => {
+const WhipBlurWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, wordStartFrame, style, fontStack, uppercase, rtl }) => {
   const t = frame - wordStartFrame;
-  if (t < 0) return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, opacity: 0, display: "inline-block" }}>{word}</span>;
-  // Always whips in from the right: coming from the left slid it over the
-  // word before it. Lines read left to right, so the space on the right is free.
-  const dir = 1;
-  const e = interpolate(t, [0, Math.max(1, Math.round(0.23 * fps))], [0, 1], { extrapolateRight: "clamp", easing: Easing.out(Easing.cubic) });
+  // Whips in from the side the line hasn't reached yet, so it never slides
+  // over the word before it.
+  const dir = rtl ? -1 : 1;
+  const e = interpolate(t, [0, Math.max(1, Math.round(0.23 * fps))], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp", easing: Easing.out(Easing.cubic) });
   const x = interpolate(e, [0, 1], [dir * 90, 0]);
   const color = isActive ? style.highlightColor : style.fontColor;
   const tt: React.CSSProperties["textTransform"] = uppercase ? "uppercase" : "none";
   return (
-    <span style={{ position: "relative", display: "inline-block", transform: `translateX(${x.toFixed(1)}px) scaleX(${(1 + (1 - e) * 0.18).toFixed(3)})`, transformOrigin: dir > 0 ? "left center" : "right center" }}>
+    <span style={{ position: "relative", display: "inline-block", transform: `translateX(${x.toFixed(1)}px) scaleX(${(1 + (1 - e) * 0.18).toFixed(3)})`, transformOrigin: rtl ? "right center" : "left center", opacity: t < 0 ? 0 : 1 }}>
       {e < 1 && [1, 2, 3].map((k) => (
         <span key={k} style={{ position: "absolute", left: 0, top: 0, fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 800, textTransform: tt, color, opacity: (1 - e) * (0.35 / k), filter: `blur(${((1 - e) * 4).toFixed(1)}px)`, transform: `translateX(${(dir * 14 * k).toFixed(0)}px)`, pointerEvents: "none" }}>{word}</span>
       ))}
@@ -733,12 +739,11 @@ function zoomRushEase(t: number, fps: number): number {
 }
 const ZoomRushWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, wordStartFrame, style, fontStack, uppercase }) => {
   const t = frame - wordStartFrame;
-  if (t < 0) return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, opacity: 0, display: "inline-block" }}>{word}</span>;
   const e = zoomRushEase(t, fps);
   // Starts 1.35x (was 1.9x, which covered the words beside it). The template's
   // growthCurve uses the same numbers, so its neighbours slide aside meanwhile.
   const scale = interpolate(e, [0, 1], [ZOOM_RUSH_FROM, 1]) * (isActive ? 1.06 : 1);
-  const fadeIn = interpolate(t, [0, Math.max(1, Math.round(0.08 * fps))], [0, 1], { extrapolateRight: "clamp" });
+  const fadeIn = interpolate(t, [0, Math.max(1, Math.round(0.08 * fps))], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
   const blurPx = interpolate(e, [0, 1], [10, 0]);
   const split = (1 - e) * 8;
   const color = isActive ? style.highlightColor : style.fontColor;
@@ -779,8 +784,7 @@ const ChromeShineWord: React.FC<WordRenderArgs> = ({ word, frame, fps, wordStart
 // apple — Apple keynote/marketing style: each word blur-fades up into place
 const AppleWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, wordStartFrame, style, fontStack }) => {
   const t = frame - wordStartFrame;
-  if (t < 0) return <span style={{ fontFamily: fontStack, fontSize: style.fontSize, opacity: 0, display: "inline-block" }}>{word}</span>;
-  const e = interpolate(t, [0, Math.max(1, Math.round(0.45 * fps))], [0, 1], { extrapolateRight: "clamp", easing: Easing.out(Easing.cubic) });
+  const e = interpolate(t, [0, Math.max(1, Math.round(0.45 * fps))], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp", easing: Easing.out(Easing.cubic) });
   const blur = (1 - e) * 10;
   const ty = (1 - e) * 14;
   const scale = interpolate(e, [0, 1], [0.96, 1]);
@@ -827,8 +831,9 @@ const TypewriterWord: React.FC<WordRenderArgs> = ({ word, isActive, frame, fps, 
   return (
     <span style={{ fontFamily: fontStack, fontSize: style.fontSize, fontWeight: style.fontWeight ?? 700, display: "inline-block", color: isActive ? style.highlightColor : style.fontColor, textShadow: "0 3px 10px rgba(0,0,0,0.5)" }}>
       {chars.slice(0, shown).join("")}
-      {/* cursor always takes its space (hidden when idle) so words don't shift as it moves */}
+      {/* cursor and untyped letters keep their space so the line never shifts */}
       <span style={{ opacity: isActive ? (blink ? 1 : 0.15) : 0, fontWeight: 400 }}>|</span>
+      <span style={{ visibility: "hidden" }}>{chars.slice(shown).join("")}</span>
     </span>
   );
 };
@@ -1181,8 +1186,6 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     category: "classic",
     // A translated subtitle (2 lines x 42 chars) stays one block.
     grouping: { maxWords: 24, maxChars: 90, maxDurationMs: 7000 },
-    // "Background box" in Customize puts a box behind the subtitle.
-    containerStyle: boxStyle,
     // main.py SUBTITLE_STYLE must match this.
     defaultStyle: { template: "subtitle", animation: "none", captionAnimation: "none", wordAnimation: "none", fontFamily: "Inter", fontSize: 46, fontWeight: 600, fontColor: "#FFFFFF", highlightColor: "#FFFFFF", borderColor: "#000000", borderWidth: 2, bgColor: "#000000", bgOpacity: 0, punctuation: true },
     renderWord: (args) => <SubtitleWord {...args} />,
@@ -1391,7 +1394,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     label: "Pill",
     grouping: { maxWords: 4, maxChars: 24 },
     defaultStyle: { captionAnimation: "fade-in", emojiAnimation: "pop-in", fontFamily: "Poppins", fontSize: 58, fontColor: "#A6A6A6", highlightColor: "#1C1E1D", bgColor: "#E7E5E7" },
-    containerStyle: () => ({ backgroundColor: "#E7E5E7", borderRadius: 22, padding: "10px 32px", boxShadow: "0 2px 8px rgba(0,0,0,0.12)" }),
+    containerStyle: (style) => ({ backgroundColor: style.bgColor, borderRadius: 22, padding: "10px 32px", boxShadow: "0 2px 8px rgba(0,0,0,0.12)" }),
     renderWord: (args) => <PillKaraokeWord {...args} />,
   }),
   effect({
@@ -1441,6 +1444,8 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     settledScale: 1.06,
     spreadPx: 3,
     renderWord: (args) => <OutlineFillWord {...args} />,
+    ownOutline: true,
+    fixedOutline: true,
   }),
   effect({
     id: "aura",
@@ -1621,6 +1626,11 @@ export function getCaptionTemplate(id: string): CaptionTemplate {
   return CAPTION_TEMPLATES.find((t) => t.id === want) ?? CAPTION_TEMPLATES[0];
 }
 
+/** Outline and background for the element around a caption's words. */
+export function captionBlockStyle(template: CaptionTemplate, style: SubtitleStyle): React.CSSProperties {
+  return { ...captionOutlineStyle(template, style), ...(template.containerStyle ?? boxStyle)(style) };
+}
+
 /**
  * Outline for styles that don't draw one themselves: a real text stroke set on
  * the caption block (it inherits down to every word). paint-order keeps the
@@ -1628,7 +1638,7 @@ export function getCaptionTemplate(id: string): CaptionTemplate {
  * ponytail: styles with a transparent text fill (gradient, chrome) show the
  * stroke as the letter edge, which reads fine but isn't the same as a halo.
  */
-export function captionOutlineStyle(template: CaptionTemplate, style: SubtitleStyle): React.CSSProperties {
+function captionOutlineStyle(template: CaptionTemplate, style: SubtitleStyle): React.CSSProperties {
   const w = style.borderWidth ?? 0;
   if (template.ownOutline || w <= 0) return {};
   return {

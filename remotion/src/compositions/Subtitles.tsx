@@ -13,7 +13,7 @@ import type { SubtitleConfig, SubtitleEmojiAnimation, SubtitleStyle } from "../l
 import { groupCaptionsIntoBlocks, getActiveWordIndex, toBlock } from "../lib/captions";
 import { dominantDir } from "../lib/rtl";
 import { getFontStack, captionFontFaces, BUNDLED_CAPTION_FONTS } from "../lib/fonts";
-import { getCaptionTemplate, resolveTemplateId, captionWordSpacing, wordGrowth, useWordPush, captionOutlineStyle } from "../lib/captionTemplates";
+import { getCaptionTemplate, resolveTemplateId, captionWordSpacing, wordGrowth, useWordPush, captionBlockStyle } from "../lib/captionTemplates";
 import { Lottie, type LottieAnimationData } from "@remotion/lottie";
 import { animatedSlug, lottieUrl } from "../lib/animatedEmoji.ts";
 
@@ -167,16 +167,19 @@ function emojiItemStyle(
 // Google's animated emoji are Lottie files fetched from their font CDN. One
 // caption line can repeat the same emoji many times and every caption block
 // mounts fresh, so cache the fetch per URL for the life of the render.
+// A failed or stalled download is forgotten, so the next caption tries again.
 const lottieCache = new Map<string, Promise<LottieAnimationData>>();
 
 function loadLottie(url: string): Promise<LottieAnimationData> {
   let pending = lottieCache.get(url);
   if (!pending) {
-    pending = fetch(url).then((r) => {
+    // Remotion fails the export after 30s of waiting, so give up well before.
+    pending = fetch(url, { signal: AbortSignal.timeout(10_000) }).then((r) => {
       if (!r.ok) throw new Error(`${url} -> HTTP ${r.status}`);
       return r.json() as Promise<LottieAnimationData>;
     });
     lottieCache.set(url, pending);
+    pending.catch(() => lottieCache.delete(url));
   }
   return pending;
 }
@@ -698,7 +701,7 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
         justifyContent: "center",
         ...(POSITION_MAP[placePosition] ?? POSITION_MAP.bottom),
       };
-  const containerStyle = { ...captionOutlineStyle(template, style), ...(template.containerStyle?.(style) ?? {}) };
+  const containerStyle = captionBlockStyle(template, style);
   // Generic vertical stacking: lay the words out in a centered column. Templates
   // that draw their own stack (podcast's emphasis-aware layout) opt out and keep
   // the row-wrap container.
@@ -852,6 +855,7 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
             seed: Math.round(word.startMs),
             isEmphasis: i === emphasisIndex,
             accentColor: word.accentColor,
+            rtl: blockDir === "rtl",
           });
 
           const motion = wordMotionStyle(
