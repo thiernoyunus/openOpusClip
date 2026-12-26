@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(contains(github.event.head_commit.message, '[win]') && '["windows-latest"]' || contains(github.event.head_commit.message, '[mac]') && '["macos-15","macos-26","macos-15-intel"]' || '["windows-latest","macos-15-intel"]') }}
+        os: ${{ fromJSON(contains(github.event.head_commit.message, '[win]') && '["windows-latest"]' || contains(github.event.head_commit.message, '[mac]') && '["macos-15-intel","macos-15"]' || '["windows-latest","macos-15-intel"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     concurrency:
@@ -101,6 +101,7 @@ jobs:
           # One test compares a temp file with /etc/passwd and needs both on one drive.
           if [ "$RUNNER_OS" = Windows ]; then mkdir -p /d/t; export TEMP='D:\t' TMP='D:\t'; fi
           if [ "$RUNNER_OS" = Windows ]; then PY="$PWD/desktop-stage-win-x64/python/python.exe"; else PY="$(ls -d "$PWD"/desktop-stage*/python/bin/python3 | head -1)"; fi
+          for d in "$PWD"/desktop-stage*/bin; do PATH="$d:$PATH"; done  # ffmpeg, used by one test
           rc=0
           "$PY" -m pip install -q pytest
           "$PY" -m pytest -q test_local_file.py test_llm.py test_pipeline_diagnostics.py test_resume_and_reply_shapes.py || rc=1

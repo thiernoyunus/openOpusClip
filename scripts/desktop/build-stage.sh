@@ -403,7 +403,7 @@ if [[ "${CROSS_BUILD}" -eq 0 ]]; then
   # stale one, which a presence-only check would happily stage).
   info "ensuring chrome-headless-shell via remotion/ CLI ..."
   ( cd "${REPO_ROOT}/remotion" && npx --yes remotion browser ensure )
-  SHELL_SRC="${REPO_ROOT}/remotion/node_modules/.remotion/chrome-headless-shell/${CHROME_ARCH}"
+  SHELL_SRC="${REPO_ROOT}/remotion/node_modules/.remotion/chrome-headless-shell/${CHROME_VERSION}/${CHROME_ARCH}"
   SHELL_BIN="$(find "${SHELL_SRC}" -name chrome-headless-shell -type f 2>/dev/null | head -1)"
   [[ -n "${SHELL_BIN}" ]] || die "chrome-headless-shell binary not found under ${SHELL_SRC}"
   rm -rf "${STAGE}/chrome-headless-shell"
