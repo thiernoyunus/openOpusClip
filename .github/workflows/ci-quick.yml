@@ -1,4 +1,4 @@
-# Temporary: small Mac checks. Never merge.
+# Temporary: tries PRs #272, #273 and #274 on Windows and Mac. Never merge.
 name: CI quick
 on:
   push:
@@ -8,27 +8,56 @@ permissions:
 jobs:
   quick:
     if: ${{ contains(github.event.head_commit.message, '[quick]') }}
-    runs-on: macos-15-intel
-    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15-intel, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    defaults: { run: { shell: bash } }
+    env: { PYTHONUTF8: '1' }
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { ref: main, path: main }
+      - uses: actions/checkout@v4
+        with: { ref: claude/project-thread-ev3w7q-waits, path: prs, fetch-depth: 0 }
+      - name: Put the three PRs together
+        run: |
+          cd prs; git config user.name ci; git config user.email ci@localhost
+          for b in job clicks; do git merge -q --no-edit origin/claude/project-thread-ev3w7q-$b; done; git log --oneline -3
       - uses: actions/setup-python@v5
         with: { python-version: '3.11' }
-      - name: Copy from an external drive (252)
-        run: python ci-proof/copy_check.py
-      - name: Two OpenMP libraries
+      - name: The app's own ffmpeg
+        run: |
+          mkdir ffbin
+          if [ "$RUNNER_OS" = Windows ]; then
+            curl -fsSLO https://github.com/GyanD/codexffmpeg/releases/download/8.1.2/ffmpeg-8.1.2-essentials_build.zip
+            unzip -q ffmpeg-*.zip; cp ffmpeg-*/bin/*.exe ffbin; cygpath -w "$PWD/ffbin" >> "$GITHUB_PATH"
+          else
+            case $(uname -m) in arm64) u=arm64/1783011502_8.1.2;; *) u=amd64/1783018342_8.1.2;; esac
+            for t in ffmpeg ffprobe; do curl -fsSL https://ffmpeg.martin-riedl.de/download/macos/$u/$t.zip -o $t.zip; unzip -oq $t.zip -d ffbin; done
+            chmod +x ffbin/*; echo "$PWD/ffbin" >> "$GITHUB_PATH"
+          fi
+          curl -fsSL https://raw.githubusercontent.com/SYSTRAN/faster-whisper/master/tests/data/jfk.flac -o jfk.flac
+      - name: Dependencies
+        run: |
+          c=; [ "$(uname -m)$RUNNER_OS" = x86_64macOS ] && c="--constraint main/scripts/desktop/constraints-macos-x64.txt"
+          pip install -q -r main/requirements-runtime.txt $c pytest 2>&1 | tail -3
+          if [ -n "$c" ]; then  # same as the installed app since #271
+            SP=$(python -c "import site;print(site.getsitepackages()[0])")
+            for f in torch/lib/libiomp5.dylib functorch/.dylibs/libiomp5.dylib; do [ -f "$SP/$f" ] && ln -sfn ../../ctranslate2/.dylibs/libiomp5.dylib "$SP/$f"; done; true
+          fi
+      - name: Second export of a translated video
+        run: python ci-proof/round3.py main prs reburn
+      - name: Speech model without internet
+        if: ${{ !cancelled() }}
+        run: python ci-proof/round3.py main prs model
+      - name: One minute out of twenty
+        if: ${{ !cancelled() }}
+        run: python ci-proof/round3.py main prs trim
+      - name: Python tests
         if: ${{ !cancelled() }}
         run: |
-          pip install -q "numpy<2" torch==2.2.2 faster-whisper==1.2.1 ctranslate2 2>&1 | tail -2
-          pip list 2>/dev/null | grep -i "ctranslate2\|torch\|faster"
-          SP=$(python -c "import site;print(site.getsitepackages()[0])")
-          find "$SP" -name 'libiomp5*' -exec ls -la {} \;
-          say -o /tmp/a.aiff "Hello there. This is a small test of the speech model." || true
-          ls -la /tmp/a.aiff
-          echo "== as installed"; python ci-proof/omp.py torch; echo "exit $?"
-          python ci-proof/omp.py whisper; echo "exit $?"
-          for f in torch/lib/libiomp5.dylib functorch/.dylibs/libiomp5.dylib; do [ -f "$SP/$f" ] && ln -sfn ../../ctranslate2/.dylibs/libiomp5.dylib "$SP/$f"; done
-          echo "== one shared library"; python ci-proof/omp.py torch; A=$?; echo "exit $A"
-          python ci-proof/omp.py whisper; B=$?; echo "exit $B"
-          exit $((A+B))
-        shell: bash {0}
+          if [ "$RUNNER_OS" = Windows ]; then mkdir -p /d/t; export TEMP='D:\t' TMP='D:\t'; fi
+          cd prs; python -m pytest -q test_translate.py test_model_check.py test_trim_transcript.py test_transcription.py
