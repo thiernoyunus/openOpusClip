@@ -165,8 +165,10 @@ fi
 
 # --- Best-effort real render smoke ------------------------------------------
 log "Render smoke (best-effort)"
-FIXTURE="${REPO_ROOT}/dashboard/public/dev-fixtures/test-source.mp4"
-if [[ -f "${FIXTURE}" ]] && curl -fsS -o /dev/null "http://127.0.0.1:${RENDER_PORT}/health" 2>/dev/null; then
+FIXTURE="${TMP}/test-source.mp4"
+"${STAGE}/bin/ffmpeg" -v error -y -f lavfi -i testsrc2=size=1920x1080:rate=30:duration=1 \
+  -c:v libx264 -pix_fmt yuv420p "${FIXTURE}" || note "could not make a test video with the staged ffmpeg"
+if [[ -s "${FIXTURE}" ]] && curl -fsS -o /dev/null "http://127.0.0.1:${RENDER_PORT}/health" 2>/dev/null; then
   SMOKE_JOB="smoke"
   mkdir -p "${OUT_DIR}/${SMOKE_JOB}"
   cp "${FIXTURE}" "${OUT_DIR}/${SMOKE_JOB}/test-source.mp4"

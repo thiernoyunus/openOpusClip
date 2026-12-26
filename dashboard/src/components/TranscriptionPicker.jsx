@@ -88,7 +88,7 @@ function LanguageList({ languages }) {
 
 // Classy replacement for the old native <select>: one row per model, grouped
 // by family, with every supported language visible.
-export default function TranscriptionPicker({ value, onChange, id }) {
+export default function TranscriptionPicker({ value, onChange }) {
     const [open, setOpen] = useState(false);
     const [active, setActive] = useState(value);
     const buttonRef = useRef(null);
@@ -157,7 +157,6 @@ export default function TranscriptionPicker({ value, onChange, id }) {
         <>
             <button
                 ref={buttonRef}
-                id={id}
                 type="button"
                 aria-haspopup="listbox"
                 aria-expanded={open}

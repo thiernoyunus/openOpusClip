@@ -12,12 +12,13 @@ import TranslatePage from './TranslatePage';
 import ProcessingModal from './components/ProcessingModal';
 import YouTubeAccess from './components/YouTubeAccess';
 import EditorView from './components/editor/EditorView';
-import { getProjects, addProject, updateProject, deleteProject, MISSING_FOLDER_PROMPT, phaseFromLogs, titleFromPayload, thumbFromPayload, coverFromString, fetchVideoTitle, captureVideoFrame, isToolProject, progressFromLogs, repairDarkThumbnails } from './lib/projectHistory';
+import { getProjects, addProject, updateProject, deleteProject, MISSING_FOLDER_PROMPT, phaseFromLogs, titleFromPayload, thumbFromPayload, coverFromString, fetchVideoTitle, captureVideoFrame, isToolProject, progressFromLogs, repairDarkThumbnails, formatJobDuration } from './lib/projectHistory';
 import ProjectThumb from './components/ProjectThumb';
 import { getClipList, setClipList, addToClipList } from './lib/clipState';
 import { GEMINI_MODEL_STORAGE_KEY, getStoredGeminiModel } from './lib/geminiModels';
-import { encrypt, decrypt } from './lib/secretBox';
-import { AI_SETTINGS_EVENT, aiHeaders, getAiProvider, hasAiKey } from './lib/aiSettings';
+import { readSecret, saveSecret } from './lib/secretBox';
+import { AI_SETTINGS_EVENT, aiHeaders, getAiProvider, hasAiKey, listProviders } from './lib/aiSettings';
+import { readErrorMessage } from './lib/readErrorMessage';
 import { getApiUrl } from './config';
 import { captureError, track, trackPageview } from './analytics';
 import { getPhase, setPhase, armNext, runTourPhase, stopTour, startTourFromHome, APP_SUPPORT_INDEX } from './lib/platformTour.js';
@@ -77,7 +78,6 @@ const TikTokIcon = ({ size = 16, className = "" }) => (
 );
 
 const SESSION_KEY = 'openshorts_session';
-const LEGACY_SESSION_KEY = 'openshorts_session_v1';
 // Remembers the last recovered jobId we greeted, so the "session recovered"
 // banner shows at most once per job instead of on every in-app navigation that
 // remounts the App view. localStorage (not sessionStorage) so it survives the
@@ -91,18 +91,21 @@ const SESSION_MAX_AGE = 30 * 24 * 3600000; // 30 days
 const MAX_POLL_FAILURES = 5;
 const POLL_RETRY_DELAY_MS = 30000;
 
-const formatJobDuration = (seconds) => {
-  if (seconds == null || Number.isNaN(Number(seconds))) return null;
-  const total = Math.max(0, Math.round(Number(seconds)));
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  if (h) return `${h}h ${m}m`;
-  if (m) return `${m}m ${s}s`;
-  return `${s}s`;
-};
-
 const secondsSince = (time) => (time ? (Date.now() - time) / 1000 : null);
+
+// Card fields for a job whose status reply says it completed or failed.
+const finishedPatch = (data, id) => {
+  const saved = getProjects().find((p) => p.id === id);
+  return {
+    ...(data.status === 'completed' ? {
+      status: 'complete',
+      clipCount: data.result?.clips?.length || saved?.clipCount || 0,
+      cost: data.result?.cost_analysis?.total_cost ?? saved?.cost ?? null,
+    } : { status: 'failed' }),
+    durationSeconds: data.duration_seconds ?? saved?.durationSeconds ?? secondsSince(saved?.createdAt),
+    elapsedSeconds: data.elapsed_seconds ?? saved?.elapsedSeconds ?? null,
+  };
+};
 
 class JobExpiredError extends Error {
   constructor(message = 'Job expired') {
@@ -130,19 +133,13 @@ function App() {
     window.addEventListener(AI_SETTINGS_EVENT, bump);
     return () => window.removeEventListener(AI_SETTINGS_EVENT, bump);
   }, []);
-  const aiReady = getAiProvider() === 'gemini' ? !!apiKey : hasAiKey();
-  // Social API State (Zernio) - Load encrypted or plain
-  const [zernioKey, setZernioKey] = useState(() => {
-    const stored = localStorage.getItem('zernioKey_v1');
-    if (stored) return decrypt(stored);
-    return '';
-  });
-  // Soniox API State - Load encrypted (multilingual transcription engine)
-  const [sonioxKey, setSonioxKey] = useState(() => {
-    const stored = localStorage.getItem('soniox_key_v1');
-    if (stored) return decrypt(stored);
-    return '';
-  });
+  const aiProvider = listProviders().find((p) => p.id === getAiProvider());
+  const aiReady = aiProvider.id === 'gemini' ? !!apiKey : hasAiKey();
+  const [zernioKey, setZernioKey] = useState(() => readSecret('zernioKey_v1'));
+  // Latest key, so a slow account reply for a half-typed key can be ignored.
+  const zernioKeyRef = useRef(zernioKey);
+  zernioKeyRef.current = zernioKey;
+  const [sonioxKey, setSonioxKey] = useState(() => readSecret('soniox_key_v1'));
 
   const [socialAccounts, setSocialAccounts] = useState([]); // [{id, platform, username, displayName}]
   const [socialError, setSocialError] = useState(null); // {message, link, linkLabel}
@@ -191,17 +188,19 @@ function App() {
   const deleteClip = async (i) => {
     try {
       const res = await fetch(getApiUrl(`/api/jobs/${jobId}/clips/${i}`), { method: 'DELETE' });
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) throw new Error(await readErrorMessage(res, `the server answered ${res.status}`));
       const data = await res.json();
+      const picked = setClipList(jobId, 'picked', getClipList(jobId, 'picked').filter((x) => x !== i));
+      if (currentJobIdRef.current !== jobId) return;
       setResults((r) => ({ ...r, clips: r.clips.map((c, idx) => (idx === i ? { deleted: true } : c)) }));
-      setPickedClips(setClipList(jobId, 'picked', getClipList(jobId, 'picked').filter((x) => x !== i)));
+      setPickedClips(picked);
       // The backup copy is part of "deleted" — say so when it did not go.
       setClipNotice(data.s3_failed > 0
         ? `Clip ${i + 1} deleted here, but ${data.s3_failed} backup file${data.s3_failed === 1 ? '' : 's'} could not be removed from S3.`
         : null);
     } catch (e) {
-      setClipNotice(`Could not delete clip ${i + 1}: ${e.message}`);
       captureError(e, { area: 'clip_delete' });
+      if (currentJobIdRef.current === jobId) setClipNotice(`Could not delete clip ${i + 1}: ${e.message}`);
     }
   };
   const [logs, setLogs] = useState([]);
@@ -252,11 +251,6 @@ function App() {
   const trackedProcessOutcomes = useRef(new Set());
   const processingOperations = useRef(new Map());
   const generateMoreRun = useRef(0);
-  const fallbackDurationSeconds = (id) => {
-    const project = getProjects().find((p) => p.id === id);
-    return secondsSince(project?.createdAt);
-  };
-
   useEffect(() => {
     let cancelled = false;
     const loadYouTubeAuth = async () => {
@@ -276,6 +270,13 @@ function App() {
     return () => { cancelled = true; };
   }, []);
 
+  // Hands the tour to its Settings (AI key) leg.
+  const goToSettingsLeg = () => {
+    stopTour();
+    setPhase('settings');
+    setActiveTab('settings');
+  };
+
   // Platform tour: each phase runs when its screen is on stage. Ending a
   // phase's tour arms the next one; closing it early stops the flow.
   useEffect(() => {
@@ -289,13 +290,7 @@ function App() {
     }
     // The last step points at Settings; finishing it (or clicking the gear)
     // hands the flow to the Gemini-key leg there.
-    runTourPhase('app', {
-      onDone: () => {
-        stopTour();
-        setPhase('settings');
-        setActiveTab('settings');
-      },
-    });
+    runTourPhase('app', { onDone: goToSettingsLeg });
     return () => stopTour();
   }, [viewingResults, results]);
 
@@ -331,11 +326,7 @@ function App() {
         // has unmounted (the deferred call outlives this effect's cleanup).
         setTimeout(() => runTourPhase('app', {
           startIndex: APP_SUPPORT_INDEX,
-          onDone: () => {
-            stopTour();
-            setPhase('settings');
-            setActiveTab('settings');
-          },
+          onDone: goToSettingsLeg,
         }), 80);
       },
     });
@@ -369,11 +360,8 @@ function App() {
   // Opening Settings from the sidebar ends the dashboard leg of the tour and
   // hands off to the Gemini-key leg.
   const handleOpenSettings = () => {
-    if (getPhase() === 'app') {
-      setPhase('settings');
-      stopTour();
-    }
-    setActiveTab('settings');
+    if (getPhase() === 'app') goToSettingsLeg();
+    else setActiveTab('settings');
   };
 
   useEffect(() => {
@@ -383,8 +371,6 @@ function App() {
 
   // Session Recovery: Restore on mount
   useEffect(() => {
-    localStorage.removeItem(LEGACY_SESSION_KEY);
-
     let cancelled = false;
     try {
       const saved = localStorage.getItem(SESSION_KEY);
@@ -407,10 +393,9 @@ function App() {
             setYoutubeAuthRequired(data.status === 'failed' && isYouTubeAuthFailure(data));
             setRetryFrom(data.status === 'failed' ? (data.retry_from || null) : null);
             const recoveredDone = data.status === 'completed' || data.status === 'failed';
-            setProjects(updateProject(session.jobId, {
-              durationSeconds: data.duration_seconds ?? (recoveredDone ? fallbackDurationSeconds(session.jobId) : null),
-              elapsedSeconds: data.elapsed_seconds ?? null,
-            }));
+            setProjects(updateProject(session.jobId, recoveredDone
+              ? finishedPatch(data, session.jobId)
+              : { durationSeconds: null, elapsedSeconds: data.elapsed_seconds ?? null }));
             // Greet with the "recovered" banner at most once per recovered
             // job. The App view remounts on every in-app navigation (switching
             // pages, closing the editor) and re-runs this restore, so without a
@@ -445,10 +430,9 @@ function App() {
 
   // Session Recovery: Save state changes
   useEffect(() => {
-    if (status === 'idle') {
-      localStorage.removeItem(SESSION_KEY);
-      return;
-    }
+    // Going back to the homepage clears the saved session in handleReset. Clearing
+    // it here would erase it on load, before the restore above has finished.
+    if (status === 'idle') return;
     try {
       const sessionData = {
         jobId,
@@ -474,86 +458,6 @@ function App() {
     return () => { cancelled = true; };
   }, []);
 
-  // Revalidate cards that were marked expired by an older client or a
-  // temporary backend restart. A real 404 stays expired; a successful status
-  // response restores the card without touching the project files.
-  useEffect(() => {
-    let cancelled = false;
-    const refreshExpiredProjects = async () => {
-      // Trailer projects own their own status vocabulary and already resume
-      // polling themselves on TrailerPage (done: completed/complete, failed:
-      // error/expired) -- writing this effect's generic 'failed' there would
-      // match neither, leaving a failed trailer stuck looking like it's still
-      // processing.
-      const candidates = getProjects().filter((p) => p.status === 'expired' && !isToolProject(p));
-      if (candidates.length === 0) return;
-
-      const patches = await Promise.all(candidates.map(async (p) => {
-        try {
-          const data = await pollJob(p.id);
-          if (data.status === 'completed') {
-            return {
-              id: p.id,
-              patch: {
-                status: 'complete',
-                clipCount: data.result?.clips?.length || p.clipCount || 0,
-                cost: data.result?.cost_analysis?.total_cost ?? p.cost ?? null,
-                durationSeconds: data.duration_seconds ?? p.durationSeconds ?? fallbackDurationSeconds(p.id),
-                elapsedSeconds: data.elapsed_seconds ?? p.elapsedSeconds ?? null,
-              },
-            };
-          }
-          if (data.status === 'failed') {
-            return {
-              id: p.id,
-              patch: {
-                status: 'failed',
-                durationSeconds: data.duration_seconds ?? p.durationSeconds ?? fallbackDurationSeconds(p.id),
-                elapsedSeconds: data.elapsed_seconds ?? p.elapsedSeconds ?? null,
-              },
-            };
-          }
-          if (data.status === 'processing' || data.status === 'queued') {
-            return {
-              id: p.id,
-              patch: { status: 'processing', elapsedSeconds: data.elapsed_seconds ?? p.elapsedSeconds ?? null },
-            };
-          }
-        } catch (error) {
-          // Keep the existing label on a real 404 or a temporary connection
-          // problem; neither should delete or alter the saved project.
-          if (!(error instanceof JobExpiredError)) {
-            console.warn('Could not refresh expired project', p.id, error);
-          }
-        }
-        return null;
-      }));
-
-      if (cancelled) return;
-      let nextProjects = getProjects();
-      for (const result of patches) {
-        if (result) nextProjects = updateProject(result.id, result.patch);
-      }
-      if (patches.some(Boolean)) setProjects(nextProjects);
-
-      // A card restored to "processing" needs to join the poll loop too,
-      // or it sits at "processing" forever instead of "expired" forever —
-      // the polling effect only iterates processingJobIds, which was seeded
-      // once at mount, before this recheck had a chance to run.
-      const restoredProcessingIds = patches
-        .filter((r) => r?.patch.status === 'processing')
-        .map((r) => r.id);
-      if (restoredProcessingIds.length > 0) {
-        setProcessingJobIds((ids) => [...new Set([...ids, ...restoredProcessingIds])]);
-      }
-    };
-
-    refreshExpiredProjects();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
   // Backfill real video titles for projects whose title is still a raw URL
   // (e.g. created before title-resolution existed, or the active job).
   useEffect(() => {
@@ -567,8 +471,6 @@ function App() {
   }, []);
 
   useEffect(() => {
-    // Encrypt Gemini Key too for consistency if desired, but user asked specifically about Social integration not saving well.
-    // For now keeping gemini plain for compatibility unless requested.
     if (!apiKey) return;
     localStorage.setItem('gemini_key', apiKey);
     fetch(getApiUrl('/api/mcp/credentials'), {
@@ -577,14 +479,19 @@ function App() {
     }).catch(() => {});
   }, [apiKey]);
 
+  const saveGeminiKey = (key) => {
+    setApiKey(key);
+    if (key) return;
+    localStorage.removeItem('gemini_key');
+    fetch(getApiUrl('/api/mcp/credentials'), { method: 'DELETE' }).catch(() => {});
+  };
+
   useEffect(() => {
     localStorage.setItem(GEMINI_MODEL_STORAGE_KEY, geminiModel);
   }, [geminiModel]);
 
   useEffect(() => {
-    if (zernioKey) {
-      localStorage.setItem('zernioKey_v1', encrypt(zernioKey));
-    }
+    saveSecret('zernioKey_v1', zernioKey);
   }, [zernioKey]);
 
   useEffect(() => {
@@ -602,20 +509,18 @@ function App() {
   }, [zernioKey]);
 
   useEffect(() => {
-    if (sonioxKey) {
-      localStorage.setItem('soniox_key_v1', encrypt(sonioxKey));
-    } else {
-      localStorage.removeItem('soniox_key_v1');
-    }
+    saveSecret('soniox_key_v1', sonioxKey);
   }, [sonioxKey]);
 
   useEffect(() => {
-    // Refetch on every key change so a swapped key never leaves stale account IDs.
-    if (zernioKey) {
-      fetchSocialAccounts();
-    } else {
+    // Refetch when the key changes so a swapped key never leaves stale account
+    // IDs. The pause keeps typing a key from asking once per character.
+    if (!zernioKey) {
       setSocialAccounts([]);
+      return;
     }
+    const timer = setTimeout(fetchSocialAccounts, 500);
+    return () => clearTimeout(timer);
   }, [zernioKey]);
 
   useEffect(() => {
@@ -641,7 +546,6 @@ function App() {
           if (cancelled) return;
           delete pollFailureCounts.current[id];
           delete pollRetryAt.current[id];
-          console.log("Job status:", id, data);
 
           if (id === jobId) {
             if (data.result) setResults(data.result);
@@ -671,13 +575,7 @@ function App() {
                 min_virality_score: scores.length ? Math.min(...scores) : undefined,
               });
             }
-            setProjects(updateProject(id, {
-              status: 'complete',
-              clipCount: data.result?.clips?.length || 0,
-              cost: data.result?.cost_analysis?.total_cost ?? null,
-              durationSeconds: data.duration_seconds ?? fallbackDurationSeconds(id),
-              elapsedSeconds: data.elapsed_seconds ?? null,
-            }));
+            setProjects(updateProject(id, finishedPatch(data, id)));
             if (id === jobId) {
               setStatus('complete');
               if (data.result) setResults(data.result);
@@ -705,11 +603,7 @@ function App() {
                 elapsed_seconds: data.elapsed_seconds,
               });
             }
-            setProjects(updateProject(id, {
-              status: 'failed',
-              durationSeconds: data.duration_seconds ?? fallbackDurationSeconds(id),
-              elapsedSeconds: data.elapsed_seconds ?? null,
-            }));
+            setProjects(updateProject(id, finishedPatch(data, id)));
             if (id === jobId) {
               setStatus('error');
               setYoutubeAuthRequired(isYouTubeAuthFailure(data));
@@ -775,8 +669,9 @@ function App() {
       });
       if (!res.ok) throw new Error("Failed to fetch");
       const data = await res.json();
-      setSocialAccounts(data.accounts || []);
+      if (zernioKeyRef.current === zernioKey) setSocialAccounts(data.accounts || []);
     } catch (e) {
+      if (zernioKeyRef.current !== zernioKey) return;
       console.warn("Zernio account fetch failed. Posting will stay disabled until the key is fixed.", e);
       captureError(e, { area: 'social_accounts' });
       setSocialAccounts([]);
@@ -817,8 +712,7 @@ function App() {
 
   const startProcessJob = async (data, { makeActive = true } = {}) => {
     let body;
-    const authHeaders = { ...aiHeaders(), 'X-Gemini-Key': apiKey, 'X-Gemini-Model': geminiModel };
-    const headers = { ...authHeaders };
+    const headers = aiHeaders();
     // Soniox is bring-your-own key: only sent when that engine is selected.
     if (data.transcriptionEngine === 'soniox' && sonioxKey) {
       headers['X-Soniox-Key'] = sonioxKey;
@@ -853,9 +747,7 @@ function App() {
 
     const resData = await startProcessing(getApiUrl('/api/process'), {
       method: 'POST',
-      // For file uploads the browser sets Content-Type (multipart boundary), so
-      // only forward the auth headers — including X-Soniox-Key when present.
-      headers: data.type === 'url' ? headers : { ...authHeaders, ...(headers['X-Soniox-Key'] ? { 'X-Soniox-Key': headers['X-Soniox-Key'] } : {}) },
+      headers,
       body
     });
     const newId = resData.job_id;
@@ -909,7 +801,7 @@ function App() {
     try {
       const res = await fetch(getApiUrl(`/api/jobs/${jobId}/more-clips`), {
         method: 'POST',
-        headers: { ...aiHeaders(), 'X-Gemini-Key': apiKey, 'X-Gemini-Model': geminiModel, 'Content-Type': 'application/json' },
+        headers: { ...aiHeaders(), 'Content-Type': 'application/json' },
         body: JSON.stringify({}),
       });
       if (!res.ok) {
@@ -1011,7 +903,7 @@ function App() {
     setRetryBusy(true);
     setRetryError(null);
     try {
-      const headers = { ...aiHeaders(), 'X-Gemini-Key': apiKey, 'X-Gemini-Model': geminiModel };
+      const headers = aiHeaders();
       if (sonioxKey) headers['X-Soniox-Key'] = sonioxKey;
       const res = await fetch(getApiUrl(`/api/jobs/${id}/retry`), { method: 'POST', headers });
       if (!res.ok) {
@@ -1099,10 +991,10 @@ function App() {
   };
 
   // Open a project from the grid: resume the active job, or restore a past one
-  // from the backend (jobs live ~1h server-side).
+  // from the backend.
   const openProject = async (p) => {
     track('project_opened', {
-      state_category: ['processing', 'failed', 'expired', 'complete'].includes(p.status) ? p.status : 'saved',
+      state_category: ['processing', 'failed', 'complete'].includes(p.status) ? p.status : 'saved',
     });
     if (p.id === jobId) {
       if (status === 'complete') { setViewingResults(true); setShowProcessingModal(false); }
@@ -1113,22 +1005,12 @@ function App() {
           if (data.logs) setLogs(data.logs);
           if (data.status === 'completed') {
             setStatus('complete');
-            setProjects(updateProject(p.id, {
-              status: 'complete',
-              clipCount: data.result?.clips?.length || 0,
-              cost: data.result?.cost_analysis?.total_cost ?? null,
-              durationSeconds: data.duration_seconds ?? (p.createdAt ? (Date.now() - p.createdAt) / 1000 : null),
-              elapsedSeconds: data.elapsed_seconds ?? null,
-            }));
+            setProjects(updateProject(p.id, finishedPatch(data, p.id)));
           } else if (data.status === 'failed') {
             setStatus('error');
             setYoutubeAuthRequired(isYouTubeAuthFailure(data));
             setRetryFrom(data.retry_from || null);
-            setProjects(updateProject(p.id, {
-              status: 'failed',
-              durationSeconds: data.duration_seconds ?? (p.createdAt ? (Date.now() - p.createdAt) / 1000 : null),
-              elapsedSeconds: data.elapsed_seconds ?? null,
-            }));
+            setProjects(updateProject(p.id, finishedPatch(data, p.id)));
           } else {
             setStatus('processing');
             if (data.result?.clips?.length > 0) {
@@ -1162,13 +1044,7 @@ function App() {
         setProcessingMedia(null);
         setViewingResults(true);
         setShowProcessingModal(false);
-        setProjects(updateProject(p.id, {
-          status: 'complete',
-          clipCount: data.result.clips?.length || p.clipCount || 0,
-          cost: data.result.cost_analysis?.total_cost ?? p.cost ?? null,
-          durationSeconds: data.duration_seconds ?? p.durationSeconds ?? fallbackDurationSeconds(p.id),
-          elapsedSeconds: data.elapsed_seconds ?? p.elapsedSeconds ?? null,
-        }));
+        setProjects(updateProject(p.id, finishedPatch(data, p.id)));
       } else if (data.status === 'failed') {
         // Show the failure (and Retry, when the job can resume) instead of an
         // empty results grid.
@@ -1222,14 +1098,13 @@ function App() {
     }
   };
 
-  const ProjectCard = ({ p }) => {
+  const renderProjectCard = (p) => {
     const isActive = p.id === jobId;
     const proc = p.status === 'processing';
     const failed = p.status === 'failed';
-    const expired = p.status === 'expired';
     const phase = isActive ? phaseFromLogs(logs) : (p.phase || 'Processing');
     const durationLabel = formatJobDuration(
-      p.durationSeconds ?? p.elapsedSeconds ?? (proc && p.createdAt ? (Date.now() - p.createdAt) / 1000 : null)
+      p.durationSeconds ?? p.elapsedSeconds ?? (proc ? secondsSince(p.createdAt) : null)
     );
     const cover = p.thumb || coverFromString(p.src || p.title);
     const handleDelete = async (e) => {
@@ -1254,7 +1129,7 @@ function App() {
       track('project_deleted', { result_category: proc ? 'cancelled' : 'deleted' });
     };
     return (
-      <div className="text-left group relative">
+      <div key={p.id} className="text-left group relative">
         <button onClick={() => openProject(p)} className="text-left w-full block">
         <ProjectThumb
           cover={cover}
@@ -1275,17 +1150,12 @@ function App() {
               <span className="flex items-center gap-1.5 text-red-400 text-xs"><AlertTriangle size={13} /> Failed</span>
             </div>
           )}
-          {expired && (
-            <div className="absolute inset-0 bg-black/55 flex items-center justify-center">
-              <span className="flex items-center gap-1.5 text-zinc-300 text-xs"><AlertTriangle size={13} /> Expired</span>
-            </div>
-          )}
         </ProjectThumb>
         <div className="mt-2">
           <div className="ph-mask text-xs text-fg truncate group-hover:text-white transition-colors">{p.title}</div>
           <div className="flex items-center justify-between mt-1">
             <span className="text-[11px] text-muted">
-              {proc ? 'Processing' : failed ? 'Failed' : expired ? 'Expired' : `${p.clipCount} clip${p.clipCount === 1 ? '' : 's'}`}
+              {proc ? 'Processing' : failed ? 'Failed' : `${p.clipCount} clip${p.clipCount === 1 ? '' : 's'}`}
               {durationLabel ? ` · ${proc ? 'running ' : ''}${durationLabel}` : ''}
             </span>
             {p.cost != null && (
@@ -1402,7 +1272,7 @@ function App() {
               <div className="flex items-center justify-between mb-8">
                 <h1 className="text-2xl font-bold">Settings</h1>
                 <div className="px-3 py-1 bg-green-500/10 border border-green-500/20 rounded-full text-[10px] text-green-400 font-medium flex items-center gap-2">
-                  <Shield size={12} /> Privacy: keys only live in your browser (sent to backend just to process)
+                  <Shield size={12} /> Keys are saved in this browser. The Gemini key is also saved in your computer&apos;s keychain
                 </div>
               </div>
               <div className="glass-panel p-6 mb-8">
@@ -1426,7 +1296,7 @@ function App() {
               </div>
 
               <KeyInput
-                onKeySet={setApiKey}
+                onKeySet={saveGeminiKey}
                 savedKey={apiKey}
                 savedModel={geminiModel}
                 onModelChange={setGeminiModel}
@@ -1525,7 +1395,7 @@ function App() {
                     Get your key at <a href="https://zernio.com" target="_blank" rel="noopener noreferrer" className="text-primary underline">zernio.com</a>.
                     <br />
                     <span className="text-zinc-400 italic">
-                      Keys are only stored in your browser. They are sent to the backend only to process your request, never stored server-side.
+                      This key is saved only in your browser. It is sent to the app&apos;s server when a request needs it, and is not stored there.
                     </span>
                   </p>
                 </div>
@@ -1556,7 +1426,7 @@ function App() {
                     <button
                       onClick={() => {
                         if (sonioxKey) {
-                          localStorage.setItem('soniox_key_v1', encrypt(sonioxKey));
+                          saveSecret('soniox_key_v1', sonioxKey);
                           alert('Soniox API Key saved!');
                         }
                       }}
@@ -1579,7 +1449,7 @@ function App() {
                     </div>
                     <br />
                     <span className="text-zinc-400 italic">
-                      Keys are only stored in your browser. They are sent to the backend only to process your request, never stored server-side.
+                      This key is saved only in your browser. It is sent to the app&apos;s server when a request needs it, and is not stored there.
                     </span>
                   </p>
                 </div>
@@ -1648,7 +1518,7 @@ function App() {
                   </div>
                 ) : (
                   <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
-                    {clipProjects.map((p) => <ProjectCard key={p.id} p={p} />)}
+                    {clipProjects.map(renderProjectCard)}
                   </div>
                 )}
               </div>
@@ -1779,69 +1649,41 @@ function App() {
       {showKeyModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm" onClick={() => setShowKeyModal(false)}>
           <div className="bg-[#18181b] border border-white/10 rounded-2xl p-6 max-w-md w-full mx-4 space-y-4 shadow-2xl" onClick={(e) => e.stopPropagation()}>
-            <h2 className="text-lg font-bold text-white">Gemini API Key Required</h2>
-            <p className="text-sm text-zinc-400">
-              OpenOpusClips needs a <strong className="text-zinc-200">Gemini</strong> API key to generate clips. Zernio is optional and only used for social publishing & scheduling.
-            </p>
-
-            {/* Gemini block */}
-            <div className={`rounded-lg p-4 space-y-2 border ${!apiKey ? 'bg-blue-500/5 border-blue-500/30' : 'bg-white/5 border-white/10 opacity-70'}`}>
-              <p className="text-xs font-semibold text-zinc-200 flex items-center gap-2">
-                {apiKey ? <Check size={12} className="text-green-400" /> : <AlertTriangle size={12} className="text-amber-400" />}
-                Gemini API Key {apiKey && <span className="text-green-400">— set</span>}
-              </p>
-              {!apiKey && (
-                <>
-                  <ol className="text-xs text-zinc-400 space-y-1 list-decimal list-inside">
-                    <li>Go to <a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noopener noreferrer" className="text-blue-400 underline">aistudio.google.com/app/apikey</a></li>
-                    <li>Sign in with your Google account</li>
-                    <li>Click "Create API Key"</li>
-                    <li>Copy the key and paste it below</li>
-                  </ol>
-                  <input
-                    type="text"
-                    data-posthog-sensitive="true"
-                    placeholder="Paste your Gemini API key here..."
-                    className="w-full bg-black/50 border border-white/20 rounded-lg px-4 py-2.5 text-sm text-white placeholder-zinc-600 focus:outline-none focus:border-blue-500"
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && e.target.value.trim()) {
-                        setApiKey(e.target.value.trim());
-                      }
-                    }}
-                  />
-                </>
-              )}
-            </div>
-
-            {/* Zernio block */}
-            <div className={`rounded-lg p-4 space-y-2 border ${!zernioKey ? 'bg-violet-500/5 border-violet-500/30' : 'bg-white/5 border-white/10 opacity-70'}`}>
-              <p className="text-xs font-semibold text-zinc-200 flex items-center gap-2">
-                {zernioKey ? <Check size={12} className="text-green-400" /> : <AlertTriangle size={12} className="text-amber-400" />}
-                Zernio API Key <span className="text-zinc-500">— optional</span>{zernioKey && <span className="text-green-400">— set</span>}
-              </p>
-              {!zernioKey && (
-                <>
-                  <p className="text-xs text-zinc-400">
-                    Only needed to publish or schedule your clips to TikTok, Instagram Reels, YouTube Shorts and more from this app.
-                  </p>
-                  <ol className="text-xs text-zinc-400 space-y-1 list-decimal list-inside">
-                    <li>Register at <a href="https://zernio.com" target="_blank" rel="noopener noreferrer" className="text-violet-400 underline">zernio.com</a> and generate an API key</li>
-                    <li>Paste it below, then connect your social accounts in Settings</li>
-                  </ol>
-                  <input
-                    type="text"
-                    data-posthog-sensitive="true"
-                    placeholder="Paste your Zernio API key here..."
-                    className="w-full bg-black/50 border border-white/20 rounded-lg px-4 py-2.5 text-sm text-white placeholder-zinc-600 focus:outline-none focus:border-violet-500"
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && e.target.value.trim()) {
-                        setZernioKey(e.target.value.trim());
-                      }
-                    }}
-                  />
-                </>
-              )}
-            </div>
+            {aiProvider.id === 'gemini' ? (
+              <>
+                <h2 className="text-lg font-bold text-white">Gemini API Key Required</h2>
+                <p className="text-sm text-zinc-400">
+                  OpenOpusClips needs a <strong className="text-zinc-200">Gemini</strong> API key to generate clips. You can also pick another AI provider in Settings.
+                </p>
+                <ol className="text-xs text-zinc-400 space-y-1 list-decimal list-inside">
+                  <li>Go to <a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noopener noreferrer" className="text-blue-400 underline">aistudio.google.com/app/apikey</a></li>
+                  <li>Sign in with your Google account</li>
+                  <li>Click "Create API Key"</li>
+                  <li>Copy the key, paste it below and press Enter</li>
+                </ol>
+                <input
+                  type="text"
+                  data-posthog-sensitive="true"
+                  placeholder="Paste your Gemini API key here..."
+                  className="w-full bg-black/50 border border-white/20 rounded-lg px-4 py-2.5 text-sm text-white placeholder-zinc-600 focus:outline-none focus:border-blue-500"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && e.target.value.trim()) {
+                      setApiKey(e.target.value.trim());
+                      setShowKeyModal(false);
+                    }
+                  }}
+                />
+              </>
+            ) : (
+              <>
+                <h2 className="text-lg font-bold text-white">{aiProvider.label} is not set up</h2>
+                <p className="text-sm text-zinc-400">
+                  {aiProvider.id === 'chatgpt'
+                    ? 'Sign in with ChatGPT in Settings to generate clips, or pick another AI provider there.'
+                    : `Add your ${aiProvider.label} API key in Settings to generate clips, or pick another AI provider there.`}
+                </p>
+              </>
+            )}
 
             <div className="flex gap-3">
               <button

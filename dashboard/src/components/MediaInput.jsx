@@ -7,6 +7,7 @@ import { saveDefaultCaptionStyle, loadDefaultCaptionStyle } from './editor/useEd
 import CaptionPreview from './editor/CaptionPreview';
 import { DEFAULT_ENGINE, transcriptionValue, parseTranscriptionValue } from '../lib/transcriptionModels';
 import TranscriptionPicker from './TranscriptionPicker';
+import { fmtTime } from './translate/subtitleRules';
 import { TARGET_LANGUAGES } from '../lib/translateLanguages';
 
 // Opus-style clip-length buckets. `auto` sends nothing → backend keeps its
@@ -85,15 +86,6 @@ const TOOL_META = {
         cta: 'Open in editor',
     },
 };
-
-function fmtTime(s) {
-    if (!Number.isFinite(s)) return '0:00';
-    const sec = Math.max(0, Math.round(s));
-    const h = Math.floor(sec / 3600);
-    const m = Math.floor((sec % 3600) / 60);
-    const ss = String(sec % 60).padStart(2, '0');
-    return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
-}
 
 export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = false, tool = null, onExitTool }) {
     const inTool = tool === 'captions' || tool === 'editor';
@@ -436,8 +428,8 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
                             {singleFile && duration ? (
                                 <div className="space-y-3">
                                     <div className="flex items-center justify-between text-xs text-zinc-300 tabular-nums">
-                                        <span>Trim: {fmtTime(trimStart)}</span>
-                                        <span>{fmtTime(trimEnd)}</span>
+                                        <span>Trim: {fmtTime(trimStart, false)}</span>
+                                        <span>{fmtTime(trimEnd, false)}</span>
                                     </div>
                                     <label className="block">
                                         <span className="block text-[11px] text-zinc-500 mb-1">Start</span>
