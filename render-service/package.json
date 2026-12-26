@@ -8,7 +8,7 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "prebundle": "tsx scripts/prebundle.ts",
-    "test": "tsx --test scripts/slicing.test.ts scripts/bundle-key.test.ts"
+    "test": "tsx --test scripts/slicing.test.ts scripts/bundle-key.test.ts scripts/fast-export.test.ts"
   },
   "dependencies": {
     "@remotion/renderer": "4.0.550",
