@@ -403,8 +403,10 @@ if [[ "${CROSS_BUILD}" -eq 0 ]]; then
   # stale one, which a presence-only check would happily stage).
   info "ensuring chrome-headless-shell via remotion/ CLI ..."
   ( cd "${REPO_ROOT}/remotion" && npx --yes remotion browser ensure )
-  SHELL_SRC="${REPO_ROOT}/remotion/node_modules/.remotion/chrome-headless-shell/${CHROME_ARCH}"
-  SHELL_BIN="$(find "${SHELL_SRC}" -name chrome-headless-shell -type f 2>/dev/null | head -1)"
+  # Remotion's folder is the version plus, on some platforms, its own suffix.
+  SHELL_VERSION="$(node -p "require('${REPO_ROOT}/remotion/node_modules/@remotion/renderer/dist/browser/BrowserFetcher.js').getExpectedVersion({version: null, chromeMode: 'headless-shell', platform: '${CHROME_ARCH}'})")"
+  SHELL_SRC="${REPO_ROOT}/remotion/node_modules/.remotion/chrome-headless-shell/${SHELL_VERSION}/${CHROME_ARCH}"
+  SHELL_BIN="$(find "${SHELL_SRC}" -name chrome-headless-shell -type f 2>/dev/null | head -1 || true)"
   [[ -n "${SHELL_BIN}" ]] || die "chrome-headless-shell binary not found under ${SHELL_SRC}"
   rm -rf "${STAGE}/chrome-headless-shell"
   cp -R "${SHELL_SRC}" "${STAGE}/chrome-headless-shell"
