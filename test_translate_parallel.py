@@ -72,7 +72,7 @@ def test_three_at_a_time_and_results_stay_on_their_clip(monkeypatch, capsys):
     provider, data, code = _run(monkeypatch, lambda clip, n: time.sleep(0.03 * (3 - clip % 3)))
     assert code is None and _texts(data) == _expected(12)
     assert provider.peak == 3 and provider.clients <= 3 and len(provider.calls) == 12
-    assert data["translate_clips"] == {"target_language": "English", "source_language": "ar"}
+    assert data["translate_clips"] == {"target_language": "English", "source_language": "ar", "notes": ""}
     out = capsys.readouterr().out
     done = [line for line in out.splitlines() if "✅" in line]
     assert [int(line.split()[2].rstrip(":")) for line in done] == list(range(1, 13))

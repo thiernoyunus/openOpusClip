@@ -1,5 +1,5 @@
 import type { CropRect, ShortVideoProps } from "./types";
-import { placedRanges, outputDurationFrames } from "./edl.ts";
+import { placedClips, outputDurationFrames } from "./edl.ts";
 import {
   centerCrop,
   cropForFace,
@@ -66,16 +66,16 @@ export const footagePlan = (props: ShortVideoProps): FootagePlan => {
     framing.sourceVolume ?? (framing.music ? framing.music.originalVolume : 1);
   const tracks = new Map((faceTracks ?? []).map((t) => [t.id, t]));
 
-  for (const range of placedRanges(framing, fps)) {
+  for (const range of placedClips(framing, fps)) {
     const clip = range.clip;
     const srcFrame = (f: number) =>
       Math.min(
-        range.startFrame + Math.round(f * (source.fps / fps)),
-        range.endFrame - 1
+        range.sourceStart + Math.round(f * (source.fps / fps)),
+        range.sourceEnd - 1
       );
     const out: PlanClip = {
       frames: range.outDuration,
-      trimBefore: Math.round((range.startFrame / source.fps) * fps),
+      trimBefore: Math.round((range.sourceStart / source.fps) * fps),
       background: null,
       panels: [],
     };
@@ -131,8 +131,8 @@ export const footagePlan = (props: ShortVideoProps): FootagePlan => {
         const center = () => centerCrop(aspect, source.width, source.height);
         if (single) return interpolateCrop(clip.cameraKeyframes, frame) ?? center();
         const face = smoothedFaceRect(track, frame, {
-          from: range.startFrame,
-          to: range.endFrame,
+          from: range.sourceStart,
+          to: range.sourceEnd,
         });
         return face ? cropForFace(face, aspect, source.width, source.height) : center();
       };

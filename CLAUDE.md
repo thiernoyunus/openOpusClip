@@ -2,8 +2,6 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-(The "explain things in plain language, no jargon" rule now lives in the global `~/.claude/CLAUDE.md` so it applies to every project, not just this one.)
-
 ## Git Workflow (follow every session)
 
 Keep branches short-lived and merge fast — long-lived branches drift from `main` and cause painful divergence later.
@@ -28,7 +26,7 @@ Half of all command time in this repo's past sessions was spent in `sleep` loops
 
 ## Project Overview
 
-OpenShorts is an AI-powered vertical video generator that transforms long YouTube videos or local uploads into viral-ready short clips (9:16 format) for TikTok, Instagram Reels, and YouTube Shorts. Uses Google Gemini 2.0 Flash for viral moment detection and title generation.
+OpenShorts is an AI-powered vertical video generator that transforms long YouTube videos or local uploads into viral-ready short clips (9:16 format) for TikTok, Instagram Reels, and YouTube Shorts. Uses an AI model (default `gemini-3.6-flash`, set in `gemini_models.py`) for viral moment detection and title generation. Past decisions and dropped approaches: `docs/decisions.md`.
 
 ## Development Commands
 
@@ -50,7 +48,7 @@ cd dashboard
 npm install
 npm run dev       # Dev server with HMR (port 5173)
 npm run build     # Production build
-npm run lint      # ESLint (strict, --max-warnings 0)
+npm run lint      # ESLint
 ```
 
 ### Backend Only
@@ -74,8 +72,7 @@ scripts/check.sh python lint   # only the checks whose name contains one of thes
 4. **AI Analysis** - Gemini identifies 3-15 viral moments (15-60 sec each)
 5. **FFmpeg Extraction** - Precise clip cutting
 6. **AI Cropping** - Vertical reframing with subject tracking
-7. **S3 Backup** - Silent background upload
-8. **Social Distribution** - Zernio API (publish, schedule, calendar, analytics)
+7. **Social Distribution** - Zernio API (publish, schedule, calendar, analytics)
 
 ### Key Files
 | File | Purpose |
@@ -86,7 +83,6 @@ scripts/check.sh python lint   # only the checks whose name contains one of thes
 | `llm.py` | Picks the AI provider for text prompts (Gemini native; ChatGPT plan via sign-in; OpenRouter, Claude, OpenAI, DeepSeek, xAI, MiMo, custom OpenAI-compatible) and lists each provider's live models |
 | `chatgpt_auth.py` | Sign in with ChatGPT (OpenAI's official flow for local open-source apps): loopback login on 127.0.0.1:1455, tokens in `~/.openopusclip/chatgpt-auth.json` (0600, override with `CHATGPT_AUTH_FILE`), locked refresh |
 | `translate.py` | Translate section: cuts the transcript into TV-style subtitle events (Netflix/BBC rules: 2 lines x 42 chars, 20 cps, 5/6-7 s, 2-frame gaps), translates them with the chosen AI provider, writes `subtitles.json`, exports SRT/VTT and burns subtitles in with ffmpeg. Also used by the clip generator's "Translate captions" option (`main.py --translate-clips`): moments are found on the original speech, then each clip's speech is translated and written into its framing.json as subtitle-style captions (words carry a `cue` number so a subtitle stays together; `subtitle` caption template) |
-| `s3_uploader.py` | AWS S3 upload with caching |
 | `dashboard/src/App.jsx` | Main React component with state management |
 
 ### Dual-Mode Video Reframing
@@ -114,14 +110,14 @@ scripts/check.sh python lint   # only the checks whose name contains one of thes
 | GET | `/api/social/analytics` | Per-post/per-account stats (Zernio) |
 
 ### Concurrency Model
-Async job queue with semaphore-based concurrency control. Configure via `MAX_CONCURRENT_JOBS` env var (default: 5). Jobs auto-cleanup after 1 hour.
+Async job queue with semaphore-based concurrency control. Configure via `MAX_CONCURRENT_JOBS` env var (default: 1). Finished projects are kept until deleted, unless `JOB_RETENTION_SECONDS` is set.
 
 ## Environment Variables
 
 **Server-side (.env):**
-- `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_S3_BUCKET` - For S3 backup
-- `MAX_CONCURRENT_JOBS` - Concurrent processing limit (default: 5)
+- `MAX_CONCURRENT_JOBS` - Concurrent processing limit (default: 1)
 - `VITE_API_URL` - Production API URL override
+- `ALLOWED_ORIGINS` - Address(es) of a dashboard hosted apart from the backend (needed with `VITE_API_URL`; other websites are refused)
 
 **Client-side (localStorage, encrypted):**
 - `GEMINI_API_KEY` - Google Gemini API key (default AI provider)
@@ -132,6 +128,6 @@ Async job queue with semaphore-based concurrency control. Configure via `MAX_CON
 
 ## Tech Stack
 - **Backend:** Python 3.11, FastAPI, google-genai, faster-whisper, ultralytics (YOLOv8), mediapipe, opencv-python, yt-dlp, FFmpeg, httpx
-- **Frontend:** React 18, Vite 4, Tailwind CSS 3.4
+- **Frontend:** React 18, Vite 8, Tailwind CSS 3.4
 - **External APIs:** Google Gemini, Zernio
-- **Infrastructure:** Docker + Docker Compose, AWS S3
+- **Infrastructure:** Docker + Docker Compose

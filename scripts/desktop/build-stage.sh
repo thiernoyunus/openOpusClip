@@ -63,11 +63,13 @@ if [[ "${TARGET_ARCH}" == "arm64" ]]; then
   PY_ARCH="aarch64"        # python-build-standalone triple
   FF_ARCH="arm64"          # ffmpeg.martin-riedl.de path segment
   CHROME_ARCH="mac-arm64"  # remotion browser cache dir
+  MACHO_ARCH="arm64"       # as printed by `file`
   STAGE_SUFFIX=""
 else
   PY_ARCH="x86_64"
   FF_ARCH="amd64"
   CHROME_ARCH="mac-x64"
+  MACHO_ARCH="x86_64"
   STAGE_SUFFIX="-x64"
 fi
 
@@ -86,41 +88,6 @@ if [[ "${TARGET_ARCH}" == "x64" && "$(uname -m)" == "arm64" ]]; then
     || { echo "ERROR: cross-building x64 needs Rosetta 2. Install it with: softwareupdate --install-rosetta" >&2; exit 1; }
   EMULATE=(arch -x86_64)
   CROSS_BUILD=1
-
-  # Some pure-Python deps have no macOS Intel wheel anymore and are built from
-  # source instead (notably `cryptography`, a transitive google-genai dep whose
-  # macOS wheels are arm64-only from 46.0.4 on). Those builds need a Rust
-  # toolchain that can target x86_64 — Homebrew's `rust` only ships the host
-  # standard library, so prefer a rustup toolchain when one is present.
-  # Put a toolchain that CAN target x86_64 ahead of anything else on PATH.
-  # `~/.cargo/bin` is only populated by rustup's own installer, so also look
-  # directly inside the rustup toolchain dir (brew's rustup doesn't create the
-  # shims). Homebrew's `rust` must not win here: cargo shells out to whichever
-  # rustc it finds first, and brew's ships only the host standard library.
-  export RUSTUP_HOME="${RUSTUP_HOME:-${HOME}/.rustup}"
-  export CARGO_HOME="${CARGO_HOME:-${HOME}/.cargo}"
-  for _rust_bin in \
-    "${CARGO_HOME}/bin" \
-    "${RUSTUP_HOME}"/toolchains/stable-*/bin
-  do
-    if [[ -x "${_rust_bin}/rustc" ]] \
-       && "${_rust_bin}/rustc" --print target-libdir --target x86_64-apple-darwin >/dev/null 2>&1; then
-      export PATH="${_rust_bin}:${PATH}"
-      # log helpers aren't defined yet at this point in the script.
-      printf '    rust toolchain for x86_64: %s\n' "${_rust_bin}"
-      break
-    fi
-  done
-
-  # Not fatal: the x64 pip install runs with --only-binary=:all: plus a
-  # constraints file precisely so nothing has to be compiled. This is only a
-  # heads-up for the day a new dep has no Intel wheel.
-  if ! rustc --print target-libdir --target x86_64-apple-darwin >/dev/null 2>&1; then
-    printf '    NOTE: no rustc here can target x86_64-apple-darwin. Fine while every\n'
-    printf '          Intel dep ships a wheel; if one ever needs compiling, run:\n'
-    printf '            brew install rustup && rustup toolchain install stable --profile minimal\n'
-    printf '            rustup target add x86_64-apple-darwin\n'
-  fi
 fi
 
 # Repo root = two levels up from this script (scripts/desktop/).
@@ -173,17 +140,12 @@ log "Staging into: ${STAGE}"
 log "a. Building dashboard (Vite)"
 cd "${REPO_ROOT}/dashboard"
 [[ -d node_modules ]] || { info "installing dashboard deps..."; npm install; }
-# The dashboard bundles remotion source through the @remotion-src alias in
-# dashboard/vite.config.js, so remotion's own deps must be installed BEFORE the
-# Vite build, not later in step b. Without this a fresh clone fails with
-# "Rollup failed to resolve import @remotion/lottie"; a machine that happened to
-# have remotion/node_modules from earlier work built fine and hid the bug.
+# Needed by the bundle in step b and the pinned Chrome version in step g.
 [[ -d "${REPO_ROOT}/remotion/node_modules" ]] || { info "installing remotion deps..."; (cd "${REPO_ROOT}/remotion" && npm install); }
 # The desktop app always talks to the backend it starts itself on
 # 127.0.0.1:8000 — force a relative API base so a VITE_API_URL left over in
 # the shell or dashboard/.env can't get baked into the packaged dashboard.
 VITE_API_URL= npm run build
-rm -rf "${STAGE}/dashboard"
 
 # --- b. Renderer code + prebuilt Remotion bundle -----------------------------
 log "b. Building renderer (tsc) + prebuilding Remotion bundle"
@@ -222,19 +184,16 @@ rm -rf "${STAGE}/render-service/node_modules"
 # npm resolves optional native addons for the host when --cpu is unsupported by
 # the local npm, so verify we actually got the target's compositor and not the
 # host's. A wrong-arch compositor fails only at render time on the user's Mac.
-if [[ -d "${STAGE}/render-service/node_modules/@remotion/compositor-darwin-${TARGET_ARCH}" ]]; then
-  _comp_bin="$(find "${STAGE}/render-service/node_modules/@remotion/compositor-darwin-${TARGET_ARCH}" -type f -name 'compositor*' -perm -u+x -print -quit 2>/dev/null)"
-  if [[ -n "${_comp_bin}" ]]; then
-    _want_macho="x86_64"; [[ "${TARGET_ARCH}" == "arm64" ]] && _want_macho="arm64"
-    file "${_comp_bin}" | grep -q "${_want_macho}" \
-      || die "staged compositor is not ${_want_macho}: $(file "${_comp_bin}")"
-    info "compositor binary verified: ${_want_macho}"
-  fi
+[[ -d "${STAGE}/render-service/node_modules/@remotion/compositor-darwin-${TARGET_ARCH}" ]] || die "stage missing @remotion/compositor-darwin-${TARGET_ARCH}"
+_comp_bin="$(find "${STAGE}/render-service/node_modules/@remotion/compositor-darwin-${TARGET_ARCH}" -type f -name 'compositor*' -perm -u+x -print -quit 2>/dev/null)"
+if [[ -n "${_comp_bin}" ]]; then
+  file "${_comp_bin}" | grep -q "${MACHO_ARCH}" \
+    || die "staged compositor is not ${MACHO_ARCH}: $(file "${_comp_bin}")"
+  info "compositor binary verified: ${MACHO_ARCH}"
 fi
 
 # Assert the expected shape.
 [[ -d "${STAGE}/render-service/node_modules/@remotion/renderer" ]] || die "stage missing @remotion/renderer"
-[[ -d "${STAGE}/render-service/node_modules/@remotion/compositor-darwin-${TARGET_ARCH}" ]] || die "stage missing @remotion/compositor-darwin-${TARGET_ARCH}"
 [[ -d "${STAGE}/render-service/node_modules/express" ]] || die "stage missing express"
 [[ ! -d "${STAGE}/render-service/node_modules/@remotion/bundler" ]] || die "stage UNEXPECTEDLY contains @remotion/bundler"
 # Content check, not existence: npm 10 pre-creates EMPTY scope dirs for
@@ -254,7 +213,7 @@ if [[ ! -f "${PY_CACHED}" ]]; then
 fi
 verify_sha256 "${PY_CACHED}" "${PY_SHA256}"
 
-if [[ ! -x "${STAGE}/python/bin/python3" || -d "${STAGE}/python/lib/python3.11/site-packages/mcp" ]]; then
+if [[ ! -x "${STAGE}/python/bin/python3" ]]; then
   info "extracting Python ..."
   rm -rf "${STAGE}/python"
   # Tarball extracts to a top-level "python/" dir.
@@ -265,9 +224,8 @@ PYBIN="${STAGE}/python/bin/python3"
 # The staged interpreter is built for TARGET_ARCH, so on a cross build every
 # invocation of it has to go through Rosetta (EMULATE is empty for native builds).
 info "python: $("${EMULATE[@]}" "${PYBIN}" --version)"
-_py_macho="x86_64"; [[ "${TARGET_ARCH}" == "arm64" ]] && _py_macho="arm64"
-file "${STAGE}/python/bin/python3.11" 2>/dev/null | grep -q "${_py_macho}" \
-  || die "staged python is not ${_py_macho}: $(file "${STAGE}/python/bin/python3.11" 2>/dev/null)"
+file "${STAGE}/python/bin/python3.11" 2>/dev/null | grep -q "${MACHO_ARCH}" \
+  || die "staged python is not ${MACHO_ARCH}: $(file "${STAGE}/python/bin/python3.11" 2>/dev/null)"
 
 info "pip install -r requirements-runtime.txt (all Python runtime dependencies; may be slow) ..."
 "${EMULATE[@]}" "${PYBIN}" -m pip install --upgrade pip >/dev/null
@@ -280,6 +238,19 @@ if [[ "${TARGET_ARCH}" == "x64" ]]; then
   info "using macOS x64 pip constraints (see scripts/desktop/constraints-macos-x64.txt)"
 fi
 "${EMULATE[@]}" "${PYBIN}" -m pip install "${PIP_ARGS[@]}"
+
+# On Intel, torch and ctranslate2 (Whisper) each bring their own copy of Intel's
+# threading library, which ends the whole process as soon as a job uses both.
+# Point every copy at ctranslate2's, the newest one.
+if [[ "${TARGET_ARCH}" == "x64" ]]; then
+  SITE="$(dirname "$(find "${STAGE}/python/lib" -maxdepth 3 -name ctranslate2 -type d | head -1)")"
+  for lib in torch/lib functorch/.dylibs; do
+    [[ -f "${SITE}/${lib}/libiomp5.dylib" ]] && ln -sfn ../../ctranslate2/.dylibs/libiomp5.dylib "${SITE}/${lib}/libiomp5.dylib"
+  done
+  [[ "$(find "${SITE}" -name libiomp5.dylib -type f | wc -l)" -eq 1 ]] \
+    || die "expected one shared libiomp5.dylib: $(find "${SITE}" -name libiomp5.dylib)"
+  info "torch and ctranslate2 share one libiomp5.dylib"
+fi
 
 # Keep the complete pip-resolved runtime. These packages are not optional from
 # the installer's point of view: faster-whisper, mediapipe, ultralytics and
@@ -306,22 +277,13 @@ info "smoke-testing backend imports and native runtime paths ..."
 # The live MediaPipe inference runs only on a native build: it initialises a
 # GPU context, which Rosetta cannot reach. On a cross build we still import
 # everything and exercise the ONNX-backed VAD model, which is safe under Rosetta.
-if [[ "${CROSS_BUILD}" -eq 0 ]]; then
-  _SMOKE_SKIP_INFERENCE=0
-else
-  _SMOKE_SKIP_INFERENCE=1
-  note_mp="mediapipe: imported but not run (cross build under Rosetta)"
+SMOKE=("${SCRIPT_DIR}/smoke-python-runtime.py")
+if [[ "${CROSS_BUILD}" -eq 1 ]]; then
+  SMOKE+=(--skip-mediapipe-inference)
+  info "mediapipe: imported but not run (cross build under Rosetta)"
 fi
-if [[ "${_SMOKE_SKIP_INFERENCE}" -eq 1 ]]; then
-  PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
-    "${EMULATE[@]}" "${PYBIN}" "${SCRIPT_DIR}/smoke-python-runtime.py" \
-    --skip-mediapipe-inference || die "python runtime smoke test failed"
-else
-  PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
-    "${EMULATE[@]}" "${PYBIN}" "${SCRIPT_DIR}/smoke-python-runtime.py" \
-    || die "python runtime smoke test failed"
-fi
-[[ -n "${note_mp:-}" ]] && info "${note_mp}"
+PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
+  "${EMULATE[@]}" "${PYBIN}" "${SMOKE[@]}" || die "python runtime smoke test failed"
 
 # --- e. Backend source -------------------------------------------------------
 log "e. Staging backend Python source"
@@ -332,7 +294,7 @@ rm -rf "${BACKEND}"
 mkdir -p "${BACKEND}"
 # Exact set of local modules the app imports (grep-verified in app.py/main.py/etc.).
 for f in app.py main.py editor.py gemini_models.py llm.py chatgpt_auth.py translate.py \
-         transcription.py transcription_worker.py word_align.py s3_uploader.py ffmpeg_utils.py requirements-runtime.txt; do
+         transcription.py transcription_worker.py word_align.py ffmpeg_utils.py requirements-runtime.txt; do
   cp "${REPO_ROOT}/${f}" "${BACKEND}/${f}"
 done
 # app.py mounts <module dir>/dashboard/dist as the SPA root.
@@ -348,8 +310,8 @@ mkdir -p "${STAGE}/bin"
 # build id, and an arch-blind key would serve the wrong binary from cache.
 FFMPEG_ZIP="${CACHE}/ffmpeg-${FF_ARCH}-${FFMPEG_VER}.zip"
 FFPROBE_ZIP="${CACHE}/ffprobe-${FF_ARCH}-${FFMPEG_VER}.zip"
-[[ -f "${FFMPEG_ZIP}" ]]  || curl -fsSL "${FFMPEG_URL}"  -o "${FFMPEG_ZIP}"
-[[ -f "${FFPROBE_ZIP}" ]] || curl -fsSL "${FFPROBE_URL}" -o "${FFPROBE_ZIP}"
+[[ -f "${FFMPEG_ZIP}" ]]  || { curl -fsSL "${FFMPEG_URL}"  -o "${FFMPEG_ZIP}.tmp";  mv "${FFMPEG_ZIP}.tmp"  "${FFMPEG_ZIP}"; }
+[[ -f "${FFPROBE_ZIP}" ]] || { curl -fsSL "${FFPROBE_URL}" -o "${FFPROBE_ZIP}.tmp"; mv "${FFPROBE_ZIP}.tmp" "${FFPROBE_ZIP}"; }
 verify_sha256 "${FFMPEG_ZIP}"  "${FFMPEG_SHA256}"
 verify_sha256 "${FFPROBE_ZIP}" "${FFPROBE_SHA256}"
 ( cd "${STAGE}/bin" && unzip -o -q "${FFMPEG_ZIP}" && unzip -o -q "${FFPROBE_ZIP}" )
@@ -358,9 +320,8 @@ chmod +x "${STAGE}/bin/ffmpeg" "${STAGE}/bin/ffprobe"
 # Confirm the staged binaries are actually the target arch before trusting the
 # functional checks below (a wrong-arch ffmpeg would still "work" under Rosetta
 # here while failing to launch natively on the user's Intel Mac).
-_ff_macho="x86_64"; [[ "${TARGET_ARCH}" == "arm64" ]] && _ff_macho="arm64"
-file "${STAGE}/bin/ffmpeg"  | grep -q "${_ff_macho}" || die "staged ffmpeg is not ${_ff_macho}: $(file "${STAGE}/bin/ffmpeg")"
-file "${STAGE}/bin/ffprobe" | grep -q "${_ff_macho}" || die "staged ffprobe is not ${_ff_macho}: $(file "${STAGE}/bin/ffprobe")"
+file "${STAGE}/bin/ffmpeg"  | grep -q "${MACHO_ARCH}" || die "staged ffmpeg is not ${MACHO_ARCH}: $(file "${STAGE}/bin/ffmpeg")"
+file "${STAGE}/bin/ffprobe" | grep -q "${MACHO_ARCH}" || die "staged ffprobe is not ${MACHO_ARCH}: $(file "${STAGE}/bin/ffprobe")"
 
 # Verify: runnable, libx264 present, both encoders work, no Homebrew deps.
 "${EMULATE[@]}" "${STAGE}/bin/ffmpeg" -version >/dev/null || die "staged ffmpeg not runnable"
@@ -403,8 +364,10 @@ if [[ "${CROSS_BUILD}" -eq 0 ]]; then
   # stale one, which a presence-only check would happily stage).
   info "ensuring chrome-headless-shell via remotion/ CLI ..."
   ( cd "${REPO_ROOT}/remotion" && npx --yes remotion browser ensure )
-  SHELL_SRC="${REPO_ROOT}/remotion/node_modules/.remotion/chrome-headless-shell/${CHROME_ARCH}"
-  SHELL_BIN="$(find "${SHELL_SRC}" -name chrome-headless-shell -type f 2>/dev/null | head -1)"
+  # Remotion's folder is the version plus, on some platforms, its own suffix.
+  SHELL_VERSION="$(node -p "require('${REPO_ROOT}/remotion/node_modules/@remotion/renderer/dist/browser/BrowserFetcher.js').getExpectedVersion({version: null, chromeMode: 'headless-shell', platform: '${CHROME_ARCH}'})")"
+  SHELL_SRC="${REPO_ROOT}/remotion/node_modules/.remotion/chrome-headless-shell/${SHELL_VERSION}/${CHROME_ARCH}"
+  SHELL_BIN="$(find "${SHELL_SRC}" -name chrome-headless-shell -type f 2>/dev/null | head -1 || true)"
   [[ -n "${SHELL_BIN}" ]] || die "chrome-headless-shell binary not found under ${SHELL_SRC}"
   rm -rf "${STAGE}/chrome-headless-shell"
   cp -R "${SHELL_SRC}" "${STAGE}/chrome-headless-shell"
@@ -427,9 +390,8 @@ fi
 STAGED_SHELL_BIN="$(find "${STAGE}/chrome-headless-shell" -name chrome-headless-shell -type f | head -1)"
 [[ -n "${STAGED_SHELL_BIN}" ]] || die "staged chrome-headless-shell binary not found"
 chmod +x "${STAGED_SHELL_BIN}"
-_cr_macho="x86_64"; [[ "${TARGET_ARCH}" == "arm64" ]] && _cr_macho="arm64"
-file "${STAGED_SHELL_BIN}" | grep -q "${_cr_macho}" \
-  || die "staged chrome-headless-shell is not ${_cr_macho}: $(file "${STAGED_SHELL_BIN}")"
+file "${STAGED_SHELL_BIN}" | grep -q "${MACHO_ARCH}" \
+  || die "staged chrome-headless-shell is not ${MACHO_ARCH}: $(file "${STAGED_SHELL_BIN}")"
 info "chrome-headless-shell -> ${STAGED_SHELL_BIN}"
 
 # --- h. Size report ----------------------------------------------------------

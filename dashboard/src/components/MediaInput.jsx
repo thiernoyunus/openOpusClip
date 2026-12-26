@@ -1,12 +1,15 @@
 import { useState, useEffect, useRef } from 'react';
-import { Youtube, Upload, FileVideo, X, Scissors, Captions, ChevronLeft, ChevronRight, Ban, Languages } from 'lucide-react';
-import { getApiUrl } from '../config';
+import { X, Scissors, Captions, ChevronLeft, ChevronRight, Ban, Languages } from 'lucide-react';
 import { CAPTION_TEMPLATES } from '@remotion-src/lib/captionTemplates';
 import { useTourActive } from '../lib/useTourActive.js';
 import { saveDefaultCaptionStyle, loadDefaultCaptionStyle } from './editor/useEditorState';
 import CaptionPreview from './editor/CaptionPreview';
-import { DEFAULT_ENGINE, transcriptionValue, parseTranscriptionValue } from '../lib/transcriptionModels';
+import { ASPECT_RATIOS } from '../lib/aspectRatios';
+import { DEFAULT_ENGINE } from '../lib/transcriptionModels';
+import { useVideoSource } from '../lib/useVideoSource';
 import TranscriptionPicker from './TranscriptionPicker';
+import VideoSourcePicker from './VideoSourcePicker';
+import { fmtTime } from './translate/subtitleRules';
 import { TARGET_LANGUAGES } from '../lib/translateLanguages';
 
 // Opus-style clip-length buckets. `auto` sends nothing → backend keeps its
@@ -63,13 +66,6 @@ function ClipTab({ active, onClick, icon: Icon, label, ...rest }) {
     );
 }
 
-const ASPECT_RATIOS = [
-    { value: '9:16', label: '9:16 · Reels / Shorts / TikTok' },
-    { value: '1:1', label: '1:1 · Square' },
-    { value: '4:5', label: '4:5 · Portrait' },
-    { value: '16:9', label: '16:9 · Landscape' },
-];
-
 // Quick-tool modes turn this card into a focused, single-purpose flow (no AI
 // clipping). Copy is plain-language on purpose — the product's user is not an
 // engineer.
@@ -86,26 +82,13 @@ const TOOL_META = {
     },
 };
 
-function fmtTime(s) {
-    if (!Number.isFinite(s)) return '0:00';
-    const sec = Math.max(0, Math.round(s));
-    const h = Math.floor(sec / 3600);
-    const m = Math.floor((sec % 3600) / 60);
-    const ss = String(sec % 60).padStart(2, '0');
-    return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
-}
-
 export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = false, tool = null, onExitTool }) {
     const inTool = tool === 'captions' || tool === 'editor';
     const toolMeta = inTool ? TOOL_META[tool] : null;
-    const [youtubeUrlEnabled, setYoutubeUrlEnabled] = useState(true);
-    const [mode, setMode] = useState('url'); // 'url' | 'file'
-    const [url, setUrl] = useState('');
-    const [files, setFiles] = useState([]);
+    const video = useVideoSource();
+    const { mode, url, files, setFiles } = video;
     const [submitting, setSubmitting] = useState(false);
-    const [whisperModel, setWhisperModel] = useState('base');
-    // 'cohere-nano' (default) | 'cohere' | 'whisper' = built-in (free, local) | 'soniox' = cloud API
-    const [transcriptionEngine, setTranscriptionEngine] = useState(DEFAULT_ENGINE);
+    const [transcription, setTranscription] = useState({ engine: DEFAULT_ENGINE, whisperModel: 'base' });
 
     // Clip controls
     const [clipMode, setClipMode] = useState('ai'); // 'ai' | 'none'
@@ -135,18 +118,6 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
     // Reactive: re-render this component when a tour starts/stops so the
     // option controls mount for the first-run dashboard tour.
     const tourActive = useTourActive();
-
-    useEffect(() => {
-        fetch(getApiUrl('/api/config'))
-            .then((r) => r.ok ? r.json() : null)
-            .then((cfg) => {
-                if (cfg && cfg.youtubeUrlEnabled === false) {
-                    setYoutubeUrlEnabled(false);
-                    setMode('file');
-                }
-            })
-            .catch(() => {});
-    }, []);
 
     // Read duration of a single uploaded file so the trim slider has bounds.
     const singleFile = mode === 'file' && files.length === 1 ? files[0] : null;
@@ -188,7 +159,7 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
     // process. State is preserved when input is removed (we only hide the UI).
     // The tour opens the options before any link/file exists so newcomers can
     // see what the controls do without running a job first.
-    const hasInput = tourActive || (mode === 'url' ? url.trim().length > 0 : files.length > 0);
+    const hasInput = tourActive || !!video.source;
 
     // In the Captions tool a caption style is the whole point, so block submit
     // until one is chosen.
@@ -198,19 +169,10 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
         // Quick-tool modes always process the full video with no viral
         // detection — everything lands in the editor with one clip.
         if (inTool) {
-            return {
-                clipMode: 'none',
-                skipAnalysis: true,
-                aspectRatio,
-                captionTemplate: captionTemplate === 'none' ? null : captionTemplate,
-            };
+            return { skipAnalysis: true, aspectRatio };
         }
         const length = CLIP_LENGTHS.find((c) => c.value === clipLength) ?? CLIP_LENGTHS[0];
-        const settings = {
-            clipMode,
-            aspectRatio,
-            captionTemplate: captionTemplate === 'none' ? null : captionTemplate,
-        };
+        const settings = { aspectRatio };
         if (translateClips) {
             settings.translateClips = true;
             settings.targetLanguage = targetLanguage;
@@ -232,38 +194,31 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
 
     // Soniox is bring-your-own key: don't let a submission go out without one
     // (the backend would reject it and the files would already be cleared).
-    const sonioxBlocked = transcriptionEngine === 'soniox' && !hasSonioxKey;
+    const sonioxBlocked = transcription.engine === 'soniox' && !hasSonioxKey;
 
     const handleSubmit = async (e) => {
         e.preventDefault();
         if (sonioxBlocked || captionsBlocked || submitting) return;
-        const clip = buildClipSettings();
+        const job = {
+            acknowledged: true,
+            whisperModel: transcription.whisperModel,
+            transcriptionEngine: transcription.engine,
+            tool,
+            ...buildClipSettings(),
+        };
         if (mode === 'url' && url) {
-            onProcess({ type: 'url', payload: url, acknowledged: true, whisperModel, transcriptionEngine, tool, ...clip });
+            onProcess({ type: 'url', payload: url, ...job });
         } else if (mode === 'file' && files.length > 0) {
-            // Hold a submitting guard while we await: files stay in state until
-            // the job is accepted (so a failed submit keeps the selection), but
-            // the button is disabled so a double-click can't re-upload them.
+            // The button stays disabled while the files upload, so a double-click
+            // can't send them twice. Files that were not queued stay selected.
             setSubmitting(true);
             try {
-                const ok = await onProcess({ type: 'files', payload: files, acknowledged: true, whisperModel, transcriptionEngine, tool, ...clip });
-                if (ok !== false) setFiles([]);
+                const queued = await onProcess({ type: 'files', payload: files, ...job });
+                setFiles((current) => current.filter((f) => !queued.includes(f)));
             } finally {
                 setSubmitting(false);
             }
         }
-    };
-
-    const handleDrop = (e) => {
-        e.preventDefault();
-        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-            setFiles(Array.from(e.dataTransfer.files).filter((f) => f.type.startsWith('video/')));
-            setMode('file');
-        }
-    };
-
-    const removeFile = (fileToRemove) => {
-        setFiles((current) => current.filter((f) => f !== fileToRemove));
     };
 
     return (
@@ -284,100 +239,13 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
                     </button>
                 </div>
             )}
-            <div className="flex gap-5 mb-5 border-b border-edge pb-3 text-sm">
-                {youtubeUrlEnabled && (
-                    <button
-                        onClick={() => setMode('url')}
-                        className={`flex items-center gap-2 pb-2 transition-all ${mode === 'url'
-                            ? 'text-fg border-b-2 border-fg -mb-[14px]'
-                            : 'text-muted hover:text-fg'
-                            }`}
-                    >
-                        <Youtube size={17} />
-                        YouTube URL
-                    </button>
-                )}
-                <button
-                    onClick={() => setMode('file')}
-                    className={`flex items-center gap-2 pb-2 transition-all ${mode === 'file'
-                        ? 'text-fg border-b-2 border-fg -mb-[14px]'
-                        : 'text-muted hover:text-fg'
-                        }`}
-                >
-                    <Upload size={17} />
-                    Upload File
-                </button>
-            </div>
-
             <form onSubmit={handleSubmit}>
-                {mode === 'url' ? (
-                    <div className="space-y-4">
-                        <input
-                            type="url"
-                            value={url}
-                            onChange={(e) => setUrl(e.target.value)}
-                            placeholder="https://www.youtube.com/watch?v=..."
-                            className="input-field"
-                            required
-                        />
-                    </div>
-                ) : (
-                    <div
-                        className={`border-2 border-dashed rounded-xl p-8 text-center transition-all ${files.length > 0 ? 'border-primary/50 bg-primary/5' : 'border-zinc-700 hover:border-zinc-500 bg-white/5'
-                            }`}
-                        onDragOver={(e) => e.preventDefault()}
-                        onDrop={handleDrop}
-                    >
-                        {files.length > 0 ? (
-                            <div className="space-y-3 text-white">
-                                <div className="flex items-center justify-center gap-2 text-sm text-primary">
-                                    <FileVideo size={18} />
-                                    <span className="font-medium">{files.length} video{files.length === 1 ? '' : 's'} ready</span>
-                                </div>
-                                <div className="max-h-36 overflow-y-auto custom-scrollbar space-y-2">
-                                    {files.map((selectedFile) => (
-                                        <div key={`${selectedFile.name}-${selectedFile.size}-${selectedFile.lastModified}`} className="flex items-center gap-3 bg-black/30 border border-white/10 rounded-lg px-3 py-2 text-left">
-                                            <FileVideo size={16} className="text-primary shrink-0" />
-                                            <span className="ph-mask font-medium text-sm truncate flex-1">{selectedFile.name}</span>
-                                            <span className="text-xs text-zinc-500 shrink-0">{(selectedFile.size / 1024 / 1024).toFixed(1)} MB</span>
-                                            <button
-                                                type="button"
-                                                onClick={() => removeFile(selectedFile)}
-                                                className="p-1 hover:bg-white/10 rounded-full shrink-0"
-                                                aria-label="Remove selected video"
-                                            >
-                                                <X size={16} />
-                                            </button>
-                                        </div>
-                                    ))}
-                                </div>
-                                <label className="inline-flex cursor-pointer text-xs text-zinc-400 hover:text-white">
-                                    <input
-                                        type="file"
-                                        accept="video/*"
-                                        multiple
-                                        onChange={(e) => setFiles(Array.from(e.target.files || []))}
-                                        className="hidden"
-                                    />
-                                    Add different videos
-                                </label>
-                            </div>
-                        ) : (
-                            <label className="cursor-pointer block">
-                                <input
-                                    type="file"
-                                    accept="video/*"
-                                    multiple
-                                    onChange={(e) => setFiles(Array.from(e.target.files || []))}
-                                    className="hidden"
-                                />
-                                <Upload className="mx-auto mb-3 text-zinc-500" size={24} />
-                                <p className="text-zinc-400">Click to upload videos or drag and drop</p>
-                                <p className="text-xs text-zinc-600 mt-1">Select multiple MP4 or MOV files</p>
-                            </label>
-                        )}
-                    </div>
-                )}
+                <VideoSourcePicker
+                    video={video}
+                    multiple
+                    prompt="Click to upload videos or drag and drop"
+                    hint="Select multiple MP4 or MOV files"
+                />
 
                 {/* Options appear once there's a video to work with (state is
                     preserved when input is removed — we only hide the UI). */}
@@ -436,8 +304,8 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
                             {singleFile && duration ? (
                                 <div className="space-y-3">
                                     <div className="flex items-center justify-between text-xs text-zinc-300 tabular-nums">
-                                        <span>Trim: {fmtTime(trimStart)}</span>
-                                        <span>{fmtTime(trimEnd)}</span>
+                                        <span>Trim: {fmtTime(trimStart, false)}</span>
+                                        <span>{fmtTime(trimEnd, false)}</span>
                                     </div>
                                     <label className="block">
                                         <span className="block text-[11px] text-zinc-500 mb-1">Start</span>
@@ -564,19 +432,7 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
                     so the model picker stays visible in quick-tool modes too. */}
                 <div data-tour="transcription-engine" className="block mt-5">
                     <span className="block text-xs font-medium text-zinc-400 mb-2">Transcription</span>
-                    <TranscriptionPicker
-                        value={transcriptionValue(transcriptionEngine, whisperModel)}
-                        onChange={(v) => {
-                            const next = parseTranscriptionValue(v, whisperModel);
-                            setTranscriptionEngine(next.engine);
-                            setWhisperModel(next.whisperModel);
-                        }}
-                    />
-                    {transcriptionEngine === 'soniox' && !hasSonioxKey && (
-                        <span className="block text-[11px] text-amber-400/90 mt-2">
-                            Add your Soniox API key in Settings to use this engine.
-                        </span>
-                    )}
+                    <TranscriptionPicker {...transcription} hasSonioxKey={hasSonioxKey} onChange={setTranscription} />
                 </div>
 
                 </div>
@@ -585,20 +441,13 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
                 <button
                     type="submit"
                     data-tour="media-submit"
-                    disabled={sonioxBlocked || captionsBlocked || submitting || (mode === 'url' && !url) || (mode === 'file' && files.length === 0)}
+                    disabled={sonioxBlocked || captionsBlocked || submitting || !video.source}
                     className="w-full mt-4 py-3 rounded-lg bg-fg text-[#18181b] font-medium text-sm hover:bg-white active:scale-[0.99] transition-all disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-2"
                 >
-                    {isProcessing ? (
-                        <>
-                            Add to processing queue
-                        </>
-                    ) : inTool ? (
-                        <>{toolMeta.cta}</>
-                    ) : (
-                        <>
-                            {mode === 'file' && files.length > 1 ? `Generate clips for ${files.length} videos` : clipMode === 'none' ? 'Process video' : 'Generate clips'}
-                        </>
-                    )}
+                    {isProcessing ? 'Add to processing queue'
+                        : inTool ? toolMeta.cta
+                        : mode === 'file' && files.length > 1 ? `Generate clips for ${files.length} videos`
+                        : clipMode === 'none' ? 'Process video' : 'Generate clips'}
                 </button>
             </form>
         </div>

@@ -16,7 +16,9 @@ after(async () => { await browser?.close(); });
 
 const now = new Date();
 const monthStart = (offset) => new Date(now.getFullYear(), now.getMonth() + offset, 1);
-const monthKey = (offset) => monthStart(offset).toISOString().slice(0, 10);
+const utcDay = (d) => d.toISOString().slice(0, 10);
+// The calendar asks from the day before the month.
+const monthKey = (offset) => utcDay(new Date(now.getFullYear(), now.getMonth() + offset, 0));
 const post = (id, title, offset = 0, day = 15) => {
   const d = monthStart(offset);
   return { _id: id, title, status: 'scheduled', scheduledFor: new Date(d.getFullYear(), d.getMonth(), day, 12).toISOString(), platforms: [{ platform: 'tiktok' }] };
@@ -40,7 +42,7 @@ async function openCalendar() {
       const { fail } = state;
       const json = structuredClone(body); // the answer as it was when asked
       await sleep(state.delay(request.method(), key));
-      return route.fulfill(fail ? { status: 500, body: 'Zernio is down' } : { json }).catch(() => {});
+      return route.fulfill(fail ? { status: 500, json: { detail: 'Zernio is down' } } : { json }).catch(() => {});
     };
     if (url.pathname === '/api/social/accounts') return route.fulfill({ json: { accounts: [{ id: 'acc1', platform: 'tiktok', displayName: 'Account one' }] } });
     if (url.pathname === '/api/social/analytics') {
@@ -50,6 +52,7 @@ async function openCalendar() {
     if (url.pathname === '/api/social/posts') {
       state.gets += 1;
       const key = url.searchParams.get('dateFrom');
+      state.lastDateTo = url.searchParams.get('dateTo');
       return reply(key, { posts: state.posts[key] || [] });
     }
     if (url.pathname.startsWith('/api/social/posts/')) {
@@ -111,6 +114,13 @@ test('returning shows the last answer at once and still refreshes', async (t) =>
     assert.equal(await text(page, 'Refreshing…').count(), 0);
     const stored = await page.evaluate(() => JSON.stringify({ ...localStorage, ...sessionStorage }));
     assert.doesNotMatch(stored, /month post|1111/);
+  } finally { await context.close(); }
+});
+
+test('the last evening of the month is asked for in every timezone', async () => {
+  const { context, state } = await openCalendar();
+  try {
+    assert.ok(state.lastDateTo > utcDay(new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59)));
   } finally { await context.close(); }
 });
 

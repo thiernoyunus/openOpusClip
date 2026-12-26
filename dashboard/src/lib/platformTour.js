@@ -49,10 +49,9 @@ export const armNext = (from) => {
 export const startTourFromHome = () => {
   stopTour();
   setPhase('app');
-  // Clear the legacy trailer deep-link so the reload lands on the dashboard,
-  // where the dashboard tour's targets live. (Trailer targets don't exist on
-  // the trailer view, so starting the tour there would degrade it.)
-  if (window.location.hash === '#trailer') {
+  // A #trailer or #translate link would reload onto that tab, where the
+  // dashboard tour's targets don't exist.
+  if (window.location.hash) {
     history.replaceState(null, '', window.location.pathname + window.location.search);
   }
   window.location.reload();
