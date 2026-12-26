@@ -4,7 +4,6 @@ import { Video } from "@remotion/media";
 import type {
   CropRect,
   FramingConfig,
-  FramingSegment,
 } from "../lib/types";
 import { placedRanges, type PlacedRange } from "../lib/edl";
 
@@ -29,64 +28,16 @@ export {
   smoothedFaceRect,
   cropForFace,
   centerCrop,
+  panelsForLayout,
 } from "../lib/reframe";
+import type { PanelRect } from "../lib/reframe";
 import {
   interpolateCrop,
   smoothedFaceRect,
   cropForFace,
   centerCrop,
+  panelsForLayout,
 } from "../lib/reframe";
-
-interface PanelRect {
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-  /** Screen/gameplay capture panel: show the whole frame (contain), not a face crop. */
-  content?: boolean;
-}
-
-/** Panel grid per layout for a canvas of width x height px. */
-export const panelsForLayout = (
-  layout: FramingSegment["layout"],
-  width: number,
-  height: number
-): PanelRect[] => {
-  switch (layout) {
-    case "split":
-      return [
-        { left: 0, top: 0, width, height: height / 2 },
-        { left: 0, top: height / 2, width, height: height / 2 },
-      ];
-    case "three":
-      return [
-        { left: 0, top: 0, width, height: height / 3 },
-        { left: 0, top: height / 3, width, height: height / 3 },
-        { left: 0, top: (2 * height) / 3, width, height: height / 3 },
-      ];
-    case "four":
-      return [
-        { left: 0, top: 0, width: width / 2, height: height / 2 },
-        { left: width / 2, top: 0, width: width / 2, height: height / 2 },
-        { left: 0, top: height / 2, width: width / 2, height: height / 2 },
-        { left: width / 2, top: height / 2, width: width / 2, height: height / 2 },
-      ];
-    case "screenshare":
-      // screen capture on top 60%, speaker bottom 40%
-      return [
-        { left: 0, top: 0, width, height: height * 0.6, content: true },
-        { left: 0, top: height * 0.6, width, height: height * 0.4 },
-      ];
-    case "gameplay":
-      // speaker top 30%, gameplay bottom 70%
-      return [
-        { left: 0, top: 0, width, height: height * 0.3 },
-        { left: 0, top: height * 0.3, width, height: height * 0.7, content: true },
-      ];
-    default:
-      return [{ left: 0, top: 0, width, height }];
-  }
-};
 
 // --- rendering ---
 // Every <Video> sets `_experimentalInitiallyDrawCachedFrame` so a freshly
@@ -252,6 +203,8 @@ const FitFrame: React.FC<{
  * The framing renderer for one kept EDL range. Runs inside a <Sequence>, so
  * useCurrentFrame() is range-relative; source position = range start + offset.
  * All Videos get trimBefore so the media engine plays the right source region.
+ * lib/footagePlan.ts repeats these layout decisions for the fast export - keep
+ * the two in step.
  */
 const RangeContent: React.FC<{
   src: string;
