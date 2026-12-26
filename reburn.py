@@ -77,7 +77,8 @@ def _best_note(out_path, video, recipe, ass):
             with open(path, encoding="utf-8") as f:
                 note = json.load(f)
             export = os.path.join(os.path.dirname(path), note["export"][0])
-            if note["video"] != source or note["recipe"] != recipe or note["export"] != stamp(export):
+            if (note["video"] != source or note["recipe"] != recipe or note["export"] != stamp(export)
+                    or os.path.abspath(export) == os.path.abspath(out_path)):  # can't read and write one file
                 continue
             found = _changes(note["ass"], ass)
         except (OSError, ValueError, KeyError, IndexError, TypeError):
@@ -181,7 +182,7 @@ def reburn(video, out_path, recipe, ass, offset, encode, on_progress=None):
                     i += 1
                 p.stream = target
                 out.mux(p)
-        return True
+        return i == len(pts) and not swap
     finally:
         for piece in pieces:
             if os.path.exists(piece):

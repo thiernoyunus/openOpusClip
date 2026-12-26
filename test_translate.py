@@ -189,33 +189,43 @@ def test_second_export_redoes_only_what_changed():
             assert len(scores) == len(_packet_times(full)) and min(scores) > 0.97, min(scores)
 
 
-def test_second_export_starts_over_when_it_must():
-    def typo(d, cues):
-        cues[10]["text"] = "Corrected"
+def test_second_export_starts_over_when_it_must(monkeypatch):
+    runs = []
 
-    def broken_file(d, cues):
-        typo(d, cues)
-        with open(os.path.join(d, "one.mp4"), "ab") as f:
-            f.write(b"x")
+    def no_ffmpeg(args, *_):
+        runs.append("part" if "-frames:v" in args else "whole")
+        raise RuntimeError("stopped")
 
-    def deleted_file(d, cues):
-        typo(d, cues)
-        os.remove(os.path.join(d, "one.mp4"))
+    with tempfile.TemporaryDirectory() as d:
+        src, one = os.path.join(d, "in.mp4"), os.path.join(d, "one.mp4")
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=20", src], check=True)
+        cues = [{"start": i * 2 + 0.1, "end": i * 2 + 1.9, "source": "", "text": f"Subtitle {i}"} for i in range(10)]
+        tr.burn(src, cues, one)
+        typo = [*cues[:5], {**cues[5], "text": "Corrected"}, *cues[6:]]
+        monkeypatch.setattr(tr, "_run_ffmpeg", no_ffmpeg)
 
-    def another_video(d, cues):
-        typo(d, cues)
-        os.utime(os.path.join(d, "in.mp4"), (1, 1))
+        def tried(cues=typo, out="two.mp4", **options):
+            runs.clear()
+            with pytest.raises(RuntimeError, match="stopped"):
+                tr.burn(src, cues, os.path.join(d, out), **options)
+            return runs
 
-    def most_lines(d, cues):
-        for c in cues[:15]:
-            c["text"] += "!"
-
-    for edit, options in ((typo, {"style": "bbc"}), (typo, {"aspect": "1:1"}), (broken_file, {}),
-                          (deleted_file, {}), (another_video, {}), (most_lines, {})):
-        with tempfile.TemporaryDirectory() as d:
-            again, full, from_zero = _exports(d, edit, **options)
-            assert from_zero, (edit.__name__, options)
-            assert _packet_times(again) == _packet_times(full)
+        # One typo: redo a part, and the whole video when that part fails.
+        assert tried() == ["part", "whole"]
+        assert tried(style="bbc") == ["whole"]
+        assert tried(position="top") == ["whole"]
+        assert tried(aspect="1:1") == ["whole"]
+        assert tried(end=15) == ["whole"]
+        assert tried(out="one.mp4") == ["whole"]  # over the earlier export itself
+        assert tried([{**c, "text": c["text"] + "!"} for c in cues]) == ["whole"]
+        kept = os.stat(src)
+        os.utime(src, (1, 1))  # another video in its place
+        assert tried() == ["whole"]
+        os.utime(src, ns=(kept.st_atime_ns, kept.st_mtime_ns))
+        os.truncate(one, 1000)
+        assert tried() == ["whole"]
+        os.remove(one)
+        assert tried() == ["whole"]
 
 
 def test_third_export_builds_on_the_second():
