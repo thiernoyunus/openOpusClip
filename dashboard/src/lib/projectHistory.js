@@ -115,6 +115,14 @@ const DISK_FULL_RE = /^💾\s*((?:Not enough free disk space|OpenShorts ran out 
 // earlier stages must not count towards it.
 const MORE_CLIPS_LINE = 'Generating more clips...';
 
+// What the user should hear after a "Generate more clips" run: its last log
+// line (written by app.py _more_clips_summary), or null when every clip was
+// added and the new clips speak for themselves.
+export function moreClipsProblem(logs) {
+  const last = String((logs || []).at(-1) || '');
+  return !(logs || []).includes(MORE_CLIPS_LINE) || /^Added \d+ new clip\(s\)\.$/.test(last) ? null : last;
+}
+
 function scanLogs(allLogs) {
   const logs = (allLogs || []).slice((allLogs || []).lastIndexOf(MORE_CLIPS_LINE) + 1);
   const started = new Set();

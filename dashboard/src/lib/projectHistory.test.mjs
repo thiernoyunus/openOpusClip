@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
-import { deleteProject, fillProjectDetails, getProjects, phaseFromLogs, stagesFromLogs } from './projectHistory.js';
+import { deleteProject, fillProjectDetails, getProjects, moreClipsProblem, phaseFromLogs, stagesFromLogs } from './projectHistory.js';
 
 const key = 'openshorts_projects';
 const originalFetch = globalThis.fetch;
@@ -109,4 +109,12 @@ test('a trailer made from a link gets the video title and stays a trailer', asyn
     });
   }
   assert.deepEqual(getProjects().map((p) => p.title), ['Trailer · Real title', 'Real title']);
+});
+
+test('a generate-more run only speaks up when clips are missing', () => {
+  const run = (last) => moreClipsProblem(['Generating more clips...', last]);
+  assert.equal(run('Added 4 new clip(s).'), null);
+  assert.equal(moreClipsProblem(['Process finished successfully in 3.0s.']), null);
+  const partial = 'Added 3 new clip(s). 1 more could not be finished because the disk is full.';
+  assert.equal(run(partial), partial);
 });

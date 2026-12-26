@@ -1443,6 +1443,10 @@ async def delete_job(job_id: str):
     # run_job_wrapper looks it up in `jobs` and skips it once it is gone.
     # Blocking waits (up to ~10s worst case) go to a thread so the event loop
     # keeps serving other requests.
+    if job_id in jobs:
+        # A stopped "more clips" run must not save its finished clips into the
+        # folder while it is being removed.
+        jobs[job_id]["deleting"] = True
     cancelled = await asyncio.to_thread(kill_job_process, job_id)
     # `missing`: there was no folder to delete (e.g. it was deleted in Finder /
     # Explorer). The app then asks before dropping the card, since a missing
@@ -1564,47 +1568,51 @@ def _recover_aspect_ratio(output_dir: str, pattern: str = "*.framing.json") -> s
     return "9:16"
 
 
-def _merge_more_clips(job_id: str, output_dir: str, meta_path: str, scratch_dir: str) -> int:
-    """Append the clips produced in scratch_dir to a completed job's results.
+def _clip_finished(scratch_dir: str, stem: str, short: dict) -> bool:
+    """True when a "more clips" run completed this clip. main.py writes the
+    framing file last (a translated clip then gets its subtitles in it), so a
+    whole one means the clip's videos are whole too."""
+    if not all(os.path.isfile(os.path.join(scratch_dir, stem + suffix)) for suffix in (".mp4", "_source.mp4")):
+        return False
+    try:
+        with open(os.path.join(scratch_dir, stem + ".framing.json")) as f:
+            framing = json.load(f)
+    except (OSError, ValueError):
+        return False
+    return "subtitles" in framing or not (short.get("translation") or {}).get("cues")
 
-    All-or-nothing for the metadata: every scratch artifact is verified to
-    exist and moved into place BEFORE the metadata is rewritten (atomic
-    .tmp + os.replace). A partial failure can therefore never leave the
-    metadata pointing at missing files — it raises before touching it, and the
-    original clips stay intact and usable. Returns the number of clips added."""
+
+def _merge_more_clips(job_id: str, output_dir: str, meta_path: str, scratch_dir: str) -> tuple:
+    """Append the finished clips in scratch_dir to a completed job's results.
+    Returns (clips added, clips the run set out to make).
+
+    A clip that did not finish is left out and the ones after it move up, so
+    clip N of the metadata is always the file numbered N. The new files are in
+    place BEFORE the metadata is rewritten (atomically); if that fails they are
+    removed again, so the original clips stay as they were."""
     base_name = os.path.basename(meta_path).replace("_metadata.json", "")
 
     with open(meta_path) as f:
         data = json.load(f)
     existing = data.get("shorts", [])
-    E = len(existing)
 
     scratch_meta_path, scratch_data = _load_metadata(scratch_dir)
     if scratch_meta_path is None:
-        raise RuntimeError("more-clips run produced no metadata")
+        return 0, 0  # stopped before any moment was chosen
     scratch_base = os.path.basename(scratch_meta_path).replace("_metadata.json", "")
-    new_shorts = scratch_data.get("shorts", [])
-    if not new_shorts:
-        return 0
-
-    # 1. Plan every rename and verify sources exist FIRST (fail before touching
-    #    the live metadata if anything is missing). The final .mp4 is required;
-    #    source/framing are best-effort but a fresh run always writes all three.
+    planned = scratch_data.get("shorts", [])
+    new_shorts = []
     moves = []  # (src, dest)
-    for i in range(len(new_shorts)):
-        src_n, dest_n = i + 1, E + i + 1
+    for i, short in enumerate(planned):
+        stem = f"{scratch_base}_clip_{i + 1}"
+        if not _clip_finished(scratch_dir, stem, short):
+            continue
+        new_shorts.append(short)
+        dest_stem = f"{base_name}_clip_{len(existing) + len(new_shorts)}"
         for suffix in (".mp4", "_source.mp4", ".framing.json"):
-            src = os.path.join(scratch_dir, f"{scratch_base}_clip_{src_n}{suffix}")
-            dest = os.path.join(output_dir, f"{base_name}_clip_{dest_n}{suffix}")
-            if not os.path.exists(src):
-                if suffix == ".mp4":
-                    raise RuntimeError(f"missing new clip file: {os.path.basename(src)}")
-                continue
-            moves.append((src, dest))
-
-    # 2. Move all artifacts into place, then atomically rewrite the metadata.
-    for src, dest in moves:
-        shutil.move(src, dest)
+            moves.append((os.path.join(scratch_dir, stem + suffix), os.path.join(output_dir, dest_stem + suffix)))
+    if not new_shorts:
+        return 0, len(planned)
 
     data["shorts"] = existing + new_shorts
     # Sum token cost when both runs reported it in the expected shape.
@@ -1621,22 +1629,71 @@ def _merge_more_clips(job_id: str, output_dir: str, meta_path: str, scratch_dir:
                         ec[k] = ec.get(k, 0) + nc[k]
                     except TypeError:
                         pass
-    _write_json(meta_path, data, indent=2)
 
-    # 3. Rebuild the in-memory result from the full (merged) shorts list — robust
-    #    even if the job was resurrected from disk with a partial/empty one.
+    try:
+        for src, dest in moves:
+            shutil.move(src, dest)
+        # What is left is unfinished: on a full disk this makes room to save.
+        shutil.rmtree(scratch_dir, ignore_errors=True)
+        _write_json(meta_path, data, indent=2)
+    except Exception:
+        for _, dest in moves:
+            with suppress(OSError):
+                os.remove(dest)
+        raise
+
+    # Rebuild the in-memory result from the full (merged) shorts list — robust
+    # even if the job was resurrected from disk with a partial/empty one.
     job = jobs.get(job_id)
     if job is not None:
         job["result"] = _project_result(job_id, output_dir, meta_path, data)
 
-    return len(new_shorts)
+    return len(new_shorts), len(planned)
+
+
+# A "more clips" run that shows no progress for this long has hung. There is no
+# limit on the whole run: 10 long clips can take hours on a slow computer. The
+# longest silence of a healthy run is one AI request (llm.TIMEOUT, 10 minutes).
+MORE_CLIPS_STALL_SECONDS = 30 * 60
+
+
+def _more_clips_progress(job_id: str, scratch_dir: str):
+    """A value that changes for as long as the run is getting somewhere: new log
+    lines, or files that appear and grow. "still running" lines don't count,
+    main.py prints those for a hung ffmpeg too."""
+    logs = (jobs.get(job_id) or {}).get("logs") or []
+    lines = sum(1 for line in logs if " still running (" not in line)
+    sizes = []
+    for path in glob.glob(os.path.join(glob.escape(scratch_dir), "*")):
+        with suppress(OSError):  # a temporary file that was just removed
+            sizes.append((path, os.path.getsize(path)))
+    return lines, sorted(sizes)
+
+
+def _more_clips_summary(added: int, planned: int, code: Optional[str], stalled: bool) -> str:
+    """The last log line of a run, also shown above the clips (App.jsx)."""
+    if added and added == planned:
+        return f"Added {added} new clip(s)."
+    if stalled:
+        why = f" because the work stood still for {MORE_CLIPS_STALL_SECONDS // 60} minutes"
+    elif code == "disk_full":
+        why = " because the disk is full"
+    elif code == "provider_invalid_response":
+        why = " because the AI found no usable new moments"
+    elif (code or "").startswith("provider_"):
+        why = " because the AI request failed"
+    else:
+        why = ""
+    if added:
+        return f"Added {added} new clip(s). {planned - added} more could not be finished{why}."
+    return f"No new clips were added{why}. Your existing clips are unchanged."
 
 
 def _more_clips_worker(job_id: str, ai: "llm.LLMSettings"):
     """Blocking worker (runs in an executor thread): spawn main.py in more-clips
-    mode, stream its logs into the job, then merge the new clips. Always lands
-    the job back on 'completed' — a failed run must never damage existing
-    results."""
+    mode, stream its logs into the job, then merge the clips it finished, also
+    when the run failed or was stopped partway. Always lands the job back on
+    'completed' — a failed run must never damage existing results."""
     output_dir = os.path.join(OUTPUT_DIR, job_id)
     original_path = os.path.join(output_dir, "original.mp4")
     scratch_dir = os.path.join(output_dir, f"more_{uuid.uuid4().hex[:8]}")
@@ -1650,6 +1707,9 @@ def _more_clips_worker(job_id: str, ai: "llm.LLMSettings"):
     if job_id not in jobs:
         return  # deleted while waiting for a slot
     try:
+        # Left behind when the app was killed during an earlier run.
+        for leftover in glob.glob(os.path.join(glob.escape(output_dir), "more_" + "[0-9a-f]" * 8)):
+            shutil.rmtree(leftover, ignore_errors=True)
         os.makedirs(scratch_dir, exist_ok=True)
         meta_path, meta = _load_metadata(output_dir)
         if meta is None:
@@ -1703,37 +1763,41 @@ def _more_clips_worker(job_id: str, ai: "llm.LLMSettings"):
             kill_process_tree(proc)
             return
         job["process"] = proc
+        job["failure_code"] = None  # set again from this run's own log
         # Reuse the run_job log pump: reads the child's merged stdout into logs.
         t_log = threading.Thread(target=enqueue_output, args=(proc.stdout, job_id))
         t_log.daemon = True
         t_log.start()
 
-        deadline = time.time() + 15 * 60  # generous cap; heavy ffmpeg/detection work
+        # Counts seconds awake, so a computer that slept is not taken for a hang.
+        progress, quiet, stalled = None, 0, False
         while proc.poll() is None:
-            if time.time() > deadline:
-                kill_process_tree(proc)
-                _log("More-clips run timed out; existing clips are unchanged.")
-                return
             time.sleep(1)
+            latest = _more_clips_progress(job_id, scratch_dir)
+            quiet = quiet + 1 if latest == progress else 0
+            progress = latest
+            if quiet >= MORE_CLIPS_STALL_SECONDS:
+                stalled = True
+                kill_process_tree(proc)
         t_log.join(timeout=5)
-
-        if proc.returncode != 0:
-            _log(f"More-clips run failed (exit {proc.returncode}); existing clips are unchanged.")
+        if job.get("deleting"):
             return
 
-        added = _merge_more_clips(job_id, output_dir, meta_path, scratch_dir)
-        _log(f"Added {added} new clip(s)." if added else "No new clips were added.")
+        added, planned = _merge_more_clips(job_id, output_dir, meta_path, scratch_dir)
+        _log(_more_clips_summary(added, planned, job.get("failure_code"), stalled))
     except Exception as e:
-        # The original metadata/result is untouched on any failure (merge is
-        # all-or-nothing and raises before rewriting metadata).
-        _log(f"More-clips run error: {e}; existing clips are unchanged.")
+        full = isinstance(e, OSError) and e.errno == errno.ENOSPC
+        _log(f"⚠️ {e}")
+        _log(_more_clips_summary(0, 0, "disk_full" if full else None, False))
     finally:
         job = jobs.get(job_id)
         if job is not None:
             job["status"] = "completed"
             job["completed_at"] = time.time()
-        _persist_result(job_id)
+        # Before the snapshot: on a full disk this makes room for it.
         shutil.rmtree(scratch_dir, ignore_errors=True)
+        if not (job or {}).get("deleting"):
+            _persist_result(job_id)
 
 
 async def _run_more_clips_task(job_id: str, ai: "llm.LLMSettings"):
