@@ -16,7 +16,6 @@ import tempfile
 import numpy as np
 from tqdm import tqdm
 import yt_dlp
-from google.genai import types
 from dotenv import load_dotenv
 import json
 from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, refine_ranges, release_models, resolve_backend, transcribe
@@ -2320,6 +2319,7 @@ def get_viral_clips(transcript_result, video_duration, max_retries=3,
             f"\"{moment_prompt.strip()}\"\n"
         )
 
+    from google.genai import types  # slow to load, see llm._gemini_client
     prompt = GEMINI_PROMPT_TEMPLATE.format(
         video_duration=video_duration,
         transcript_text=json.dumps(transcript_result['text'], ensure_ascii=False),
@@ -2759,6 +2759,7 @@ def _generate_trailer_candidate(client, model_name, prompt, sentences,
     """One flash selection call (with transient-error retries) -> a validated,
     refined candidate {moments_ordered, script, cost_analysis}. Raises
     ClipAnalysisError on structural failure or exhausted retries."""
+    from google.genai import types  # slow to load, see llm._gemini_client
     last_error = None
     last_failure_code = 'provider_request_error'
     for attempt in range(1, max_retries + 1):
@@ -2853,6 +2854,7 @@ def _judge_trailer_candidates(client, model_name, candidates):
     """Flash judge: pick the best trailer candidate on DOAC criteria (cliffhanger
     + no filler weighted highest). Returns an index; falls back to a deterministic
     pick on any judge failure."""
+    from google.genai import types  # slow to load, see llm._gemini_client
     listing = []
     for i, c in enumerate(candidates):
         last = (c['moments_ordered'][-1].get('text') or c['script'].split('.')[-1]).strip()

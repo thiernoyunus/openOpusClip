@@ -9,6 +9,8 @@ import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from google import genai
+
 import app
 import main
 
@@ -57,7 +59,7 @@ def test_bad_reply_is_retried_and_saved():
 
     with tempfile.TemporaryDirectory() as debug_dir:
         with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}):
-            with patch.object(main.llm.genai, "Client", FakeClient):
+            with patch.object(genai, "Client", FakeClient):
                 out = main.get_viral_clips({"segments": [], "text": ""}, 60, max_retries=3, debug_dir=debug_dir)
         assert out["shorts"][0]["start"] == 10.0
         with open(os.path.join(debug_dir, "ai_reply_attempt_1.txt")) as f:

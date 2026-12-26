@@ -19,6 +19,7 @@ async function fail(response) {
     // Some servers return plain text.
   }
   const error = new Error(typeof detail === 'string' ? detail : raw || response.statusText);
+  error.status = response.status;
   if (response.status === 507 && typeof detail === 'string') error.storageMessage = detail;
   throw error;
 }
