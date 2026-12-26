@@ -181,20 +181,15 @@ function App() {
     setPickedClips(setClipList(jobId, 'picked', getClipList(jobId, 'picked').filter((x) => !indexes.includes(x))));
   };
 
-  // Deleting is real: the clip's files go from the server (and from the S3
-  // backup when one is configured). The clip keeps its slot, so the clips
-  // after it are not renumbered.
+  // Deleting is real: the clip's files go from the server. The clip keeps
+  // its slot, so the clips after it are not renumbered.
   const deleteClip = async (i) => {
     try {
       const res = await fetch(getApiUrl(`/api/jobs/${jobId}/clips/${i}`), { method: 'DELETE' });
       if (!res.ok) throw new Error(await res.text());
-      const data = await res.json();
       setResults((r) => ({ ...r, clips: r.clips.map((c, idx) => (idx === i ? { deleted: true } : c)) }));
       setPickedClips(setClipList(jobId, 'picked', getClipList(jobId, 'picked').filter((x) => x !== i)));
-      // The backup copy is part of "deleted" — say so when it did not go.
-      setClipNotice(data.s3_failed > 0
-        ? `Clip ${i + 1} deleted here, but ${data.s3_failed} backup file${data.s3_failed === 1 ? '' : 's'} could not be removed from S3.`
-        : null);
+      setClipNotice(null);
     } catch (e) {
       setClipNotice(`Could not delete clip ${i + 1}: ${e.message}`);
       captureError(e, { area: 'clip_delete' });

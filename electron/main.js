@@ -476,6 +476,9 @@ function spawnStack() {
   // keeps a console window from flashing up behind the app on each launch.
   const groupOpts = IS_WIN ? { windowsHide: true } : { detached: true };
 
+  // Python on Windows otherwise writes to our pipe in an old alphabet without
+  // emoji, and the first log line that has one stops the backend.
+  plan.backend.env.PYTHONUTF8 = '1';
   console.log('Starting backend on ' + BACKEND_URL);
   const backend = spawn(plan.backend.command, plan.backend.args, {
     cwd: plan.backend.cwd,
