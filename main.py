@@ -1,5 +1,4 @@
 import math
-import contextlib
 import errno
 import time
 import cv2
@@ -18,14 +17,10 @@ import tempfile
 import numpy as np
 from tqdm import tqdm
 import yt_dlp
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # Windows
 from dotenv import load_dotenv
 import json
 from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, SONIOX_SENTENCE_END, release_models, resolve_backend, transcribe
-from ffmpeg_utils import concat_command, video_codec_args, write_concat_list
+from ffmpeg_utils import concat_command, lock_folder, video_codec_args, write_concat_list
 from gemini_models import DEFAULT_GEMINI_MODEL
 import llm
 from llm import classify_provider_error, get_gemini_retry_delay, is_retryable_provider_error
@@ -1794,10 +1789,8 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
         'segments': segments_out,
         'faceTracks': face_recorder.to_face_tracks(),
     }
-    # Written last and in one step: a clip with a framing file is finished.
-    with open(framing_output_path + '.tmp', 'w') as f:
+    with open(framing_output_path, 'w') as f:
         json.dump(framing_data, f)
-    os.replace(framing_output_path + '.tmp', framing_output_path)
     print(f"   🎯 Framing metadata saved to {framing_output_path}")
 
     report_stage("reframe", "done")
@@ -3068,6 +3061,12 @@ def inject_translated_subtitles(framing_path, cues):
     os.replace(tmp, framing_path)
 
 
+def flush_to_disk(path):
+    """Wait until a file is really on the disk, so a power cut can't empty it."""
+    with open(path, 'rb+') as f:
+        os.fsync(f.fileno())
+
+
 def fail_analysis(error, label):
     """Report that the AI step failed, and exit the job."""
     if isinstance(error, ClipAnalysisError):
@@ -3109,6 +3108,7 @@ if __name__ == '__main__':
     parser.add_argument('--video-title', type=str, default=None, help="Retry mode: name to give the clips instead of deriving it from the -i file name.")
     parser.add_argument('--finish-clips', type=str, default=None, help="Retry mode: the failed job's metadata file. Its clip choices are used as they are, and only the clips in --clip-numbers are made.")
     parser.add_argument('--clip-numbers', type=str, default='', help="Retry mode: the clips still to make, counted from 1, comma separated.")
+    parser.add_argument('--claim-folder', action='store_true', help="App mode: stop at once when another run is still working in the output folder.")
     parser.add_argument('--input-owned', action='store_true', help="Retry mode: the -i video belongs to this job (an earlier download), so move it into place on success instead of copying.")
 
     parser.add_argument('--analyze-start', type=int, default=None, help="Analysis-only mode: first frame of the window to reframe (requires -i, --analyze-end, --analysis-out).")
@@ -3131,12 +3131,17 @@ if __name__ == '__main__':
     
     output_dir = args.output or os.path.dirname(args.input or '') or '.'
     os.makedirs(output_dir, exist_ok=True)
-    if fcntl:
-        # Held until this process ends, so a restarted server can tell that the
-        # job is still being worked on (app.py _still_running).
-        with contextlib.suppress(OSError):
-            folder_lock = os.open(output_dir, os.O_RDONLY)
-            fcntl.flock(folder_lock, fcntl.LOCK_SH)
+    if args.claim_folder:
+        # Held until this process ends, so two runs never write to one project
+        # (see app.py _still_running, whose own look takes a split second).
+        for _ in range(10):
+            folder_claim = lock_folder(output_dir)
+            if folder_claim is not None:
+                break
+            time.sleep(0.2)
+        else:
+            print("❌ This project is still being worked on by an earlier run. Try again in a few minutes.")
+            sys.exit(2)
 
     # 1. Get Input Video
     report_stage("download", "start")
@@ -3393,9 +3398,8 @@ if __name__ == '__main__':
 
         # 5. Process each clip. Clips are fully independent (own cuts, own
         #    output files, thread-local detectors), so run a few in parallel.
-        def add_translated_captions(i, clip):
+        def add_translated_captions(clip, framing_path):
             cues = (clip.get('translation') or {}).get('cues')
-            framing_path = os.path.join(output_dir, f"{video_title}_clip_{i+1}.framing.json")
             if translate_clips and cues and os.path.exists(framing_path):
                 inject_translated_subtitles(framing_path, cues)
 
@@ -3414,6 +3418,8 @@ if __name__ == '__main__':
             clip_source_path = os.path.join(output_dir, f"{video_title}_clip_{i+1}_source.mp4")
             clip_final_path = os.path.join(output_dir, clip_filename)
             clip_framing_path = os.path.join(output_dir, f"{video_title}_clip_{i+1}.framing.json")
+
+            clip_framing_draft = os.path.join(output_dir, f"{video_title}_clip_{i+1}_temp_framing.json")
 
             # A stopped run's half made cut goes first: its ffmpeg may still be
             # writing to that file.
@@ -3469,7 +3475,7 @@ if __name__ == '__main__':
             try:
                 process_video_to_vertical(
                     clip_source_path, clip_final_path,
-                    framing_output_path=clip_framing_path,
+                    framing_output_path=clip_framing_draft,
                     aspect_ratio=args.aspect_ratio,
                     bake_in_frame=offset_frames,
                     bake_out_frame=bake_out,
@@ -3485,7 +3491,11 @@ if __name__ == '__main__':
                     model='opencv',
                 ) from e
 
-            add_translated_captions(i, clip)
+            add_translated_captions(clip, clip_framing_draft)
+            # Last and in one step: a clip with a framing file is finished.
+            for path in (clip_source_path, clip_final_path, clip_framing_draft):
+                flush_to_disk(path)
+            os.replace(clip_framing_draft, clip_framing_path)
             print(f"   ✅ Clip {i+1} ready: {clip_final_path}")
             return True
 
@@ -3585,9 +3595,10 @@ if __name__ == '__main__':
             print(f"❌ {len(to_make) - ok} clip(s) failed; failing the job so no broken clip links are served.")
             sys.exit(2)
         if translate_clips:
-            # Only does something for clips an earlier, stopped run finished.
+            # Only does something for clips that an older version of the app
+            # finished: it added the captions after the last clip.
             for i, clip in enumerate(shorts):
-                add_translated_captions(i, clip)
+                add_translated_captions(clip, os.path.join(output_dir, f"{video_title}_clip_{i+1}.framing.json"))
             print(f"🌐 Translated captions added to {len(shorts)} clip(s).")
 
     report_stage("finalize", "start")

@@ -2,6 +2,36 @@ import json
 import os
 import platform
 import subprocess
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # Windows
+    import msvcrt
+
+# Windows cannot lock a folder, so a run locks this file inside it.
+RUN_LOCK_FILE = '.run.lock'
+
+
+def lock_folder(folder):
+    """Claim a project folder for one run. Returns a handle that holds the claim
+    until it is closed or this process ends (also by a crash), or None while
+    another process holds it."""
+    try:
+        handle = os.open(folder, os.O_RDONLY) if fcntl else \
+            os.open(os.path.join(folder, RUN_LOCK_FILE), os.O_RDWR | os.O_CREAT)
+    except OSError:
+        return None
+    try:
+        if fcntl:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+    except OSError as e:
+        if not fcntl or isinstance(e, BlockingIOError):
+            os.close(handle)
+            return None
+        # A network disk without locks: carry on, as without this check.
+    return handle
 
 
 def video_codec_args(quality='intermediate', keyframe_interval=None):

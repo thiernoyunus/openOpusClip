@@ -1,16 +1,22 @@
 """Retry must never remove or replace a failed project's saved work."""
 
 import asyncio
+import contextlib
+import fcntl
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
 
 import app
+import ffmpeg_utils
 import main
 
 
@@ -312,15 +318,66 @@ class FinishClipsTests(RetryTestCase):
     def test_finished_project_that_was_making_more_clips_stays_complete(self):
         self.assertEqual(self.stop_app(retry_spec=None, result={"clips": []})["status"], "completed")
 
-    @unittest.skipUnless(app.fcntl, "needs folder locks")
-    def test_project_is_not_touched_while_its_old_run_still_works(self):
-        folder = os.open(self.folder, os.O_RDONLY)
-        app.fcntl.flock(folder, app.fcntl.LOCK_SH)
+    def test_nothing_is_touched_while_an_old_run_still_works(self):
+        for windows in (False, True):
+            with self.subTest(windows=windows), (fake_windows() if windows else contextlib.nullcontext()):
+                run = ffmpeg_utils.lock_folder(str(self.folder))
+                try:
+                    self.assertIsNone(ffmpeg_utils.lock_folder(str(self.folder)))
+                    self.assert_refused()
+                    self.assertIsNone(self.stop_app())
+                finally:
+                    os.close(run)
+                snap = app._load_persisted_result(self.job_id)
+                self.assertEqual(snap["status"], "failed")
+                self.job = app.jobs[self.job_id] = app._job_from_snapshot(snap)
+        self.assert_makes("3")
+        self.assertIn("--claim-folder", self.job["cmd"])
+
+    def test_second_run_stops_before_it_writes_anything(self):
+        before = self.files()
+        run = ffmpeg_utils.lock_folder(str(self.folder))
         try:
-            self.assertIsNone(self.stop_app())
+            second = subprocess.run(
+                [sys.executable, "main.py", "--claim-folder", "-i", str(self.source), "-o", str(self.folder),
+                 "--finish-clips", str(self.folder / "episode_metadata.json"), "--clip-numbers", "3"],
+                capture_output=True, text=True, cwd=os.path.dirname(os.path.abspath(main.__file__)))
         finally:
-            os.close(folder)
-        self.assertEqual(app._load_persisted_result(self.job_id)["status"], "failed")
+            os.close(run)
+        self.assertEqual(second.returncode, 2, second.stderr[-500:])
+        self.assertIn("still being worked on", second.stdout)
+        self.assertEqual(before, self.files())
+
+    def test_file_damaged_by_a_power_cut_is_refused(self):
+        for name in ("episode_clip_1.framing.json", "episode_metadata.json", "episode_clip_2.mp4"):
+            with self.subTest(name=name):
+                path = self.folder / name
+                saved = path.read_bytes()
+                path.write_bytes(b"")
+                self.assert_refused()
+                path.write_bytes(saved)
+
+    def test_finished_job_without_clip_choices_can_still_be_retried(self):
+        (self.folder / "episode_metadata.json").unlink()
+        self.job["status"] = "queued"
+        asyncio.run(app.run_job(self.job_id, {"cmd": [sys.executable, "-c", ""], "env": dict(os.environ),
+                                              "output_dir": str(self.folder)}))
+        self.assertEqual(self.job["failure_code"], "metadata_missing")
+        self.assertTrue(self.job["retry_spec"])
+
+
+@contextlib.contextmanager
+def fake_windows():
+    """Windows has no fcntl; its msvcrt.locking is played by a lock on the file."""
+    def locking(handle, _mode, _size):
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise PermissionError(13, "Permission denied") from None
+
+    with patch.object(ffmpeg_utils, "fcntl", None), \
+            patch.object(ffmpeg_utils, "msvcrt", SimpleNamespace(locking=locking, LK_NBLCK=2), create=True):
+        yield
 
 
 def test_failed_join_leaves_no_clip_and_captions_never_replace_an_edit(tmp_path):

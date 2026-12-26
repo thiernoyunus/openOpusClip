@@ -23,10 +23,6 @@ from typing import Dict, List, Literal, Optional
 from urllib.parse import quote, unquote, urlparse
 from contextlib import asynccontextmanager
 from http.cookiejar import CookieJar, DefaultCookiePolicy
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # Windows
 
 import httpx
 from fastapi import FastAPI, UploadFile, File, Form, Body, HTTPException, Request, Header, BackgroundTasks
@@ -34,7 +30,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from ffmpeg_utils import ffprobe_json, media_duration
+from ffmpeg_utils import RUN_LOCK_FILE, ffprobe_json, lock_folder, media_duration
 from transcription import WHISPER_ALIASES, WHISPER_MODELS
 import llm
 import translate as translate_mod
@@ -314,20 +310,13 @@ def _persist_result(job_id: str) -> None:
         print(f"⚠️ Could not save the project's result ({job_id}): {e}")
 
 def _still_running(output_dir: str) -> bool:
-    """True while a main.py works in this folder (it holds a lock on it), such as
-    one that outlived a crashed server for a moment."""
-    if not fcntl:
-        return False  # Windows refuses to replace a file that is still open
-    folder = os.open(output_dir, os.O_RDONLY)
-    try:
-        fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return False
-    except BlockingIOError:
+    """True while a main.py works in this folder, such as one that outlived a
+    crashed server for a moment."""
+    handle = lock_folder(output_dir)
+    if handle is None:
         return True
-    except OSError:
-        return False  # no locks on this disk
-    finally:
-        os.close(folder)
+    os.close(handle)
+    return False
 
 
 def _stopped_snapshot(job_id: str, output_dir: str, snap: dict):
@@ -842,7 +831,6 @@ async def run_job(job_id, job_data):
 
         if returncode == 0:
             jobs[job_id]['status'] = 'completed'
-            jobs[job_id]['retry_spec'] = None
             jobs[job_id]['completed_at'] = time.time()
             jobs[job_id]['duration_seconds'] = jobs[job_id]['completed_at'] - jobs[job_id].get('started_at', jobs[job_id]['completed_at'])
             jobs[job_id]['logs'].append(f"Process finished successfully in {jobs[job_id]['duration_seconds']:.1f}s.")
@@ -850,12 +838,14 @@ async def run_job(job_id, job_data):
             # Translate jobs write subtitles.json instead of clip metadata.
             if os.path.isfile(os.path.join(output_dir, translate_mod.SUBTITLES_FILE)):
                 jobs[job_id]['result'] = {'translation': True}
+                jobs[job_id]['retry_spec'] = None
                 _persist_result(job_id)
                 return
 
             meta_path, data = _load_metadata(output_dir)
             if data is not None:
                 jobs[job_id]['result'] = _project_result(job_id, output_dir, meta_path, data)
+                jobs[job_id]['retry_spec'] = None
                 _persist_result(job_id)  # snapshot so the project survives a restart
             else:
                 _fail_job(job_id, "No metadata file generated.", stage='finalize', code='metadata_missing')
@@ -1292,7 +1282,7 @@ async def process_endpoint(
         'status': 'queued',
         'source_type': 'youtube_url' if url else 'local_file',
         'logs': [f"Job {job_id} queued."],
-        'cmd': cmd,
+        'cmd': [*cmd, "--claim-folder"],
         'env': env,
         'output_dir': job_output_dir,
         'created_at': time.time(),
@@ -1820,7 +1810,7 @@ def _retry_has_saved_data(output_dir: str, job: dict) -> bool:
         except (OSError, ValueError):
             return True
 
-    allowed = {"result.json", RESUME_FILE, "resume_transcript.json"}
+    allowed = {"result.json", RESUME_FILE, "resume_transcript.json", RUN_LOCK_FILE}
     source = _resume_source(output_dir, _read_resume(output_dir))
     if source and os.path.dirname(os.path.abspath(source)) == os.path.abspath(output_dir):
         name = os.path.basename(source)
@@ -1843,7 +1833,7 @@ def _retry_has_saved_data(output_dir: str, job: dict) -> bool:
 
 # What main.py may leave behind of a clip it did not finish.
 _UNFINISHED_CLIP_FILES = (".mp4", "_source.mp4", "_temp_video.mp4", "_temp_audio.aac",
-                          "_temp_merged.mp4", ".framing.json.tmp")
+                          "_temp_merged.mp4", "_temp_framing.json", "_temp_framing.json.tmp")
 
 
 def _clips_to_make(output_dir: str):
@@ -1907,6 +1897,8 @@ async def retry_job(job_id: str, request: Request):
     to_make = await asyncio.to_thread(_clips_to_make, output_dir) if point == "clips" else None
     if jobs.get(job_id) is not job or job.get("status") != "failed":
         raise HTTPException(status_code=409, detail="This project is already processing.")
+    if _still_running(output_dir):
+        raise HTTPException(status_code=409, detail="This project is still being worked on. Try again in a few minutes.")
     if to_make is None and _retry_has_saved_data(output_dir, job):
         raise HTTPException(
             status_code=409,
@@ -1924,7 +1916,7 @@ async def retry_job(job_id: str, request: Request):
     if point not in ("clips", "analyze") and engine == "soniox" and not soniox_key:
         raise HTTPException(status_code=400, detail="Missing X-Soniox-Key header")
 
-    cmd = [sys.executable, "-u", "main.py"]
+    cmd = [sys.executable, "-u", "main.py", "--claim-folder"]
     if point == "download":
         cmd.extend(spec["input_args"])
     else:
