@@ -403,7 +403,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
     const applyTemplate = (tpl) => setStyle(tpl.defaultStyle);
 
     // AI pass: ask the backend for contextual emojis + keyword highlights and
-    // merge them into the active subtitle captions by index. If captions aren't
+    // merge them into the active subtitle captions. If captions aren't
     // enabled yet we enable them first (same default config as the toggle/
     // EditorView.handleEditWord path) so the AI result has somewhere to land.
     const enhanceWithAI = async () => {
@@ -453,7 +453,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                 setEnhanceError('The AI found nothing to add. Try again.');
                 return;
             }
-            dispatch({ type: 'APPLY_CAPTION_ENHANCEMENTS', emojis, highlights, fallback: subs ? undefined : base });
+            dispatch({ type: 'APPLY_CAPTION_ENHANCEMENTS', words: base.captions, emojis, highlights, fallback: subs ? undefined : base });
         } catch (e) {
             setEnhanceError(e.message || 'AI enhancement failed. Try again.');
         } finally {

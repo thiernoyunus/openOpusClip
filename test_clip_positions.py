@@ -83,3 +83,12 @@ def test_cleanup_keeps_an_upload_its_job_still_needs(tmp_path):
     with patch.object(app, "UPLOAD_DIR", str(tmp_path)), patch.dict(app.jobs, {"job": job}):
         app._prune_uploads(1e9)
     assert os.listdir(tmp_path) == ["waiting.mp4"]
+
+
+def test_apply_render_stamps_the_edits_that_were_rendered(folder):
+    """Edits saved while the export rendered must not count as rendered."""
+    (folder / "v_clip_2.framing.json").write_text(json.dumps({"editedAt": "saved-during-render"}))
+    req = app.ApplyRenderRequest(job_id="job", clip_index=1, filename="v_clip_2.mp4", edited_at="exported")
+    assert asyncio.run(app.apply_render(req))["rendered_edited_at"] == "exported"
+    shorts = json.loads((folder / "v_metadata.json").read_text())["shorts"]
+    assert shorts[1]["rendered_edited_at"] == "exported"

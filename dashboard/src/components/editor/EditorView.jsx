@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { Loader2, AlertCircle, Captions, Crosshair, Sparkles, Type, Clapperboard, ChevronRight, ChevronDown, Check, Smartphone } from 'lucide-react';
 import { getApiUrl } from '../../config';
-import useEditorState, { defaultSubtitleConfig, loadDefaultCaptionStyle, tracksInClip, LAYOUT_PANELS } from './useEditorState';
+import useEditorState, { defaultSubtitleConfig, loadDefaultCaptionStyle, tracksInClip, LAYOUT_LABEL, LAYOUT_PANELS } from './useEditorState';
 import { outputDurationFrames, outputToSource, placedClips } from '@remotion-src/lib/edl';
 import EditorTopBar from './EditorTopBar';
 import EditorCanvas, { EDITOR_FPS } from './EditorCanvas';
+import useEscape from './useEscape';
 import { SOCIAL_PLATFORMS, isSocialPlatform } from './socialPreviewLayout';
 import EditorTimeline from './EditorTimeline';
 import EditorToolRail from './EditorToolRail';
@@ -15,23 +16,14 @@ import TextPanel from './TextPanel';
 import MediaPanel from './MediaPanel';
 import ExtendClipModal from './ExtendClipModal';
 import { getPhase, runTourPhase, stopTour } from '../../lib/platformTour.js';
+import { saveVideo } from '../../lib/saveVideo';
 import { renderClipOnServer, applyRender, editedClipProps } from '../../lib/renderClip';
 import { pollTask } from '../../lib/pollTask';
 import { captureError, track } from '../../analytics';
 import { aiHeaders } from '../../lib/aiSettings';
 import { readErrorMessage } from '../../lib/readErrorMessage';
 
-const LAYOUT_LABEL = {
-    fill: 'Fill',
-    fit: 'Fit',
-    split: 'Split',
-    three: 'Three',
-    four: 'Four',
-    screenshare: 'ScreenShare',
-    gameplay: 'Gameplay',
-};
-
-const LAYOUT_OPTIONS = ['fill', 'fit', 'split', 'three', 'four', 'screenshare', 'gameplay'];
+const LAYOUT_OPTIONS = Object.keys(LAYOUT_LABEL);
 
 const ASPECT_OPTIONS = [
     { label: 'Portrait (9:16)', width: 1080, height: 1920 },
@@ -39,25 +31,6 @@ const ASPECT_OPTIONS = [
     { label: 'Landscape (16:9)', width: 1920, height: 1080 },
     { label: 'Instagram (4:5)', width: 1080, height: 1350 },
 ];
-
-/** Save a video URL to the browser's Downloads folder (fetch→blob→<a download>). */
-async function downloadVideo(url, filename) {
-    try {
-        const res = await fetch(url);
-        if (!res.ok) throw new Error('fetch failed');
-        const blobUrl = window.URL.createObjectURL(await res.blob());
-        const a = document.createElement('a');
-        a.style.display = 'none';
-        a.href = blobUrl;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        window.URL.revokeObjectURL(blobUrl);
-        document.body.removeChild(a);
-    } catch {
-        window.open(url, '_blank'); // ponytail: last-resort, opens in a tab
-    }
-}
 
 const TABS = [
     { id: 'captions', label: 'Captions', icon: Captions },
@@ -92,11 +65,14 @@ function AspectIcon({ width, height }) {
 }
 
 function EditorCanvasControls({ framing, selectedIds, trackerOn, onToggleTracker, dispatch, playerRef, socialPlatform, onSocialPlatform }) {
-    const [aspectOpen, setAspectOpen] = useState(false);
-    const [layoutOpen, setLayoutOpen] = useState(false);
-    const [socialOpen, setSocialOpen] = useState(false);
+    const [menu, setMenu] = useState(null); // open menu: 'aspect' | 'layout' | 'social'
     const [globalOpen, setGlobalOpen] = useState(false);
     const controlsRef = useRef(null);
+    const openMenu = (id) => {
+        setMenu(id);
+        setGlobalOpen(false);
+    };
+    const toggleMenu = (id) => openMenu(menu === id ? null : id);
     const selected = framing.clips.filter((c) => selectedIds.includes(c.id));
     const primary = selected[0] || framing.clips[0];
     const activeLayout = primary?.layout || 'fill';
@@ -124,23 +100,21 @@ function EditorCanvasControls({ framing, selectedIds, trackerOn, onToggleTracker
                 playerRef.current?.seekTo(outFrame);
             }
         }
-        setLayoutOpen(false);
-        setGlobalOpen(false);
+        openMenu(null);
     };
 
     useEffect(() => {
-        if (!aspectOpen && !layoutOpen && !socialOpen) return;
+        if (!menu) return;
         const onPointerDown = (e) => {
             if (!controlsRef.current?.contains(e.target)) {
-                setAspectOpen(false);
-                setLayoutOpen(false);
+                setMenu(null);
                 setGlobalOpen(false);
-                setSocialOpen(false);
             }
         };
         window.addEventListener('pointerdown', onPointerDown);
         return () => window.removeEventListener('pointerdown', onPointerDown);
-    }, [aspectOpen, layoutOpen, socialOpen]);
+    }, [menu]);
+    useEscape(() => openMenu(null), menu !== null);
 
     const layoutRows = (global = false) => (
         <div className="py-1">
@@ -177,16 +151,16 @@ function EditorCanvasControls({ framing, selectedIds, trackerOn, onToggleTracker
             <div className="relative">
                 <button
                     type="button"
-                    onClick={() => { setAspectOpen((v) => !v); setLayoutOpen(false); setGlobalOpen(false); setSocialOpen(false); }}
+                    onClick={() => toggleMenu('aspect')}
                     className="h-8 px-2.5 rounded-lg hover:bg-white/[0.05] flex items-center gap-1.5 text-zinc-300 focus-visible:outline-none"
                     aria-haspopup="menu"
-                    aria-expanded={aspectOpen}
+                    aria-expanded={menu === 'aspect'}
                 >
                     <AspectIcon width={outW} height={outH} />
                     <span className="tabular-nums">{currentAspect.label.match(/\d+:\d+/)?.[0] || '9:16'}</span>
                     <ChevronDown size={12} className="opacity-60" />
                 </button>
-                {aspectOpen && (
+                {menu === 'aspect' && (
                     <div className="absolute left-0 top-full mt-1 w-48 rounded-lg border border-white/[0.08] bg-[#1a1a1d] shadow-xl py-1 z-50">
                         {ASPECT_OPTIONS.map((opt) => {
                             const active = opt.width === outW && opt.height === outH;
@@ -202,7 +176,7 @@ function EditorCanvasControls({ framing, selectedIds, trackerOn, onToggleTracker
                                                 outputHeight: opt.height,
                                             });
                                         }
-                                        setAspectOpen(false);
+                                        openMenu(null);
                                     }}
                                     className={`w-full h-9 px-3 flex items-center gap-2 text-xs text-left transition-colors ${
                                         active
@@ -223,17 +197,17 @@ function EditorCanvasControls({ framing, selectedIds, trackerOn, onToggleTracker
             <div className="relative">
                 <button
                     type="button"
-                    onClick={() => { setLayoutOpen((v) => !v); setAspectOpen(false); setGlobalOpen(false); setSocialOpen(false); }}
+                    onClick={() => toggleMenu('layout')}
                     className="h-8 px-2.5 rounded-lg hover:bg-white/[0.05] flex items-center gap-1.5 text-zinc-300 focus-visible:outline-none"
                     aria-haspopup="menu"
-                    aria-expanded={layoutOpen}
+                    aria-expanded={menu === 'layout'}
                 >
                     <MiniLayoutIcon layout={activeLayout} />
                     <span className="text-zinc-500">Layout:</span>
                     <span className="text-zinc-200">{LAYOUT_LABEL[activeLayout] || activeLayout}</span>
                     <ChevronDown size={12} className="opacity-60" />
                 </button>
-                {layoutOpen && (
+                {menu === 'layout' && (
                     <div className="absolute left-0 top-full mt-1 w-52 rounded-lg border border-white/[0.08] bg-[#1a1a1d] shadow-xl py-1 z-50">
                         {!is916 ? (
                             <p className="px-3 py-2.5 text-[11px] text-zinc-400 leading-snug">
@@ -273,20 +247,20 @@ function EditorCanvasControls({ framing, selectedIds, trackerOn, onToggleTracker
             <div className="relative">
                 <button
                     type="button"
-                    onClick={() => { setSocialOpen((v) => !v); setAspectOpen(false); setLayoutOpen(false); setGlobalOpen(false); }}
+                    onClick={() => toggleMenu('social')}
                     title="Preview your video for social media"
                     className={`h-8 px-2.5 rounded-lg flex items-center gap-1.5 focus-visible:outline-none ${
                         socialPlatform ? 'bg-white/[0.06] text-zinc-100' : 'text-zinc-300 hover:bg-white/[0.05]'
                     }`}
                     aria-haspopup="menu"
-                    aria-expanded={socialOpen}
+                    aria-expanded={menu === 'social'}
                     data-social-preview-toggle
                 >
                     <Smartphone size={13} />
                     <span>{SOCIAL_PLATFORMS.find((p) => p.id === socialPlatform)?.label || 'App view'}</span>
                     <ChevronDown size={12} className="opacity-60" />
                 </button>
-                {socialOpen && (
+                {menu === 'social' && (
                     <div className="absolute left-1/2 -translate-x-1/2 top-full mt-1 w-64 rounded-lg border border-white/[0.08] bg-[#1a1a1d] shadow-xl py-1 z-50" role="menu">
                         <div className="px-3 pt-2 pb-1.5">
                             <div className="text-[12px] font-medium text-zinc-100">Preview your video for social media</div>
@@ -302,7 +276,7 @@ function EditorCanvasControls({ framing, selectedIds, trackerOn, onToggleTracker
                                     role="menuitemradio"
                                     aria-checked={active}
                                     key={opt.id || 'none'}
-                                    onClick={() => { onSocialPlatform(opt.id); setSocialOpen(false); }}
+                                    onClick={() => { onSocialPlatform(opt.id); openMenu(null); }}
                                     className={`w-full h-9 px-3 flex items-center gap-2 text-xs text-left transition-colors ${
                                         opt.id ? '' : 'border-t border-white/[0.06] mt-1'
                                     } ${active ? 'text-white bg-white/[0.06]' : 'text-zinc-300 hover:bg-white/[0.05] hover:text-white'}`}
@@ -467,40 +441,9 @@ export default function EditorView({ clip, index, jobId, onClose, onExported }) 
         dispatch({ type: 'SET_SUBTITLES', subtitles: defaultSubtitleConfig(captions) });
     }, [state.framing, captions, dispatch]);
 
-    const handleEditWord = useCallback(
-        (wordIndex, edit) => {
-            const patch = typeof edit === 'string' ? { text: edit } : edit;
-            setCaptions((prev) => prev.map((w, i) => (i === wordIndex ? { ...w, ...patch } : w)));
-            if (state.framing?.subtitles) {
-                dispatch({ type: 'EDIT_CAPTION_WORD', index: wordIndex, patch });
-            } else if (state.framing) {
-                // Editing a caption implies wanting captions: enable with the edit applied
-                const edited = captions.map((w, i) => (i === wordIndex ? { ...w, ...patch } : w));
-                dispatch({ type: 'SET_SUBTITLES', subtitles: defaultSubtitleConfig(edited) });
-            }
-        },
-        [state.framing, captions, dispatch]
-    );
-
-    // "Remove caption only" / "Restore caption": flag word(s) captionHidden so
-    // the burned-in captions drop them while the video/audio stays. Mirrors the
-    // flag onto the local transcript (dimmed display) and the subtitle track (by
-    // index) exactly like a per-word edit. Enabling captions first if needed so
-    // the flag persists into the framing.
-    const handleSetCaptionHidden = useCallback((indices, hidden) => {
-        const set = new Set(indices);
-        setCaptions((prev) => prev.map((w, i) => (set.has(i) ? { ...w, captionHidden: hidden } : w)));
-        if (state.framing?.subtitles) {
-            dispatch({ type: 'SET_CAPTION_HIDDEN', indices, hidden });
-        } else if (state.framing) {
-            const edited = captions.map((w, i) => (set.has(i) ? { ...w, captionHidden: hidden } : w));
-            dispatch({ type: 'SET_SUBTITLES', subtitles: defaultSubtitleConfig(edited) });
-        }
-    }, [state.framing, captions, dispatch]);
-
-    // Phrase edits (retype several words, phrase emoji): `update` maps the
-    // current word list to the new one. Same enable-captions fallback as a
-    // single-word edit.
+    // Every caption edit from the transcript: `update` maps the current word list
+    // to the new one. Editing a caption implies wanting captions, so it turns
+    // them on when they are off.
     const handleUpdateCaptions = useCallback((update) => {
         const next = update(state.framing?.subtitles?.captions ?? captions);
         setCaptions(next);
@@ -510,6 +453,18 @@ export default function EditorView({ clip, index, jobId, onClose, onExported }) 
             dispatch({ type: 'SET_SUBTITLES', subtitles: defaultSubtitleConfig(next) });
         }
     }, [state.framing, captions, dispatch]);
+
+    const handleEditWord = useCallback(
+        (wordIndex, patch) => handleUpdateCaptions((words) => words.map((w, i) => (i === wordIndex ? { ...w, ...patch } : w))),
+        [handleUpdateCaptions]
+    );
+
+    // "Remove caption only" / "Restore caption": the burned-in captions drop the
+    // flagged words while the video/audio stays.
+    const handleSetCaptionHidden = useCallback((indices, hidden) => {
+        const set = new Set(indices);
+        handleUpdateCaptions((words) => words.map((w, i) => (set.has(i) ? { ...w, captionHidden: hidden } : w)));
+    }, [handleUpdateCaptions]);
 
     const handleBack = useCallback(() => {
         if (state.dirty && !window.confirm('You have unsaved changes. Leave the editor anyway?')) {
@@ -548,19 +503,23 @@ export default function EditorView({ clip, index, jobId, onClose, onExported }) 
         setPanelOpen(true);
     }, []);
 
+    // editedAt of the latest save made here; state.framing keeps the loaded one.
+    const savedEditedAtRef = useRef(null);
     const saveFraming = useCallback(async () => {
+        const editedAt = new Date().toISOString();
         const res = await fetch(getApiUrl(`/api/clips/${jobId}/${index}/framing`), {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
             // editedAt marks "user has edited this clip in the editor" so card
             // preview/download/share can burn in the full EDL (untouched pipeline
             // framings never get this stamp).
-            body: JSON.stringify({ ...state.framing, editedAt: new Date().toISOString() }),
+            body: JSON.stringify({ ...state.framing, editedAt }),
         });
         if (!res.ok) {
             throw new Error(`Save failed: ${await readErrorMessage(res, `server error ${res.status}`)}`);
         }
-        dispatch({ type: 'MARK_SAVED' });
+        savedEditedAtRef.current = editedAt;
+        dispatch({ type: 'MARK_SAVED', framing: state.framing });
     }, [jobId, index, state.framing, dispatch]);
 
     const handleSave = useCallback(async () => {
@@ -585,6 +544,8 @@ export default function EditorView({ clip, index, jobId, onClose, onExported }) 
         try {
             // Persist the framing first so export and saved state never diverge
             if (state.dirty) await saveFraming();
+            // Read now: a save made while this renders has a newer stamp.
+            const editedAt = savedEditedAtRef.current ?? state.framing.editedAt;
 
             const { filename } = await renderClipOnServer({
                 jobId,
@@ -594,12 +555,13 @@ export default function EditorView({ clip, index, jobId, onClose, onExported }) 
             });
 
             // Promote the rendered file to be the clip's video
-            const applied = await applyRender({ jobId, clipIndex: index, filename });
+            const applied = await applyRender({ jobId, clipIndex: index, filename, editedAt });
             onExported?.(applied.new_video_url, applied.rendered_edited_at);
-            // Deliver the export to the user's browser Downloads folder (the app
-            // also keeps a copy under output/, but the export should "land" where
-            // downloads go). Fetch→blob so it saves instead of navigating.
-            await downloadVideo(getApiUrl(applied.new_video_url), `clip-${index + 1}.mp4`);
+            // The app also keeps a copy under output/, but the export should "land"
+            // where downloads go.
+            const url = getApiUrl(applied.new_video_url);
+            await saveVideo(url, `clip-${index + 1}.mp4`)
+                .catch(() => window.open(url, '_blank')); // ponytail: last-resort, opens in a tab
             track('editor_export_completed', { result_category: 'downloaded' });
         } catch (e) {
             track('editor_export_failed', { failure_category: 'export' });

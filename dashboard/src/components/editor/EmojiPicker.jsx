@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Car, Clock, Flag, Heart, Lightbulb, PawPrint, Pizza, Smile, Trash2, Trophy, X } from 'lucide-react';
 import { animatedSlug, stillUrl, webpUrl } from '@remotion-src/lib/animatedEmoji';
+import { readJson, writeJson } from '../../lib/storage';
 import { EMOJI_CATALOG, EMOJI_TABS, searchEmoji } from './emojiCatalog';
 import useEscape from './useEscape';
 
@@ -21,24 +22,6 @@ const COLS = 9;
 const ROW_PX = 46; // 40px cell + 6px gap
 const HEADER_PX = 30;
 const RECENT_MAX = 18;
-
-// Per-viewer conveniences only (mode, skin tone, recents). Storage can be
-// missing or throw in a private window; the picker works without it.
-function load(key, fallback) {
-    try {
-        const raw = localStorage.getItem(key);
-        return raw == null ? fallback : JSON.parse(raw);
-    } catch {
-        return fallback;
-    }
-}
-function save(key, value) {
-    try {
-        localStorage.setItem(key, JSON.stringify(value));
-    } catch {
-        /* storage unavailable */
-    }
-}
 
 const hasArt = (e) => animatedSlug(e.char) !== null;
 const isPlain = (e) => e.plain;
@@ -143,13 +126,13 @@ function Section({ id, label, items, animated, onPick }) {
  * keyword. When the word already has an emoji it's shown up top with Remove.
  */
 function EmojiPicker({ current, onPick, onRemove, onClose, onInteract }) {
-    const [mode, setMode] = useState(() => (load('emojiPicker.mode', 'animated') === 'regular' ? 'regular' : 'animated'));
+    const [mode, setMode] = useState(() => (readJson('emojiPicker.mode', 'animated') === 'regular' ? 'regular' : 'animated'));
     const [tone, setTone] = useState(() => {
-        const t = load('emojiPicker.tone', 0);
+        const t = readJson('emojiPicker.tone', 0);
         return Number.isInteger(t) && t >= 0 && t <= 5 ? t : 0;
     });
     const [recent, setRecent] = useState(() => {
-        const r = load('emojiPicker.recent', []);
+        const r = readJson('emojiPicker.recent', []);
         return Array.isArray(r) ? r.filter((x) => x && typeof x.char === 'string') : [];
     });
     const [query, setQuery] = useState('');
@@ -163,18 +146,18 @@ function EmojiPicker({ current, onPick, onRemove, onClose, onInteract }) {
 
     const pickMode = (m) => {
         setMode(m);
-        save('emojiPicker.mode', m);
+        writeJson('emojiPicker.mode', m);
         scrollRef.current?.scrollTo({ top: 0 });
     };
     const pickTone = (t) => {
         setTone(t);
         setToneOpen(false);
-        save('emojiPicker.tone', t);
+        writeJson('emojiPicker.tone', t);
     };
 
     const pick = useCallback((char, isAnimated) => {
         const next = [{ char, animated: isAnimated }, ...recent.filter((r) => !(r.char === char && r.animated === isAnimated))].slice(0, 40);
-        save('emojiPicker.recent', next);
+        writeJson('emojiPicker.recent', next);
         setRecent(next);
         onPick(char, isAnimated);
     }, [recent, onPick]);

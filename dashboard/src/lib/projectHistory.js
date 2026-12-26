@@ -5,26 +5,20 @@
 // A missing project in a server response does not prove its files are gone:
 // the server may be having trouble reading them, or looking in another folder.
 
+import { readJson, writeJson } from './storage.js';
+
 const KEY = 'openshorts_projects';
 const MAX = 30;
 
 export function getProjects() {
-  try {
-    const raw = localStorage.getItem(KEY);
-    const list = raw ? JSON.parse(raw) : [];
-    return Array.isArray(list) ? list : [];
-  } catch {
-    return [];
-  }
+  const list = readJson(KEY, []);
+  return Array.isArray(list) ? list : [];
 }
 
 function save(list) {
-  try {
-    localStorage.setItem(KEY, JSON.stringify(list.slice(0, MAX)));
-  } catch {
-    // localStorage full or unavailable — ignore
-  }
-  return list.slice(0, MAX);
+  const kept = list.slice(0, MAX);
+  writeJson(KEY, kept);
+  return kept;
 }
 
 export function addProject({ id, title, type, model, thumb, src, startedAt, kind }) {
