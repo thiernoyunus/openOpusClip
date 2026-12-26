@@ -18,7 +18,6 @@ async function fetchStatus(id) {
 
 // What a status reply changes on the job's card.
 function cardPatch(data) {
-  if (!data) return { status: 'expired' };
   if (data.status === 'completed') {
     return { status: 'completed', clipCount: data.result?.clips?.length || 0, duration_seconds: data.duration_seconds ?? null };
   }
@@ -44,6 +43,12 @@ export function useToolJob(isMine, onCompleted) {
   const [youtubeAuthBusy, setYoutubeAuthBusy] = useState(false);
   const [youtubeAuthError, setYoutubeAuthError] = useState(null);
   const pollFailures = useRef(0);
+  const notFound = useRef({}); // background checks in a row that found no job, by id
+  // Show a card as failed without saving that: a 404 can be temporary, so the
+  // saved card keeps its status and is checked again next time.
+  const showExpired = useCallback((ids) => {
+    setProjects(getProjects().map((p) => (ids.includes(p.id) ? { ...p, status: 'expired' } : p)));
+  }, [setProjects]);
 
   // Follow the job in front.
   useEffect(() => {
@@ -67,7 +72,8 @@ export function useToolJob(isMine, onCompleted) {
       if (data?.logs) setLogs(data.logs);
       const completed = data?.status === 'completed';
       if (data && !completed && data.status !== 'failed') return;
-      setProjects(updateProject(jobId, cardPatch(data)));
+      if (data) setProjects(updateProject(jobId, cardPatch(data)));
+      else showExpired([jobId]);
       setYoutubeAuthRequired(data?.failure_category === 'youtube_auth_required');
       setStatus(completed ? 'complete' : 'error');
       if (completed) {
@@ -80,7 +86,7 @@ export function useToolJob(isMine, onCompleted) {
     poll();
     const interval = setInterval(poll, 2000);
     return () => { cancelled = true; clearInterval(interval); };
-  }, [status, jobId, setProjects, onCompleted]);
+  }, [status, jobId, setProjects, showExpired, onCompleted]);
 
   // Keep the cards of other running jobs up to date (page reloaded or reopened).
   // Keyed on the set of ids, so it restarts only when that set changes.
@@ -93,15 +99,16 @@ export function useToolJob(isMine, onCompleted) {
         try {
           const data = await fetchStatus(id);
           if (cancelled) return;
-          updateProject(id, cardPatch(data));
+          notFound.current[id] = data ? 0 : (notFound.current[id] || 0) + 1;
+          if (data) updateProject(id, cardPatch(data));
         } catch { /* try again next tick */ }
       }
-      if (!cancelled) setProjects(getProjects());
+      if (!cancelled) showExpired(Object.keys(notFound.current).filter((id) => notFound.current[id] >= MAX_POLL_FAILURES));
     };
     tick();
     const interval = setInterval(tick, 2500);
     return () => { cancelled = true; clearInterval(interval); };
-  }, [resumeIds, setProjects]);
+  }, [resumeIds, showExpired]);
 
   // `source` and `fields` as in submitJob; `card` holds extra fields for the
   // project's card.

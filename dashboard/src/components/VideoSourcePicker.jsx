@@ -29,7 +29,7 @@ export default function VideoSourcePicker({ video, multiple = false, prompt, hin
             key={m}
             type="button"
             onClick={() => setMode(m)}
-            className={`flex items-center gap-2 pb-2 transition-all ${mode === m ? 'text-fg border-b-2 border-fg -mb-[14px]' : 'text-muted hover:text-fg'}`}
+            className={`flex items-center gap-2 pb-2 border-b-2 -mb-[14px] transition-all ${mode === m ? 'text-fg border-fg' : 'border-transparent text-muted hover:text-fg'}`}
           >
             <Icon size={17} />
             {label}

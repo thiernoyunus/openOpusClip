@@ -1403,7 +1403,7 @@ function App() {
                       Save
                     </button>
                   </div>
-                  <p className="text-sm text-zinc-400 leading-relaxed">
+                  <div className="text-sm text-zinc-400 leading-relaxed">
                     Get your API key from Soniox to enable multilingual transcription.
                     <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2">
                       <a href="https://console.soniox.com/" target="_blank" rel="noopener noreferrer" className="p-2 border border-white/5 rounded-lg hover:bg-white/5 transition-colors flex flex-col gap-1">
@@ -1419,7 +1419,7 @@ function App() {
                     <span className="text-zinc-400 italic">
                       This key is saved only in your browser. It is sent to the app&apos;s server when a request needs it, and is not stored there.
                     </span>
-                  </p>
+                  </div>
                 </div>
               </div>
 
