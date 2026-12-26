@@ -17,17 +17,18 @@ export function cps(cue) {
   return plain(cue.text).length / dur;
 }
 
-export function issues(cue, rules = RULES) {
+// The rules a subtitle breaks, in words.
+export function issues(cue) {
   const lines = String(cue.text || '').split('\n');
   const out = [];
-  if (lines.length > rules.maxLines) out.push({ key: 'lines', label: `More than ${rules.maxLines} lines` });
+  if (lines.length > RULES.maxLines) out.push(`More than ${RULES.maxLines} lines`);
   const longest = Math.max(0, ...lines.map((l) => l.length));
-  if (longest > rules.maxLine) out.push({ key: 'length', label: `Line over ${rules.maxLine} characters` });
+  if (longest > RULES.maxLine) out.push(`Line over ${RULES.maxLine} characters`);
   const dur = cue.end - cue.start;
-  if (cps(cue) > rules.maxCps) out.push({ key: 'speed', label: 'Too fast to read' });
-  if (dur < rules.minDuration - 0.001) out.push({ key: 'short', label: 'On screen too briefly' });
-  if (dur > rules.maxDuration + 0.001) out.push({ key: 'long', label: `Longer than ${rules.maxDuration} s` });
-  if (!plain(cue.text)) out.push({ key: 'empty', label: 'No translation' });
+  if (cps(cue) > RULES.maxCps) out.push('Too fast to read');
+  if (dur < RULES.minDuration - 0.001) out.push('On screen too briefly');
+  if (dur > RULES.maxDuration + 0.001) out.push(`Longer than ${RULES.maxDuration} s`);
+  if (!plain(cue.text)) out.push('No translation');
   return out;
 }
 
@@ -44,7 +45,8 @@ const BREAK_BEFORE = new Set(['and', 'but', 'or', 'nor', 'so', 'yet', 'because',
   'with', 'without', 'about', 'into', 'upon', 'after', 'before', 'by', 'through', 'between', 'against', 'like', 'than', 'as']);
 const bare = (w) => w.toLowerCase().replace(/^["'“”‘’(]+|["'“”‘’(]+$/g, '');
 
-export function wrap(text, maxLine = RULES.maxLine) {
+export function wrap(text) {
+  const { maxLine } = RULES;
   const t = plain(text);
   if (t.length <= maxLine) return t;
   const words = t.split(' ');
@@ -95,10 +97,23 @@ export function splitCue(cue, at) {
 export function mergeCues(a, b) {
   return {
     ...a,
-    end: b.end,
+    start: Math.min(a.start, b.start),
+    end: Math.max(a.end, b.end),
     text: wrap(`${plain(a.text)} ${plain(b.text)}`),
     source: plain(`${a.source || ''} ${b.source || ''}`),
   };
+}
+
+// Matches typed text in a subtitle as it reads: a space also matches the break
+// between its two lines.
+export const findPattern = (text, flags = 'i') => new RegExp(
+  text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+'), flags,
+);
+
+export function replaceText(text, find, replacement) {
+  // A function, because "$" has a special meaning in a replacement string.
+  const next = text.replace(findPattern(find, 'gi'), () => replacement);
+  return next === text ? text : wrap(next);
 }
 
 let uidCounter = 0;
