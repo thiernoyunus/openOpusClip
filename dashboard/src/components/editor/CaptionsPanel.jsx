@@ -7,7 +7,7 @@ import { getApiUrl } from '../../config';
 import { aiHeaders, hasAiKey } from '../../lib/aiSettings';
 import CaptionPreview from './CaptionPreview';
 import { DEFAULT_EMOJI_SIZE } from '@remotion-src/compositions/Subtitles';
-import { sourceToOutputAll } from '@remotion-src/lib/edl';
+import { sourceToOutputAll } from './wordLookup';
 import { EDITOR_FPS } from './EditorCanvas';
 import { normalizeEmoji } from './emojiCatalog';
 
