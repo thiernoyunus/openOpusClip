@@ -1859,7 +1859,9 @@ def _keep_words(segments, keep):
     """The segments with only the words `keep` accepts, without the ones left empty."""
     kept_segments = []
     for segment in segments:
-        words = segment.get('words', [])
+        words = segment.get('words') or []
+        if not words and not keep(segment):
+            continue  # text without word times: placed by its own start and end
         kept = [w for w in words if keep(w)]
         if len(kept) < len(words):
             timed = [w for w in kept if _has_times(w)]

@@ -116,6 +116,19 @@ def test_the_rest_never_changes_words_already_written_down(monkeypatch):
     assert "partial" not in result and result["language"] == "en"
 
 
+def test_text_without_word_times_is_placed_once_by_its_own_times(monkeypatch):
+    def seg(start, words=True):
+        text = f"s{start}"
+        timed = [{"word": text, "start": start, "end": start + 0.5}]
+        return {"text": text, "start": start, "end": start + 0.5, "words": timed if words else []}
+
+    full = {"segments": [seg(1), seg(50, False), seg(95, False), seg(101), seg(150, False), seg(201)]}
+    monkeypatch.setattr(main, "transcribe_video", lambda path, model: full)
+    part = {"segments": [seg(91), seg(101)], "partial": {"start": 90, "end": 110, "whisper_model": "base"}}
+    result = main.complete_transcript("v", part)
+    assert [s["start"] for s in result["segments"]] == [1, 50, 91, 101, 150, 201]
+
+
 def test_the_rest_of_a_silent_part_is_the_normal_transcript(monkeypatch):
     full = {"segments": [{"text": "a"}], "text": "a"}
     monkeypatch.setattr(main, "transcribe_video", lambda path, model: full)
