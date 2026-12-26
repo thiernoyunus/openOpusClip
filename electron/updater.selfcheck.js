@@ -82,7 +82,7 @@ async function main() {
   assert.equal(prevented, true, 'an install error must restore normal quit handling');
 
   const source = require('node:fs').readFileSync(require.resolve('./main'), 'utf8');
-  assert.match(source, /PYTHONDONTWRITEBYTECODE:\s*'1'/);
+  assert.match(source, /\.\.\.pythonCacheEnv\(/, 'Python must not write inside the signed app');
   console.log('updater self-check passed');
 }
 
