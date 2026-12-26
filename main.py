@@ -1,4 +1,5 @@
 import math
+import contextlib
 import errno
 import time
 import cv2
@@ -17,6 +18,10 @@ import tempfile
 import numpy as np
 from tqdm import tqdm
 import yt_dlp
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # Windows
 from dotenv import load_dotenv
 import json
 from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, SONIOX_SENTENCE_END, release_models, resolve_backend, transcribe
@@ -1412,26 +1417,30 @@ def add_audio_and_save(input_video, temp_video_output, temp_audio_output, final_
         print("\n   ❌ Audio extraction failed (maybe no audio?). Proceeding without audio.")
 
     print("\n   ✨ Step 6: Merging...")
+    # Joined under another name first: a clip file that is there is complete.
+    merged = f"{os.path.splitext(final_output_video)[0]}_temp_merged.mp4"
+    if os.path.exists(merged): os.remove(merged)
     if os.path.exists(temp_audio_output):
         merge_command = [
             'ffmpeg', '-y', '-i', temp_video_output, '-i', temp_audio_output,
-            '-c:v', 'copy', '-c:a', 'copy', final_output_video
+            '-c:v', 'copy', '-c:a', 'copy', merged
         ]
     else:
          merge_command = [
             'ffmpeg', '-y', '-i', temp_video_output,
-            '-c:v', 'copy', final_output_video
+            '-c:v', 'copy', merged
         ]
         
     try:
         run_logged_command(
             merge_command,
             "Merging audio/video",
-            final_output_video,
+            merged,
             check=True,
             failure_stage='finalize',
             failure_code='ffmpeg_merge_error',
         )
+        os.replace(merged, final_output_video)
         print(f"   ✅ Clip saved to {final_output_video}")
     except PipelineFailure:
         print("\n   ❌ Final merge failed.")
@@ -1785,8 +1794,10 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
         'segments': segments_out,
         'faceTracks': face_recorder.to_face_tracks(),
     }
-    with open(framing_output_path, 'w') as f:
+    # Written last and in one step: a clip with a framing file is finished.
+    with open(framing_output_path + '.tmp', 'w') as f:
         json.dump(framing_data, f)
+    os.replace(framing_output_path + '.tmp', framing_output_path)
     print(f"   🎯 Framing metadata saved to {framing_output_path}")
 
     report_stage("reframe", "done")
@@ -3043,6 +3054,8 @@ def inject_translated_subtitles(framing_path, cues):
     import translate as translate_mod
     with open(framing_path) as f:
         framing_data = json.load(f)
+    if framing_data.get('captionsInitialized') or framing_data.get('editedAt'):
+        return  # already added, or the user has edited this clip
     framing_data['subtitles'] = {
         'captions': translate_mod.cue_caption_words(cues),
         'position': 'bottom',
@@ -3094,6 +3107,8 @@ if __name__ == '__main__':
     parser.add_argument('--transcript-file', type=str, default=None, help="More-clips mode: load the transcript from this JSON file instead of transcribing (requires -i). Skips download + transcription; re-runs viral detection on a completed job's saved transcript.")
     parser.add_argument('--exclude-ranges', type=str, default=None, help="More-clips mode: path to a JSON file holding [[start,end],...] ranges already turned into clips. New moments must not overlap these.")
     parser.add_argument('--video-title', type=str, default=None, help="Retry mode: name to give the clips instead of deriving it from the -i file name.")
+    parser.add_argument('--finish-clips', type=str, default=None, help="Retry mode: the failed job's metadata file. Its clip choices are used as they are, and only the clips in --clip-numbers are made.")
+    parser.add_argument('--clip-numbers', type=str, default='', help="Retry mode: the clips still to make, counted from 1, comma separated.")
     parser.add_argument('--input-owned', action='store_true', help="Retry mode: the -i video belongs to this job (an earlier download), so move it into place on success instead of copying.")
 
     parser.add_argument('--analyze-start', type=int, default=None, help="Analysis-only mode: first frame of the window to reframe (requires -i, --analyze-end, --analysis-out).")
@@ -3116,6 +3131,12 @@ if __name__ == '__main__':
     
     output_dir = args.output or os.path.dirname(args.input or '') or '.'
     os.makedirs(output_dir, exist_ok=True)
+    if fcntl:
+        # Held until this process ends, so a restarted server can tell that the
+        # job is still being worked on (app.py _still_running).
+        with contextlib.suppress(OSError):
+            folder_lock = os.open(output_dir, os.O_RDONLY)
+            fcntl.flock(folder_lock, fcntl.LOCK_SH)
 
     # 1. Get Input Video
     report_stage("download", "start")
@@ -3138,6 +3159,8 @@ if __name__ == '__main__':
         # unsanitized '?' would truncate the path and 404. The YouTube branch
         # already sanitizes (download_youtube_video); mirror it here.
         video_title = sanitize_filename(args.video_title or os.path.splitext(os.path.basename(input_video))[0])
+    if args.finish_clips:
+        video_title = os.path.basename(args.finish_clips).removesuffix('_metadata.json')
 
     if not os.path.exists(input_video):
         print(f"❌ Input file not found: {input_video}")
@@ -3160,7 +3183,15 @@ if __name__ == '__main__':
     #    it re-runs viral detection on the same original.mp4, so transcribing
     #    again would be wasted work. Loading it here also proves download +
     #    transcription were skipped for this mode.
-    if args.transcript_file:
+    saved_clips = None
+    if args.finish_clips:
+        with open(args.finish_clips) as f:
+            saved_clips = json.load(f)
+        transcript = saved_clips['transcript']
+        report_stage("transcribe", "start")
+        print("📄 Reusing the saved transcript and clip choices.")
+        report_stage("transcribe", "done")
+    elif args.transcript_file:
         with open(args.transcript_file) as f:
             transcript = json.load(f)
         report_stage("transcribe", "start")
@@ -3273,7 +3304,9 @@ if __name__ == '__main__':
         exclude_ranges = loaded
         print(f"🧭 More-clips mode: excluding {len(exclude_ranges)} already-used range(s).")
 
-    if args.skip_analysis:
+    if saved_clips:
+        clips_data = saved_clips
+    elif args.skip_analysis:
         seg_start = max(0.0, float(args.trim_start)) if args.trim_start is not None else 0.0
         seg_end = min(duration, float(args.trim_end)) if args.trim_end is not None else duration
         if seg_end <= seg_start:
@@ -3345,15 +3378,18 @@ if __name__ == '__main__':
 
         # Translated clips: translate each chosen moment now, before the slow
         # cutting and reframing, so a translation problem fails fast.
-        if translate_clips:
+        if translate_clips and not saved_clips:
             translate_chosen_clips(clips_data, transcript, args)
 
-        # Save metadata
-        clips_data['transcript'] = transcript # Save full transcript for subtitles
-        metadata_file = os.path.join(output_dir, f"{video_title}_metadata.json")
-        with open(metadata_file, 'w') as f:
-            json.dump(clips_data, f, indent=2)
-        print(f"   Saved metadata to {metadata_file}")
+        # Save metadata. A retry leaves the file alone: the app keeps it up to
+        # date with what the user did to the finished clips.
+        if not saved_clips:
+            clips_data['transcript'] = transcript # Save full transcript for subtitles
+            metadata_file = os.path.join(output_dir, f"{video_title}_metadata.json")
+            with open(metadata_file + '.tmp', 'w') as f:
+                json.dump(clips_data, f, indent=2)
+            os.replace(metadata_file + '.tmp', metadata_file)
+            print(f"   Saved metadata to {metadata_file}")
 
         # 5. Process each clip. Clips are fully independent (own cuts, own
         #    output files, thread-local detectors), so run a few in parallel.
@@ -3372,6 +3408,11 @@ if __name__ == '__main__':
             clip_source_path = os.path.join(output_dir, f"{video_title}_clip_{i+1}_source.mp4")
             clip_final_path = os.path.join(output_dir, clip_filename)
             clip_framing_path = os.path.join(output_dir, f"{video_title}_clip_{i+1}.framing.json")
+
+            # A stopped run's half made cut goes first: its ffmpeg may still be
+            # writing to that file.
+            if os.path.exists(clip_source_path):
+                os.remove(clip_source_path)
 
             # Padded cut: the editor's source (extend headroom on both sides)
             # and the bake input (re-encoding for frame precision)
@@ -3510,26 +3551,31 @@ if __name__ == '__main__':
         if clip_workers <= 0:
             clip_workers = auto_clip_workers()
         shorts = clips_data['shorts']
+        to_make = list(enumerate(shorts))
+        if saved_clips:
+            numbers = {int(n) for n in args.clip_numbers.split(',') if n}
+            to_make = [(i, c) for i, c in to_make if i + 1 in numbers]
+            print(f"♻️  Making {len(to_make)} of {len(shorts)} clip(s); the others are finished.")
         report_stage("extract", "start")
-        if clip_workers > 1 and len(shorts) > 1:
-            print(f"\n⚡ Processing {len(shorts)} clips with {clip_workers} parallel workers...")
+        if clip_workers > 1 and len(to_make) > 1:
+            print(f"\n⚡ Processing {len(to_make)} clips with {clip_workers} parallel workers...")
             with ThreadPoolExecutor(max_workers=clip_workers) as pool:
-                results = list(pool.map(lambda ic: process_one_clip_safe(*ic), enumerate(shorts)))
+                results = list(pool.map(lambda ic: process_one_clip_safe(*ic), to_make))
         else:
-            results = [process_one_clip_safe(i, c) for i, c in enumerate(shorts)]
+            results = [process_one_clip_safe(i, c) for i, c in to_make]
         if disk_full.is_set():
             report_failure('extract', 'disk_full')
             sys.exit(2)
         ok = sum(results)
         report_stage("extract", "done")
-        print(f"\n📊 Clips ready: {ok}/{len(shorts)}")
-        if ok < len(shorts):
+        print(f"\n📊 Clips ready: {ok}/{len(to_make)}")
+        if ok < len(to_make):
             # app.py maps shorts[i] -> clip_{i+1}.mp4 by POSITION, so we can't
             # prune failed entries from the metadata without re-pointing the
             # survivors at the wrong files. Fail the job (the serial loop's
             # behavior too — a clip crash killed it); siblings still finished
             # above, so the logs show exactly which clip broke and why.
-            print(f"❌ {len(shorts) - ok} clip(s) failed; failing the job so no broken clip links are served.")
+            print(f"❌ {len(to_make) - ok} clip(s) failed; failing the job so no broken clip links are served.")
             sys.exit(2)
         if translate_clips:
             for i, clip in enumerate(shorts):
