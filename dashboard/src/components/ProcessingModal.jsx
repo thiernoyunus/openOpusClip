@@ -14,6 +14,10 @@ function logColor(line) {
 
 // What Retry reuses, by the stage it restarts from (app.py _retry_point).
 const RETRY_COPY = {
+  clips: {
+    title: 'Retry the unfinished clips',
+    body: 'The finished clips and your edits are kept. Only the clips that are missing are made.',
+  },
   analyze: {
     title: 'Retry from finding clips',
     body: 'The video and transcript are saved, so this skips the download and transcription.',

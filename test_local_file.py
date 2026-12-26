@@ -50,7 +50,10 @@ def test_job_runs_on_our_copy_and_the_original_is_untouched(client, video):
     before = os.stat(video)
     token = hand_over(client, video).json()["token"]
     job = process(client, token).json()["job_id"]
-    copy = server.jobs[job]["cmd"][4]
+    cmd, spec = server.jobs[job]["cmd"], server.jobs[job]["retry_spec"]
+    # Retry builds its command from these parts: nothing missing, nothing twice.
+    assert cmd[3:] == [*spec["input_args"], *spec["option_args"], "-o", cmd[-2], "--claim-folder"]
+    copy = cmd[4]
     assert os.path.basename(copy) == f"{job}_{video.name}"  # same naming as an upload
     assert open(copy, "rb").read() == b"video bytes"
     assert not os.path.samefile(copy, video)

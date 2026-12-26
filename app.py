@@ -30,7 +30,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from ffmpeg_utils import ffprobe_json
+from ffmpeg_utils import RUN_LOCK_FILE, ffprobe_json, lock_folder, media_duration
 from transcription import WHISPER_ALIASES, WHISPER_MODELS
 import llm
 import translate as translate_mod
@@ -304,10 +304,42 @@ def _persist_result(job_id: str) -> None:
         _write_json(os.path.join(out_dir, "result.json"), {
             "status": status,
             **{key: job.get(key) for key in _SNAPSHOT_FIELDS},
-            "retry_spec": job.get("retry_spec") if status == "failed" else None,
+            "retry_spec": job.get("retry_spec") if status != "completed" else None,
         })
     except Exception as e:
         print(f"⚠️ Could not save the project's result ({job_id}): {e}")
+
+def _still_running(output_dir: str) -> bool:
+    """True while a main.py works in this folder, such as one that outlived a
+    crashed server for a moment."""
+    handle = lock_folder(output_dir)
+    if handle is None:
+        return True
+    os.close(handle)
+    return False
+
+
+def _stopped_snapshot(job_id: str, output_dir: str, snap: dict):
+    """What became of a job that was running when the app stopped."""
+    if not snap.get("retry_spec"):
+        return {**snap, "status": "completed"}  # a finished project making more clips
+    if _still_running(output_dir):
+        return None
+    clips = []
+    meta_path, data = _load_metadata(output_dir)
+    if data:
+        snap["result"] = _project_result(job_id, output_dir, meta_path, data, ready_only=True)
+        clips = snap["result"]["clips"]
+        if not any(not clip.get("pending") for clip in clips):
+            snap["result"] = None
+    # main.py removes its checkpoint as the very last thing.
+    if clips and not any(clip.get("pending") for clip in clips) \
+            and not os.path.exists(os.path.join(output_dir, RESUME_FILE)):
+        return {**snap, "status": "completed", "retry_spec": None}
+    _keep_source_for_retry(job_id, snap)
+    return {**snap, "status": "failed", "failure_code": "process_exit",
+            "logs": ["The app was closed while this project was being made."]}
+
 
 def _load_persisted_result(job_id: str):
     """Load a persisted result snapshot from disk, or None."""
@@ -326,6 +358,8 @@ def _load_persisted_result(job_id: str):
                 meta_path, data = _load_metadata(output_dir)
                 if data and len(clips) < len(data.get("shorts") or []):
                     snap["result"] = _project_result(job_id, output_dir, meta_path, data, ready_only=True)
+            if snap.get("status") == "processing":
+                return _stopped_snapshot(job_id, os.path.dirname(path), snap)
             return snap
     except Exception:
         return None
@@ -348,7 +382,7 @@ def _job_from_snapshot(snap: dict) -> dict:
     return {
         "status": snap.get("status", "completed"),
         **{key: snap.get(key) for key in _SNAPSHOT_FIELDS},
-        "logs": [],
+        "logs": snap.get("logs") or [],
         "retry_spec": snap.get("retry_spec"),
     }
 
@@ -359,6 +393,9 @@ def _prune_uploads(now: float) -> None:
         for job in list(jobs.values())
         if job.get("status") in ("queued", "processing") and (job.get("retry_spec") or {}).get("upload_path")
     }
+    # Jobs that were running when the app last stopped and that nobody has opened since.
+    for result_file in glob.glob(os.path.join(glob.escape(OUTPUT_DIR), "*", "result.json")):
+        in_use.add(_read_resume(os.path.dirname(result_file)).get("input_video"))
     for filename in os.listdir(UPLOAD_DIR):
         file_path = os.path.join(UPLOAD_DIR, filename)
         try:
@@ -739,6 +776,7 @@ async def run_job(job_id, job_data):
     jobs[job_id]['status'] = 'processing'
     jobs[job_id]['started_at'] = time.time()
     jobs[job_id]['logs'].append("Job started by worker.")
+    _persist_result(job_id)  # so the project can be retried if the app stops meanwhile
     print(f"🎬 [run_job] Executing command for {job_id}: {' '.join(cmd)}")
     
     try:
@@ -800,12 +838,14 @@ async def run_job(job_id, job_data):
             # Translate jobs write subtitles.json instead of clip metadata.
             if os.path.isfile(os.path.join(output_dir, translate_mod.SUBTITLES_FILE)):
                 jobs[job_id]['result'] = {'translation': True}
+                jobs[job_id]['retry_spec'] = None
                 _persist_result(job_id)
                 return
 
             meta_path, data = _load_metadata(output_dir)
             if data is not None:
                 jobs[job_id]['result'] = _project_result(job_id, output_dir, meta_path, data)
+                jobs[job_id]['retry_spec'] = None
                 _persist_result(job_id)  # snapshot so the project survives a restart
             else:
                 _fail_job(job_id, "No metadata file generated.", stage='finalize', code='metadata_missing')
@@ -928,6 +968,7 @@ def _resume_transcript(output_dir: str, resume: dict):
 def _retry_point(job_id: str, job: dict):
     """Which stage Retry would start from, or None if it cannot retry.
 
+    'clips'      the clips are chosen: only the unfinished ones are made
     'analyze'    video + transcript kept: only the AI step and later rerun
     'transcribe' video kept: transcribe again, no download
     'download'   nothing kept, but the job came from a URL: start over
@@ -938,20 +979,24 @@ def _retry_point(job_id: str, job: dict):
     output_dir = os.path.join(OUTPUT_DIR, job_id)
     resume = _read_resume(output_dir)
     if _resume_source(output_dir, resume):
+        options = spec.get("option_args") or []
+        if "trailer" not in options and "translate" not in options \
+                and glob.glob(os.path.join(glob.escape(output_dir), "*_metadata.json")):
+            return "clips"
         return "analyze" if _resume_transcript(output_dir, resume) else "transcribe"
     if (spec.get("input_args") or [None])[0] == "-u":
         return "download"
     return None
 
 
-def _keep_source_for_retry(job_id: str) -> None:
+def _keep_source_for_retry(job_id: str, job: Optional[dict] = None) -> None:
     """Move a failed job's uploaded video into its folder.
 
     Raw uploads are pruned after UPLOAD_RETENTION_SECONDS; a failed job's
     upload is the only copy Retry can use, so it moves next to the job's
     other files (and resume.json is pointed at it). Best-effort.
     """
-    job = jobs.get(job_id) or {}
+    job = job or jobs.get(job_id) or {}
     upload = (job.get("retry_spec") or {}).get("upload_path")
     if not upload or not os.path.isfile(upload) or not _inside(UPLOAD_DIR, upload):
         return
@@ -1237,7 +1282,7 @@ async def process_endpoint(
         'status': 'queued',
         'source_type': 'youtube_url' if url else 'local_file',
         'logs': [f"Job {job_id} queued."],
-        'cmd': cmd,
+        'cmd': [*cmd, "--claim-folder"],
         'env': env,
         'output_dir': job_output_dir,
         'created_at': time.time(),
@@ -1743,6 +1788,7 @@ async def _run_more_clips_task(job_id: str, ai: "llm.LLMSettings"):
 
 
 RETRY_STAGE_LABELS = {
+    "clips": "Retrying the clips that are not finished (keeping the finished ones)...",
     "analyze": "Retrying from clip detection (reusing the downloaded video and transcript)...",
     "transcribe": "Retrying from transcription (reusing the downloaded video)...",
     "download": "Retrying from the start (the video was not downloaded yet)...",
@@ -1764,7 +1810,7 @@ def _retry_has_saved_data(output_dir: str, job: dict) -> bool:
         except (OSError, ValueError):
             return True
 
-    allowed = {"result.json", RESUME_FILE, "resume_transcript.json"}
+    allowed = {"result.json", RESUME_FILE, "resume_transcript.json", RUN_LOCK_FILE}
     source = _resume_source(output_dir, _read_resume(output_dir))
     if source and os.path.dirname(os.path.abspath(source)) == os.path.abspath(output_dir):
         name = os.path.basename(source)
@@ -1774,7 +1820,8 @@ def _retry_has_saved_data(output_dir: str, job: dict) -> bool:
 
     # A reply saved during a failed AI request is diagnostic, not an edit, and
     # an interrupted yt-dlp download leaves partial and not yet merged files.
-    disposable = re.compile(r"ai_reply_attempt_\d+\.txt|.*\.(part|part-Frag\d+|ytdl|f\d+\.\w+)")
+    # A .json.tmp never replaced the file it was written for.
+    disposable = re.compile(r"ai_reply_attempt_\d+\.txt|.*\.json\.tmp|.*\.(part|part-Frag\d+|ytdl|f\d+\.\w+)")
     try:
         return any(
             name not in allowed and not disposable.fullmatch(name)
@@ -1782,6 +1829,49 @@ def _retry_has_saved_data(output_dir: str, job: dict) -> bool:
         )
     except OSError:
         return True
+
+
+# What main.py may leave behind of a clip it did not finish.
+_UNFINISHED_CLIP_FILES = (".mp4", "_source.mp4", "_temp_video.mp4", "_temp_audio.aac",
+                          "_temp_merged.mp4", "_temp_framing.json", "_temp_framing.json.tmp")
+
+
+def _clips_to_make(output_dir: str):
+    """(metadata path, numbers of the clips a failed job still has to make), or
+    None when anything about its saved clips is unclear and Retry must not run.
+
+    main.py writes a clip's framing file last, so a clip that has one is
+    finished, and may have been edited since. Only clips without one, and
+    without any sign of an edit, are made again."""
+    try:
+        if len(glob.glob(os.path.join(glob.escape(output_dir), "*_metadata.json"))) != 1:
+            return None
+        meta_path, data = _load_metadata(output_dir)
+        if not data["shorts"] or not isinstance(data["transcript"], dict):
+            return None
+        base_name = os.path.basename(meta_path).removesuffix("_metadata.json")
+        source = os.path.basename(_resume_source(output_dir, _read_resume(output_dir)))
+        numbers = []
+        for number, clip in enumerate(data["shorts"], 1):
+            if clip.get("deleted"):
+                continue
+            stem = f"{base_name}_clip_{number}"
+            path = os.path.join(output_dir, stem)
+            if os.path.lexists(path + ".framing.json"):
+                with open(path + ".framing.json") as f:
+                    framing = json.load(f)
+                # The editor saves "clips" in place of "segments".
+                if not (framing.get("clips") or framing.get("segments")) or not media_duration(path + ".mp4") \
+                        or not media_duration(path + "_source.mp4"):
+                    return None
+                continue
+            leftovers = {stem + suffix for suffix in _UNFINISHED_CLIP_FILES} - {source}
+            if clip.get("video_url") or not set(_clip_file_names(output_dir, base_name, number, clip)) <= leftovers:
+                return None
+            numbers.append(number)
+        return meta_path, numbers
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
 
 
 @app.post("/api/jobs/{job_id}/retry")
@@ -1803,7 +1893,13 @@ async def retry_job(job_id: str, request: Request):
     if job.get("status") != "failed":
         raise HTTPException(status_code=400, detail="Only a failed project can be retried.")
 
-    if _retry_has_saved_data(output_dir, job):
+    point = _retry_point(job_id, job)
+    to_make = await asyncio.to_thread(_clips_to_make, output_dir) if point == "clips" else None
+    if jobs.get(job_id) is not job or job.get("status") != "failed":
+        raise HTTPException(status_code=409, detail="This project is already processing.")
+    if _still_running(output_dir):
+        raise HTTPException(status_code=409, detail="This project is still being worked on. Try again in a few minutes.")
+    if to_make is None and _retry_has_saved_data(output_dir, job):
         raise HTTPException(
             status_code=409,
             detail=("Retry was stopped to protect this project's saved clips and edits. "
@@ -1811,17 +1907,16 @@ async def retry_job(job_id: str, request: Request):
                     "Keep this folder, and start a new project with the original video to try again."),
         )
 
-    point = _retry_point(job_id, job)
     if point is None:
         raise HTTPException(status_code=400, detail="This project can't be retried: its video is no longer on this computer. Start a new job instead.")
 
     spec = job["retry_spec"]
     engine = spec.get("transcription_engine") or "whisper"
     soniox_key = request.headers.get("X-Soniox-Key")
-    if point != "analyze" and engine == "soniox" and not soniox_key:
+    if point not in ("clips", "analyze") and engine == "soniox" and not soniox_key:
         raise HTTPException(status_code=400, detail="Missing X-Soniox-Key header")
 
-    cmd = [sys.executable, "-u", "main.py"]
+    cmd = [sys.executable, "-u", "main.py", "--claim-folder"]
     if point == "download":
         cmd.extend(spec["input_args"])
     else:
@@ -1831,7 +1926,10 @@ async def retry_job(job_id: str, request: Request):
             cmd.extend(["--video-title", str(resume["video_title"])])
         if resume.get("input_owned"):
             cmd.append("--input-owned")
-        if point == "analyze":
+        if to_make:
+            meta_path, numbers = to_make
+            cmd.extend(["--finish-clips", meta_path, "--clip-numbers", ",".join(map(str, numbers))])
+        elif point == "analyze":
             cmd.extend(["--transcript-file", _resume_transcript(output_dir, resume)])
     cmd.extend(spec.get("option_args") or [])
     cmd.extend(["-o", output_dir])
@@ -1843,7 +1941,7 @@ async def retry_job(job_id: str, request: Request):
     job.update({
         "status": "queued",
         "logs": [RETRY_STAGE_LABELS[point]],
-        "result": None,
+        "result": job.get("result") if to_make else None,
         "current_stage": None,
         "last_started_stage": None,
         "failure_stage": None,
