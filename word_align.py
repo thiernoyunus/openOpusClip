@@ -236,7 +236,7 @@ def _windows(words):
     return runs
 
 
-def align_segments(segments, audio, sr=SAMPLE_RATE, on_progress=None):
+def align_segments(segments, audio, sr=SAMPLE_RATE):
     """Move each word's start/end (in place, seconds) to where the audio says
     it was said. Returns how many words were moved."""
     words = [w for s in segments for w in s.get("words", [])
@@ -248,7 +248,7 @@ def align_segments(segments, audio, sr=SAMPLE_RATE, on_progress=None):
     sounding = _sounding(audio, sr)
     aligned = set()
     runs = _windows(words)
-    for n, run in enumerate(runs):
+    for run in runs:
         prev_end = words[run[0] - 1]["end"] if run[0] > 0 else 0.0
         next_start = words[run[-1] + 1]["start"] if run[-1] + 1 < len(words) else total
         # Read into the gaps either side, never into a neighbour's word.
@@ -291,8 +291,6 @@ def align_segments(segments, audio, sr=SAMPLE_RATE, on_progress=None):
                 moved += 1
             w["start"], w["end"] = start, end
             aligned.add(k)
-        if on_progress:
-            on_progress(n + 1, len(runs))
     if sounding is not None:
         for k in sorted(aligned):
             w = words[k]

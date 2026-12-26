@@ -72,4 +72,13 @@ assert.equal(
   'social_connect:youtube:unknown:badreasonpath',
 );
 
+assert.equal(scrubText('key xai-abcdefghijklmnop'), 'key [redacted-secret]');
+for (const path of [
+  'C:\\Users\\John Smith\\Videos\\my take.mp4',
+  'C:\\Users\\John Smith',
+  '/Users/محمد/Movies/a.mov',
+  '/Users/Jose\u0301/Movies/clip',
+]) assert.equal(scrubText(path), '[redacted-path]');
+assert.equal(scrubText('upload of فيديو محمد.mp4: failed'), '[redacted-filename]: failed');
+assert.equal(scrubText('Bearer aaaaaaaaaaaa.bbbbbbbb.cccccccc'), '[redacted-secret]');
 console.log('analytics sanitizer self-check passed');

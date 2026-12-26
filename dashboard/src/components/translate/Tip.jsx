@@ -2,21 +2,21 @@ import { cloneElement, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 // A hover tip that shows at once (the browser's own title tip waits about a
-// second). Drawn in a portal so scrolling lists can't clip it.
+// second). Drawn in a portal so scrolling lists can't clip it. The browser sends
+// no hover to a disabled button: give one `pointer-events-none` and a wrapper.
 export default function Tip({ text, children, side = 'top' }) {
   const [at, setAt] = useState(null);
-  if (!text) return children;
   const show = (e) => {
     const r = e.currentTarget.getBoundingClientRect();
     setAt({ x: r.left + r.width / 2, y: side === 'top' ? r.top - 6 : r.bottom + 6 });
   };
   const hide = () => setAt(null);
   const child = cloneElement(children, {
-    onMouseEnter: (e) => { show(e); children.props.onMouseEnter?.(e); },
-    onMouseLeave: (e) => { hide(); children.props.onMouseLeave?.(e); },
-    onFocus: (e) => { show(e); children.props.onFocus?.(e); },
-    onBlur: (e) => { hide(); children.props.onBlur?.(e); },
-    onMouseDown: (e) => { hide(); children.props.onMouseDown?.(e); },
+    onMouseEnter: show,
+    onMouseLeave: hide,
+    onFocus: show,
+    onBlur: hide,
+    onMouseDown: hide,
   });
   return (
     <>

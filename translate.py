@@ -17,7 +17,6 @@ Subtitle Guidelines, the two references broadcast subtitlers use:
   split an article/adjective from its noun or a name; bottom-heavy shape
 """
 
-import glob
 import json
 import os
 import re
@@ -32,6 +31,7 @@ from fractions import Fraction
 import httpx
 
 import llm
+from ffmpeg_utils import ffprobe_json, media_duration
 from reburn import reburn, save_note, stamp
 
 PARALLEL_CALLS = 6  # AI requests in flight at once
@@ -70,11 +70,6 @@ _BREAK_BEFORE = {
 
 def _clean(text):
     return re.sub(r"\s+", " ", str(text or "")).strip()
-
-
-def _plain(text):
-    """The text with line breaks turned back into spaces."""
-    return _clean(str(text or "").replace("\n", " "))
 
 
 # --- 1. Cut the speech into subtitle events -----------------------------------
@@ -173,7 +168,7 @@ def _break_score(left, right):
 
 def wrap(text, max_line=MAX_LINE):
     """Split a subtitle into at most two lines the way broadcast subtitles do."""
-    text = _plain(text)
+    text = _clean(text)
     if len(text) <= max_line:
         return text
     words = text.split(" ")
@@ -200,7 +195,7 @@ def fix_timing(cues, duration=None):
         if 0 < nxt - c["end"] < CLOSE_GAP:
             c["end"] = limit
         # Give fast subtitles a little longer to read, into the pause after them.
-        need = max(MIN_DURATION, len(_plain(c.get("text", ""))) / MAX_CPS)
+        need = max(MIN_DURATION, len(_clean(c.get("text", ""))) / MAX_CPS)
         if c["end"] - c["start"] < need:
             c["end"] = min(c["start"] + need, limit)
         c["end"] = min(c["end"], c["start"] + MAX_DURATION, max(limit, c["start"] + 0.2))
@@ -253,7 +248,7 @@ def _parse_reply(text):
     for it in items:
         if isinstance(it, dict) and "id" in it:
             try:
-                out[int(it["id"])] = _plain(it.get("text"))
+                out[int(it["id"])] = _clean(it.get("text"))
             except (TypeError, ValueError):
                 continue
     return out
@@ -438,7 +433,7 @@ def _range(cues, start=None, end=None):
 def to_srt(cues, include_source=False, start=None, end=None):
     parts = []
     for i, c in enumerate(_range(cues, start, end), 1):
-        if not _plain(c.get("text")) and include_source != "only":
+        if not _clean(c.get("text")) and include_source != "only":
             continue
         parts.append(f"{i}\n{_ts(c['start'])} --> {_ts(c['end'])}\n{_cue_lines(c, include_source)}\n")
     return "\n".join(parts)
@@ -447,7 +442,7 @@ def to_srt(cues, include_source=False, start=None, end=None):
 def to_vtt(cues, include_source=False, start=None, end=None):
     parts = ["WEBVTT\n"]
     for c in _range(cues, start, end):
-        if not _plain(c.get("text")) and include_source != "only":
+        if not _clean(c.get("text")) and include_source != "only":
             continue
         parts.append(f"{_ts(c['start'], '.')} --> {_ts(c['end'], '.')}\n{_cue_lines(c, include_source)}\n")
     return "\n".join(parts)
@@ -520,7 +515,7 @@ def to_ass(cues, width, height, style="netflix", size=1.0, position="bottom",
     lines = []
     for c in _range(cues, start, end):
         text = c.get("text", "")
-        if not _plain(text):
+        if not _clean(text):
             continue
         if any(len(line) > MAX_LINE for line in str(text).split("\n")):
             text = wrap(text)  # a hand-typed long line: break it like the rest
@@ -533,12 +528,10 @@ def to_ass(cues, width, height, style="netflix", size=1.0, position="bottom",
 
 
 def probe_size(path):
-    out = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-         "stream=width,height:stream_side_data=rotation", "-of", "json", path],
-        capture_output=True, text=True, check=True,
-    ).stdout
-    st = (json.loads(out).get("streams") or [{}])[0]
+    info = ffprobe_json(path)
+    if not info:
+        raise RuntimeError(f"Couldn't read the video file {os.path.basename(path)}.")
+    st = next((x for x in info.get("streams", []) if x.get("codec_type") == "video"), {})
     w, h = int(st.get("width") or 1920), int(st.get("height") or 1080)
     rot = 0
     for sd in st.get("side_data_list") or []:
@@ -551,8 +544,15 @@ def probe_size(path):
 ASPECTS = {"original": None, "9:16": (1080, 1920), "1:1": (1080, 1080), "16:9": (1920, 1080), "4:5": (1080, 1350)}
 
 
+def _filter_path(path):
+    """A file path for an ffmpeg filter option. ffmpeg unescapes it twice: as an
+    option value, then as part of the filter graph."""
+    path = re.sub(r"([\\':])", r"\\\1", path.replace("\\", "/"))
+    return re.sub(r"([\\'\[\],;])", r"\\\1", path)
+
+
 def burn(video, cues, out_path, style="netflix", size=1.0, position="bottom", show_source=False,
-         aspect="original", start=None, end=None, fonts_dir=None, on_progress=None):
+         aspect="original", start=None, end=None, on_progress=None):
     """Write an MP4 with the subtitles burned in. Other aspects fit the whole
     picture on a blurred fill of itself (nothing is cropped off a lecture).
     on_progress(fraction) is called as ffmpeg works through the video."""
@@ -564,11 +564,7 @@ def burn(video, cues, out_path, style="netflix", size=1.0, position="bottom", sh
                  show_source=show_source, start=start, end=end)
     with open(ass_path, "w", encoding="utf-8") as f:
         f.write(ass)
-    esc = ass_path.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-    sub = f"subtitles='{esc}'"
-    if fonts_dir and os.path.isdir(fonts_dir):
-        fd = fonts_dir.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-        sub += f":fontsdir='{fd}'"
+    sub = f"subtitles={_filter_path(ass_path)}"
     if target:
         # Blur the fill at a third of the size, then enlarge it: same look, much
         # faster. Every ASPECTS size divides by 3 into even numbers, so the
@@ -583,9 +579,9 @@ def burn(video, cues, out_path, style="netflix", size=1.0, position="bottom", sh
     sound = ["-c:a", "aac", "-b:a", "160k"]
 
     # Exported before with nearly the same subtitles? Redo only what changed.
-    # The tools and fonts count too, so an app update never mixes two looks.
-    tools = [shutil.which("ffmpeg") or "", *sorted(glob.glob(os.path.join(glob.escape(fonts_dir or "-"), "*")))]
-    recipe = [vf.replace(esc, ""), picture, sound, start, end, [stamp(t) for t in tools if os.path.isfile(t)]]
+    # ffmpeg itself counts too, so an app update never mixes two encoders.
+    tool = shutil.which("ffmpeg")
+    recipe = [vf.replace(sub, "subtitles"), picture, sound, start, end, tool and stamp(tool)]
     try:
         origin, tick, steady = _clock(video)
         offset = round(float(start or 0), 3)  # the full export's -ss
@@ -646,25 +642,16 @@ def _clock(video):
     """(time of the file's first moment in seconds, length of one video tick,
     whether the frames are evenly spaced). ffmpeg repeats and drops frames of an
     uneven video, and a part made on its own could do that differently."""
-    out = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-         "stream=time_base,r_frame_rate,avg_frame_rate:format=start_time", "-of", "json", video],
-        capture_output=True, text=True, check=True,
-    ).stdout
-    data = json.loads(out)
-    st = data["streams"][0]
-    return (float(data["format"].get("start_time") or 0), Fraction(st["time_base"]),
+    info = ffprobe_json(video)
+    st = next(x for x in info["streams"] if x.get("codec_type") == "video")
+    return (float(info["format"].get("start_time") or 0), Fraction(st["time_base"]),
             st["r_frame_rate"] == st["avg_frame_rate"])
 
 
 def _span_seconds(video, start, end):
     """Length of the part being exported, or None when it can't be read."""
-    try:
-        dur = float(subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", video],
-            capture_output=True, text=True, check=True,
-        ).stdout.strip())
-    except (subprocess.CalledProcessError, ValueError, OSError):
+    dur = media_duration(video)
+    if dur is None:
         return None
     s = float(start) if start is not None else 0.0
     e = min(float(end), dur) if end is not None else dur

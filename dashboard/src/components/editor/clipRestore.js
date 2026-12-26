@@ -1,13 +1,37 @@
 /**
- * Restoring removed source ranges (the per-word "Restore" in the transcript).
- * Kept apart from useEditorState so it can be checked with plain node.
+ * Cutting source ranges out of the clip list and restoring them (the per-word
+ * "Restore" in the transcript). Kept apart from useEditorState so it can be
+ * checked with plain node.
  */
+
+export const MIN_CLIP_LEN = 2; // frames — keeps every clip seekable / non-degenerate
 
 // Frames of slack when a restored range meets a kept clip: filler cuts are
 // padded by one frame each side, so restoring the word itself should close
 // that 1-frame sliver too. Kept at 1 so a separately removed short word right
 // next to it (always more than a frame long) is never brought back with it.
 const RESTORE_SNAP = 1;
+
+/**
+ * Remove a SOURCE range [a, b) from a clip list: split each overlapping clip at
+ * the boundaries and drop the covered middle. Preserves order; the first
+ * survivor of a split keeps the original id (selection stability), the second
+ * gets a fresh one from `makeId`. Clips touched by nothing pass through unchanged.
+ */
+export function cutRangeFromClips(clips, a, b, makeId) {
+    if (b <= a) return clips;
+    const next = [];
+    for (const c of clips) {
+        const lo = Math.max(c.sourceStart, a);
+        const hi = Math.min(c.sourceEnd, b);
+        if (hi <= lo) { next.push(c); continue; } // no overlap
+        const survivors = [];
+        if (lo - c.sourceStart >= MIN_CLIP_LEN) survivors.push({ ...c, sourceEnd: lo });
+        if (c.sourceEnd - hi >= MIN_CLIP_LEN) survivors.push({ ...c, sourceStart: hi });
+        survivors.forEach((s, i) => next.push(i === 0 ? { ...s, id: c.id } : { ...s, id: makeId() }));
+    }
+    return next;
+}
 
 /** Two clips that differ only in which source frames they play. */
 function sameLook(a, b) {

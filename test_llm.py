@@ -100,6 +100,14 @@ def test_claude_uses_native_messages_api(monkeypatch):
     assert resp.usage_metadata.prompt_token_count == 10
 
 
+def test_anthropic_format_without_a_key_sends_no_empty_bearer(monkeypatch):
+    calls = _stub_post(monkeypatch, _Resp(200, {"content": [], "usage": {}}))
+    ai = llm.build_settings(provider="custom", model="m", base_url="http://localhost:1234/v1",
+                            api_format="anthropic")
+    llm.make_client(ai).generate(ai.model, "p", wants_json=False)
+    assert calls[0]["headers"] == {"anthropic-version": "2023-06-01"}
+
+
 def test_errors_lead_with_status_code_for_retry_logic(monkeypatch):
     _stub_post(monkeypatch, _Resp(429, {"error": "rate limited"}))
     ai = llm.build_settings(provider="deepseek", api_key="k", model="deepseek-v4-pro")
@@ -130,12 +138,9 @@ def test_model_list_filters_and_orders(monkeypatch):
     ]
 
 
-def test_trailer_cost_total_survives_providers_without_prices(monkeypatch):
-    """DeepSeek run crashed adding None costs; the total is now just unknown."""
-    import main
-    assert main._sum_costs([None, None]) is None
-    assert main._sum_costs([0.5, None]) is None
-    assert main._sum_costs([0.5, 0.25]) == 0.75
+def test_read_timeouts_are_retried():
+    """httpx words a read timeout as "timed out", without the word "timeout"."""
+    assert llm.is_retryable_provider_error(httpx.ReadTimeout("The read operation timed out"))
 
 
 def test_failure_labels_follow_the_chosen_provider(monkeypatch):

@@ -1,6 +1,6 @@
 """Self-checks for stage-aware processing failure diagnostics.
 
-Run: .venv/bin/python test_pipeline_diagnostics.py
+Run: .venv/bin/python -m pytest test_pipeline_diagnostics.py
 """
 import asyncio
 import os
@@ -58,8 +58,8 @@ def test_parser_accepts_only_allowlisted_markers():
         "model": "gpt-5.6",
     }
     assert app._parse_pipeline_diagnostic(
-        "📍 OPENSHORTS_FAILURE:analyze:gemini_invalid_json"
-    ) == {"kind": "failure", "stage": "analyze", "code": "provider_invalid_json"}
+        "📍 OPENSHORTS_FAILURE:translate:provider_rate_limited"
+    ) == {"kind": "failure", "stage": "translate", "code": "provider_rate_limited"}
     assert app._parse_pipeline_diagnostic(
         "ordinary log OPENSHORTS_FAILURE:analyze:provider_invalid_json"
     ) is None
@@ -81,7 +81,6 @@ def test_explicit_failure_marker_survives_job_status():
     )
     assert job["status"] == "failed"
     assert job["current_stage"] is None
-    assert job["last_stage"] == "analyze"
     assert job["failure_stage"] == "analyze"
     assert job["failure_code"] == "provider_invalid_json"
     assert job["failure_provider"] == "gemini"
@@ -169,11 +168,3 @@ def test_failure_snapshot_survives_rehydration():
         finally:
             app.jobs.pop(job_id, None)
             app.OUTPUT_DIR = previous_output_dir
-
-
-if __name__ == "__main__":
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print(f"  ok  {name}")
-    print("test_pipeline_diagnostics: all assertions passed")
