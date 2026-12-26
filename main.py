@@ -1851,6 +1851,26 @@ def partial_speech_range(args, duration):
     return (start, end) if end - start <= duration / 2 else None
 
 
+def _has_times(word):
+    return word.get('start') is not None and word.get('end') is not None
+
+
+def _keep_words(segments, keep):
+    """The segments with only the words `keep` accepts, without the ones left empty."""
+    kept_segments = []
+    for segment in segments:
+        words = segment.get('words', [])
+        kept = [w for w in words if keep(w)]
+        if len(kept) < len(words):
+            timed = [w for w in kept if _has_times(w)]
+            if not timed:
+                continue
+            segment = {**segment, 'words': kept, 'start': timed[0]['start'], 'end': timed[-1]['end'],
+                       'text': ' '.join(w['word'].strip() for w in kept)}
+        kept_segments.append(segment)
+    return kept_segments
+
+
 def transcribe_part(video_path, whisper_model, start, end, duration):
     """Transcribe only [start, end) of the video, with times on the whole
     video's clock. result["partial"] says what was covered and how, so app.py
@@ -1867,28 +1887,39 @@ def transcribe_part(video_path, whisper_model, start, end, duration):
     # The cuts can fall inside a word, so the last second at each cut is dropped.
     covered_start = start + 1 if start > 0 else 0.0
     covered_end = end - 1 if end < duration else end
-    segments = []
     for segment in result.get('segments', []):
         for item in (segment, *segment.get('words', [])):
             for key in ('start', 'end'):
                 if item.get(key) is not None:
                     item[key] += start
-        words = segment.get('words', [])
-        kept = [w for w in words if w.get('start') is None or w.get('end') is None
-                or (w['start'] >= covered_start and w['end'] <= covered_end)]
-        if len(kept) < len(words):
-            timed = [w for w in kept if w.get('start') is not None and w.get('end') is not None]
-            if not timed:
-                continue
-            segment.update(words=kept, start=timed[0]['start'], end=timed[-1]['end'],
-                           text=' '.join(w['word'].strip() for w in kept))
-        segments.append(segment)
-    result['segments'] = segments
+    result['segments'] = _keep_words(result.get('segments', []), lambda w: not _has_times(w)
+                                     or (w['start'] >= covered_start and w['end'] <= covered_end))
     result['partial'] = {
         'start': covered_start, 'end': covered_end,
         'whisper_model': whisper_model, 'backend': os.getenv('WHISPER_BACKEND'),
     }
     return result
+
+
+def complete_transcript(video_path, transcript):
+    """The whole video's transcript, given one from transcribe_part. The part
+    already written down keeps its exact words: finished clips show them as
+    captions, and those must not change when the rest is added."""
+    partial = transcript['partial']
+    full = transcribe_video(video_path, partial['whisper_model'])
+    known = _timed_words(transcript)
+    if not known:
+        return full
+    # The 0.2 s and the middle of each word keep a word at the seam from being
+    # lost or doubled when the two runs time it slightly differently.
+    first, last = known[0]['start'], known[-1]['end']
+    before = _keep_words(full['segments'], lambda w: _has_times(w)
+                         and w['start'] < partial['start'] + 0.2 and (w['start'] + w['end']) / 2 < first)
+    after = _keep_words(full['segments'], lambda w: _has_times(w)
+                        and w['end'] > partial['end'] - 0.2 and (w['start'] + w['end']) / 2 > last)
+    full['segments'] = before + transcript['segments'] + after
+    full['text'] = ' '.join(s['text'].strip() for s in full['segments'])
+    return full
 
 
 def transcription_diagnostic_context(whisper_model):
@@ -3164,16 +3195,18 @@ if __name__ == '__main__':
     parser.add_argument('--analyze-end', type=int, default=None, help="Analysis-only mode: end frame (exclusive) of the window.")
     parser.add_argument('--analysis-out', type=str, default=None, help="Analysis-only mode: write framing decisions (segments + faceTracks) for the window to this JSON file and exit.")
 
-    parser.add_argument('--transcribe-out', type=str, default=None, help="Transcript-only mode: write the whole video's transcript to this JSON file and exit (requires -i).")
+    parser.add_argument('--complete-transcript', type=str, default=None, help="Transcript-only mode: add the rest of the video to the partial transcript in this JSON file and exit (requires -i).")
 
     args = parser.parse_args()
 
-    if args.transcribe_out is not None:
+    if args.complete_transcript is not None:
         if not args.input:
-            parser.error("--transcribe-out requires -i/--input")
-        full_transcript = transcribe_video(args.input, args.whisper_model)
-        with open(args.transcribe_out, 'w') as f:
-            json.dump(full_transcript, f)
+            parser.error("--complete-transcript requires -i/--input")
+        with open(args.complete_transcript) as f:
+            saved_transcript = json.load(f)
+        saved_transcript = complete_transcript(args.input, saved_transcript)
+        with open(args.complete_transcript, 'w') as f:
+            json.dump(saved_transcript, f)
         sys.exit(0)
 
     if args.analysis_out is not None:

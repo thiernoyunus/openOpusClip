@@ -2038,7 +2038,7 @@ EXTEND_MAX_SECONDS = 120.0
 
 # "Don't clip" with a short trim transcribes only the trimmed part of a long
 # video (main.transcribe_part). The rest is written down here, once, the first
-# time something needs it: the Extend picker's button, or "Generate more clips".
+# time something needs it: the Extend picker, or "Generate more clips".
 _transcript_fills: Dict[str, Dict] = {}  # job_id -> {"status": "running"|"error", ...}
 _transcript_processes: Dict[str, subprocess.Popen] = {}
 _transcript_fill_lock = threading.Lock()
@@ -2053,7 +2053,8 @@ def _complete_transcript(job_id: str) -> None:
     partial transcript then stays as it was."""
     output_dir = os.path.join(OUTPUT_DIR, job_id)
     with _transcript_fill_lock:
-        partial = (_load_metadata(output_dir)[1].get("transcript") or {}).get("partial")
+        transcript = _load_metadata(output_dir)[1].get("transcript") or {}
+        partial = transcript.get("partial")
         if not partial:
             return
         out = os.path.join(output_dir, ".full_transcript.json")
@@ -2061,11 +2062,11 @@ def _complete_transcript(job_id: str) -> None:
         if partial.get("backend"):
             env["WHISPER_BACKEND"] = partial["backend"]
         try:
+            _write_json(out, transcript)
             proc = subprocess.Popen(
                 [sys.executable, "-u", os.path.join(os.path.dirname(os.path.abspath(__file__)), "main.py"),
                  "-i", os.path.join(output_dir, "original.mp4"),
-                 "--whisper-model", partial.get("whisper_model") or "base",
-                 "--transcribe-out", out],
+                 "--complete-transcript", out],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, start_new_session=True)
             _transcript_processes[job_id] = proc  # deleting the project stops it
             if not os.path.isdir(output_dir):  # deleted just now

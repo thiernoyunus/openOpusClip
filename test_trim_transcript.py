@@ -90,6 +90,39 @@ def test_words_at_the_ends_of_the_video_are_kept(monkeypatch):
     assert (result["partial"]["start"], result["partial"]["end"]) == (0, 100)
 
 
+def test_the_rest_never_changes_words_already_written_down(monkeypatch):
+    def seg(*words):
+        return {"text": " ".join(w for w, _, _ in words), "start": words[0][1], "end": words[-1][2],
+                "words": [{"word": w, "start": s, "end": e} for w, s, e in words]}
+
+    part = {"segments": [seg(("clip", 11.02, 11.3), ("words", 12, 13)), seg(("last", 18.5, 19.1))],
+            "partial": {"start": 11, "end": 19.2, "whisper_model": "small", "backend": None}}
+    # The second run hears the clip differently and times the words at the
+    # seams ("clip", "last") a little earlier or later.
+    full = {"language": "en", "segments": [
+        seg(("start", 1, 2), ("edge", 10.8, 11.01), ("clip", 10.98, 11.28), ("birds", 12, 13)),
+        seg(("last", 18.6, 19.25), ("cut", 19.15, 19.6), ("end", 28, 29)), {"text": "", "start": 5, "end": 5, "words": [
+            {"word": "?", "start": None, "end": None}]}]}
+
+    def fake(path, model):
+        assert model == "small"
+        return full
+
+    monkeypatch.setattr(main, "transcribe_video", fake)
+    result = main.complete_transcript("v", part)
+    assert result["segments"][1:3] == part["segments"]
+    assert result["text"] == "start edge clip words last cut end"
+    assert (result["segments"][0]["end"], result["segments"][3]["start"]) == (11.01, 19.15)
+    assert "partial" not in result and result["language"] == "en"
+
+
+def test_the_rest_of_a_silent_part_is_the_normal_transcript(monkeypatch):
+    full = {"segments": [{"text": "a"}], "text": "a"}
+    monkeypatch.setattr(main, "transcribe_video", lambda path, model: full)
+    part = {"segments": [], "partial": {"start": 1, "end": 2, "whisper_model": "base"}}
+    assert main.complete_transcript("v", part) is full
+
+
 @pytest.fixture
 def project(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "OUTPUT_DIR", str(tmp_path))
@@ -108,12 +141,13 @@ def _finished(code, log=b""):
 
 def test_complete_keeps_edits_made_meanwhile(project, monkeypatch):
     def run(cmd, env=None, **kw):
-        assert cmd[cmd.index("--whisper-model") + 1] == "small"
         assert env["WHISPER_BACKEND"] == "cohere"
         meta = json.loads(project.read_text())
         meta["shorts"][0]["edited"] = True
         project.write_text(json.dumps(meta))
-        with open(cmd[cmd.index("--transcribe-out") + 1], "w") as f:
+        with open(cmd[cmd.index("--complete-transcript") + 1]) as f:
+            assert json.load(f) == meta["transcript"]
+        with open(cmd[cmd.index("--complete-transcript") + 1], "w") as f:
             json.dump({"segments": [1, 2]}, f)
         return _finished(0)
 
