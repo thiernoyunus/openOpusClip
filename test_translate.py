@@ -183,8 +183,8 @@ def test_second_export_redoes_only_what_changed():
             # Same picture as a full export, frame by frame (a subtitle that
             # switched one frame early or late would score far below this).
             log = os.path.join(d, "ssim.log")
-            subprocess.run(["ffmpeg", "-v", "error", "-i", again, "-i", full, "-lavfi", f"ssim=stats_file={log}",
-                            "-f", "null", "-"], check=True)
+            subprocess.run(["ffmpeg", "-v", "error", "-i", again, "-i", full, "-lavfi", "ssim=stats_file=ssim.log",
+                            "-f", "null", "-"], check=True, cwd=d)  # a Windows path would need escaping
             with open(log) as f:
                 scores = [float(line.split("All:")[1].split()[0]) for line in f]
             assert len(scores) == len(_packet_times(full)) and min(scores) > 0.97, min(scores)
