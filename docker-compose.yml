@@ -9,7 +9,6 @@ services:
     volumes:
       - .:/app
       - /app/__pycache__
-      - ./output:/app/output
     environment:
       - RENDER_SERVICE_URL=http://renderer:3100
       - CHATGPT_CALLBACK_HOST=0.0.0.0
@@ -27,6 +26,8 @@ services:
       - ./dashboard:/app
       - ./remotion:/remotion:ro
       - /app/node_modules
+    environment:
+      - VITE_PROXY_BACKEND=http://backend:8000
     restart: unless-stopped
     depends_on:
       - backend
@@ -37,13 +38,14 @@ services:
       dockerfile: render-service/Dockerfile
     container_name: openshorts-renderer
     ports:
-      - "3100:3100"
+      - "127.0.0.1:3100:3100"
     volumes:
       - ./output:/output
     environment:
       - REMOTION_BUNDLE_PATH=/app/remotion
       - OUTPUT_DIR=/output
       - PORT=3100
+      - HOST=0.0.0.0
     restart: unless-stopped
     depends_on:
       - backend

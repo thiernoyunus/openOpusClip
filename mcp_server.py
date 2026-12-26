@@ -82,12 +82,8 @@ def _json(r):
 def process_video(
     url: str,
     acknowledged: bool = True,
-    num_clips: int = 5,
     api_key: str = "",
-    language: str = "",
     aspect_ratio: str = "9:16",
-    caption_style: str = "",
-    framing: str = "auto",
 ) -> str:
     """Submit a YouTube URL for processing into short clips.
 
@@ -102,16 +98,9 @@ def process_video(
     data = {
         "url": url,
         "acknowledged": True,
-        "numClips": num_clips,
         "aspect_ratio": aspect_ratio,
-        "framingMode": framing,
     }
     headers = {"X-Gemini-Key": api_key}
-    if language:
-        data["language"] = language
-    if caption_style:
-        data["captionStyle"] = caption_style
-
     with _client(headers=headers) as c:
         r = c.post(_url("/api/process"), json=data)
         return _json(r)
@@ -120,9 +109,7 @@ def process_video(
 def upload_and_process(
     file_path: str,
     acknowledged: bool = True,
-    num_clips: int = 5,
     api_key: str = "",
-    language: str = "",
 ) -> str:
     """Upload a local video file and process it into short clips.
 
@@ -136,19 +123,12 @@ def upload_and_process(
     if not os.path.isfile(file_path):
         return f"Error: file not found: {file_path}"
 
-    data = {
-        "numClips": num_clips,
-        "acknowledged": "true",
-    }
-    if language:
-        data["language"] = language
-
     headers = {"X-Gemini-Key": api_key}
     with _client(headers=headers) as c:
         with open(file_path, "rb") as f:
             r = c.post(
                 _url("/api/process"),
-                data=data,
+                data={"acknowledged": "true"},
                 files={"file": (os.path.basename(file_path), f)},
             )
             return _json(r)
@@ -221,7 +201,7 @@ def extend_clip(
     with _client(timeout=10) as c:
         r = c.post(
             _url(f"/api/clips/{job_id}/{clip_index}/extend"),
-            json={"startSec": start_sec, "endSec": end_sec},
+            json={"start_sec": start_sec, "end_sec": end_sec},
         )
         return _json(r)
 
@@ -229,26 +209,24 @@ def extend_clip(
 # ── AI features ────────────────────────────────────────────────────────
 
 
-def generate_captions(
-    job_id: str,
-    clip_index: int,
-    style: str = "default",
-    api_key: str = "",
-) -> str:
-    """Generate styled captions. style: default, karaoke, bold, minimal, neon, glow."""
+def _clip_words(client, job_id: str, clip_index: int) -> list:
+    r = client.get(_url(f"/api/clip/{job_id}/{clip_index}/transcript"))
+    r.raise_for_status()
+    return r.json()["captions"]
+
+
+def generate_captions(job_id: str, clip_index: int, api_key: str = "") -> str:
+    """Pick emojis and highlight words for a clip's captions, by word position."""
     api_key = _gemini_key(api_key)
-    headers = {}
-    if api_key:
-        headers["X-Gemini-Key"] = api_key
     with _client(timeout=120) as c:
+        try:
+            words = _clip_words(c, job_id, clip_index)
+        except httpx.HTTPStatusError as e:
+            return _json(e.response)
         r = c.post(
             _url("/api/captions/enhance"),
-            json={
-                "jobId": job_id,
-                "clipIndex": clip_index,
-                "style": style,
-            },
-            headers=headers,
+            json={"words": [w["text"] for w in words]},
+            headers={"X-Gemini-Key": api_key} if api_key else {},
         )
         return _json(r)
 
@@ -257,12 +235,13 @@ def suggest_broll(job_id: str, clip_index: int, api_key: str = "") -> str:
     """Suggest B-roll footage ideas for a clip with timecodes and descriptions."""
     api_key = _gemini_key(api_key)
     with _client(timeout=120) as c:
+        try:
+            words = _clip_words(c, job_id, clip_index)
+        except httpx.HTTPStatusError as e:
+            return _json(e.response)
         r = c.post(
             _url("/api/broll/suggest"),
-            json={
-                "jobId": job_id,
-                "clipIndex": clip_index,
-            },
+            json={"words": [{"text": w["text"], "startMs": w["startMs"]} for w in words]},
             headers={"X-Gemini-Key": api_key} if api_key else {},
         )
         return _json(r)
@@ -278,21 +257,34 @@ def social_post(
     caption: str,
     schedule: str = "",
     zernio_key: str = "",
+    account_id: str = "",
 ) -> str:
-    """Publish or schedule a clip. platform: tiktok, instagram, youtube."""
-    headers = {}
-    if zernio_key:
-        headers["X-Zernio-Key"] = zernio_key
-    data = {
-        "jobId": job_id,
-        "clipIndex": clip_index,
-        "platform": platform,
-        "caption": caption,
-    }
-    if schedule:
-        data["scheduledAt"] = schedule
-    with _client(timeout=30) as c:
-        r = c.post(_url("/api/social/post"), json=data, headers=headers)
+    """Publish or schedule a clip to one connected account.
+
+    platform: tiktok, instagram, youtube. schedule: ISO-8601 time in UTC, empty to publish now.
+    account_id: an id from social_accounts, needed only when the platform has several accounts.
+    """
+    if not zernio_key:
+        return "Error: zernio_key is required"
+    with _client(timeout=300) as c:  # the video uploads during this call
+        r = c.get(_url("/api/social/accounts"), headers={"X-Zernio-Key": zernio_key})
+        if r.status_code != 200:
+            return _json(r)
+        accounts = [{"accountId": a["id"], "platform": platform} for a in r.json()["accounts"]
+                    if a["platform"] == platform and a["isActive"] and account_id in ("", a["id"])]
+        if not accounts:
+            return f"Error: no connected {platform} account"
+        if len(accounts) > 1:
+            ids = ", ".join(a["accountId"] for a in accounts)
+            return f"Error: several {platform} accounts are connected, pass account_id (one of: {ids})"
+        r = c.post(_url("/api/social/post"), json={
+            "job_id": job_id,
+            "clip_index": clip_index,
+            "api_key": zernio_key,
+            "accounts": accounts,
+            "description": caption,
+            "scheduled_date": schedule or None,
+        })
         return _json(r)
 
 

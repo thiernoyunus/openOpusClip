@@ -45,25 +45,11 @@ async function main() {
     packaged: true,
   });
 
-  const delivered = await telemetry.capture('survey sent', {
-    category: 'bug',
-    detail: 'Export freezes after clicking save. API key: AIza12345678901234567890123456789012345',
-    sessionId: '019fdfec-e7a0-7230-bf66-23721d3d8bc7',
-    submissionId: '019fdfec-e7a0-7230-bf66-23721d3d8bc8',
-  });
-
-  assert.equal(delivered, true, 'feedback delivery must be acknowledged');
-  assert.equal(captured.length, 1, 'feedback must use the proven Electron telemetry transport');
-  assert.equal(captured[0].event, 'survey sent');
-  assert.equal(captured[0].properties.$survey_id, '019f9b37-0d93-0000-f07e-c4f19c01caa8');
-  assert.equal(captured[0].properties.$survey_submission_id, '019fdfec-e7a0-7230-bf66-23721d3d8bc8');
-  assert.equal(captured[0].properties['$survey_response_7b090021-a54b-46c7-bb6e-b63344919e93'], 'Something broke');
-  assert.match(captured[0].properties['$survey_response_c05020a8-b34e-4da3-b246-14261967456e'], /Export freezes after clicking save/);
-  assert.doesNotMatch(captured[0].properties['$survey_response_c05020a8-b34e-4da3-b246-14261967456e'], /AIza/);
-  assert.match(captured[0].properties['$survey_response_c05020a8-b34e-4da3-b246-14261967456e'], /\[redacted-secret\]/);
-  assert.equal(captured[0].properties.$survey_questions[0].response, 'Something broke');
-  assert.equal(captured[0].properties.$session_id, '019fdfec-e7a0-7230-bf66-23721d3d8bc7');
-  assert.equal(flushes, 1, 'feedback must be flushed before success is shown');
+  assert.equal(await telemetry.capture('desktop_app_started', { stage: 'application' }), true);
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].event, 'desktop_app_started');
+  assert.equal(captured[0].properties.stage, 'application');
+  assert.equal(flushes, 1, 'an event must be flushed before capture resolves');
 
   assert.equal(await telemetry.capture('not_allowed', {}), false);
 
@@ -106,8 +92,8 @@ async function main() {
           },
         },
         ipcRenderer: {
-          invoke(channel, payload) {
-            invocations.push({ channel, payload });
+          invoke(channel) {
+            invocations.push(channel);
             return Promise.resolve(true);
           },
         },
@@ -115,21 +101,12 @@ async function main() {
     },
     Object,
   });
-  assert.equal(await exposedBridges.openOpusTelemetry.captureFeedback({
-    category: 'bug',
-    detail: 'Bridge check',
-    sessionId: '019fdfec-e7a0-7230-bf66-23721d3d8bc7',
-    submissionId: '019fdfec-e7a0-7230-bf66-23721d3d8bc8',
-  }), true);
-  assert.equal(invocations[0].channel, 'open-opus-telemetry:capture-feedback');
-  assert.equal(invocations[0].payload.detail, 'Bridge check');
-  assert.equal(invocations[0].payload.sessionId, '019fdfec-e7a0-7230-bf66-23721d3d8bc7');
-  assert.equal(invocations[0].payload.submissionId, '019fdfec-e7a0-7230-bf66-23721d3d8bc8');
-
+  await exposedBridges.openOpusTelemetry.getContext();
   await exposedBridges.openOpusYouTube.getStatus();
   await exposedBridges.openOpusYouTube.signIn();
   await exposedBridges.openOpusYouTube.signOut();
-  assert.deepEqual(invocations.slice(1).map(({ channel }) => channel), [
+  assert.deepEqual(invocations, [
+    'open-opus-telemetry:get-context',
     'open-opus-youtube:get-status',
     'open-opus-youtube:sign-in',
     'open-opus-youtube:sign-out',

@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Turn a finished square logo image into the desktop app icons.
 
-Unlike make-icon.py (which composes the logo onto a generated tile), this takes
-an image that is ALREADY a complete icon design (background + centered mark) and
-just gives it the rounded-square macOS shape: resize to 1024, mask the corners
+Takes an image that is already a complete icon design (background + centered
+mark) and gives it the rounded-square macOS shape: resize to 1024, mask the corners
 with a Big Sur-style squircle so the corners are transparent, then build the
 .icns via the native sips/iconutil pipeline and the .ico via Pillow.
 

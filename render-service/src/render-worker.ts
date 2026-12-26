@@ -9,10 +9,14 @@ import {
   type X264Preset,
 } from "@remotion/renderer";
 import { getBundleLocation } from "./bundle.js";
-import { renderJobs } from "./server.js";
 import { ensureSourceProxy, localSourcePath } from "./source-proxy.js";
 import { fastExport, whyNotFast } from "./fast-export.js";
 import { makeSliceDir, pickSliceFrames } from "./slicing.js";
+
+// Shared with the backend: job folders are read from and exports written here.
+export const OUTPUT_DIR = path.resolve(
+  process.env.OUTPUT_DIR || path.join(import.meta.dirname, "../../output")
+);
 
 // --- Render performance tuning (env-overridable) ---
 
@@ -26,11 +30,11 @@ const CORES = os.availableParallelism();
 // Concurrency = number of parallel headless-Chrome tabs capturing frames.
 // Half the logical cores by default — all-cores roughly doubles throughput on
 // a render-dedicated box but starves shared laptops. Set RENDER_CONCURRENCY
-// (integer) to raise it on dedicated hardware.
+// (integer, at most the core count) to raise it on dedicated hardware.
 const RENDER_CONCURRENCY: number = (() => {
   const raw = process.env.RENDER_CONCURRENCY;
   const parsed = raw ? parseInt(raw, 10) : NaN;
-  if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  if (Number.isFinite(parsed) && parsed > 0) return Math.min(parsed, CORES);
   return Math.max(1, Math.floor(CORES / 2));
 })();
 
@@ -106,37 +110,40 @@ const RENDER_GL: OpenGlRenderer | null = (() => {
 // e.g. a packaged app bundling its own browser. Unset = default behavior.
 const RENDER_BROWSER_EXECUTABLE = process.env.REMOTION_BROWSER_EXECUTABLE || undefined;
 
-export interface RenderParams {
+export interface RenderJob {
   renderId: string;
   jobId: string;
   clipIndex: number;
-  props: {
-    videoUrl: string;
-    durationInFrames: number;
-    fps: number;
-    width: number;
-    height: number;
-    subtitles: unknown;
-    hook: unknown;
-    effects: unknown;
-    sourceVideoUrl: string | null;
-    framing: unknown;
-  };
+  status: "queued" | "rendering" | "done" | "error";
+  progress: number;
+  outputUrl?: string;
+  error?: string;
 }
+
+export type RenderProps = {
+  videoUrl: string;
+  durationInFrames: number;
+  fps: number;
+  width: number;
+  height: number;
+  subtitles: unknown;
+  sourceVideoUrl: string | null;
+  framing: unknown;
+};
 
 /**
  * Exports without screenshotting every frame (see fast-export.ts). False = this
  * clip can't be done that way, or it went wrong: use the normal export.
  */
 async function tryFastExport(
-  { renderId, props }: RenderParams,
+  renderId: string,
+  props: RenderProps,
   serveUrl: string,
-  outputDir: string,
   outputLocation: string,
   setProgress: (percent: number) => void
 ): Promise<boolean> {
   try {
-    const source = props.sourceVideoUrl && localSourcePath(props.sourceVideoUrl, outputDir);
+    const source = props.sourceVideoUrl && localSourcePath(props.sourceVideoUrl, OUTPUT_DIR);
     const reason = whyNotFast(props) ?? (source ? null : "source is not a local file");
     if (reason || !source) {
       console.log(`[render-worker] ${renderId} normal export: ${reason}`);
@@ -165,17 +172,11 @@ async function tryFastExport(
 }
 
 /**
- * Executes a Remotion render in the background.
- * Updates the in-memory render job map with progress and final status.
+ * Executes a Remotion render in the background. Writes progress and the final
+ * status to `job`; never throws.
  */
-export async function executeRender(params: RenderParams): Promise<void> {
-  const { renderId, jobId, clipIndex, props } = params;
-  const job = renderJobs.get(renderId);
-
-  if (!job) {
-    console.error(`[render-worker] Job ${renderId} not found in map`);
-    return;
-  }
+export async function executeRender(job: RenderJob, props: RenderProps): Promise<void> {
+  const { renderId, jobId, clipIndex } = job;
 
   try {
     job.status = "rendering";
@@ -187,19 +188,14 @@ export async function executeRender(params: RenderParams): Promise<void> {
 
     const bundleLocation = getBundleLocation();
 
-    // Determine output directory and file path
-    const outputDir = process.env.OUTPUT_DIR
-      ? path.resolve(process.env.OUTPUT_DIR)
-      : path.resolve(import.meta.dirname, "../../output");
-
-    const jobOutputDir = path.join(outputDir, jobId);
+    const jobOutputDir = path.join(OUTPUT_DIR, jobId);
     fs.mkdirSync(jobOutputDir, { recursive: true });
 
     const timestamp = Date.now();
     const outputFileName = `remotion_${clipIndex}_${timestamp}.mp4`;
     const outputLocation = path.join(jobOutputDir, outputFileName);
 
-    const fast = await tryFastExport(params, bundleLocation, outputDir, outputLocation, (p) => (job.progress = p));
+    const fast = await tryFastExport(renderId, props, bundleLocation, outputLocation, (p) => (job.progress = p));
     if (fast) {
       job.status = "done";
       job.progress = 100;
@@ -215,7 +211,7 @@ export async function executeRender(params: RenderParams): Promise<void> {
           sourceVideoUrl: await ensureSourceProxy({
             sourceUrl: props.sourceVideoUrl,
             framing: props.framing,
-            outputDir,
+            outputDir: OUTPUT_DIR,
           }),
         }
       : props;
@@ -371,7 +367,7 @@ export async function executeRender(params: RenderParams): Promise<void> {
         onProgress: ({ renderedFrames }) => reportProgress(0, renderedFrames),
       });
 
-    const sliceDir = browsers > 1 ? makeSliceDir(outputDir) : null;
+    const sliceDir = browsers > 1 ? makeSliceDir(OUTPUT_DIR) : null;
     if (browsers > 1 && !sliceDir) {
       console.warn(
         `[render-worker] No temp folder without ' or | in its path; using one browser`
@@ -392,7 +388,7 @@ export async function executeRender(params: RenderParams): Promise<void> {
         );
         drawn.fill(0);
         job.progress = 0;
-        await renderInOneBrowser(Math.min(RENDER_CONCURRENCY, CORES));
+        await renderInOneBrowser(RENDER_CONCURRENCY);
       }
     }
 

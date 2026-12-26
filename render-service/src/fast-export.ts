@@ -14,7 +14,7 @@ import type { FromSlice, Plan, SliceJob, Source, TextLayer, ToSlice } from "./fa
 /**
  * Fast export: the normal export screenshots a browser for every single frame,
  * which is nearly all of the waiting. Here the browser only draws the text
- * (captions, hook, text boxes) and only once per distinct picture of it; ffmpeg
+ * (captions, text boxes) and only once per distinct picture of it; ffmpeg
  * cuts and scales the footage, and this file lays the two on top of each other.
  *
  * Only for exports it can reproduce faithfully: whyNotFast(), checkSource() and
@@ -68,7 +68,6 @@ export const whyNotFast = (p: any): string | null => {
     clips.flatMap((c) => Object.keys(c)).find((k) => !KNOWN_CLIP.has(k)) ??
     Object.keys(f.transitions ?? {}).find((k) => !KNOWN_TRANSITIONS.has(k));
   if (unknown) return `unknown setting ${unknown}`;
-  if (p.effects?.segments?.length) return "video effects";
   if (f.broll?.length || f.overlays?.length) return "b-roll or image overlays";
   if (f.music || f.audio?.length) return "added music or sounds";
   if (f.transitions?.cutCrossfade && f.transitions.cutStyle === "zoom") return "zoom cuts";
