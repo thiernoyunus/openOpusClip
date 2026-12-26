@@ -22,13 +22,16 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 
 import httpx
 
 import llm
 from ffmpeg_utils import ffprobe_json, media_duration
 
+PARALLEL_CALLS = 6  # AI requests in flight at once
 MAX_LINE = 42
 MAX_LINES = 2
 MAX_CPS = 20.0
@@ -216,7 +219,7 @@ Rules:
 - Qur'an verses: give a faithful meaning translation; do not invent verse references.
 - Do not add a translation for words that were not said.
 {notes}
-Earlier events, already translated (for context only, do not return them):
+Earlier events (for context only, do not return them; reuse the wording of the translated ones for the same terms):
 {context}
 
 Events to translate (JSON):
@@ -274,10 +277,18 @@ def _is_temporary(error):
             or re.match(r"5\d\d\b", str(error)) is not None)
 
 
+def parallel_calls(client):
+    """Requests to send at once: one for a model running on this computer (it
+    answers one at a time, and queued requests could time out), else several."""
+    url = getattr(getattr(client, "settings", None), "base_url", None) or ""
+    return 1 if re.search(r"//(localhost|127\.|0\.0\.0\.0|\[::1\]|host\.docker\.internal)", url) else PARALLEL_CALLS
+
+
 def translate_events(events, client, model, source="the spoken language", target="English",
                      notes="", batch=60, context_n=8, retries=3, log=print, prior=None,
                      max_wait=240, stop=None):
-    """Fill events[i]['text'] with the translation, batch by batch.
+    """Fill events[i]['text'] with the translation. The first batch goes alone,
+    then the rest go out side by side.
 
     prior: already-translated events before these ({source, text}), shown to
     the model as context for the first batch.
@@ -286,10 +297,18 @@ def translate_events(events, client, model, source="the spoken language", target
     stop: a threading.Event; once set, no further AI call is made, waits end
     at once and Stopped is raised."""
     notes_block = f"\nUser instructions / glossary (follow these):\n{notes.strip()}\n" if notes and notes.strip() else ""
-    for b in range(0, len(events), batch):
+    done, lock = 0, threading.Lock()
+
+    def one_batch(b):
+        nonlocal done
         chunk = events[b:b + batch]
         before = (list(prior or []) + events[:b])[-context_n:]
         ctx = [{"source": e["source"], "translation": e.get("text", "")} for e in before]
+        if b and not ctx[-1]["translation"]:
+            # The batch before is still being translated: give its words, plus
+            # the end of the first batch so names, terms and tone stay the same.
+            ctx = [{"source": e["source"], "translation": e["text"]}
+                   for e in events[:batch][-context_n:]] + [{"source": c["source"]} for c in ctx]
         payload = [{
             "id": b + i,
             "source": e["source"],
@@ -332,7 +351,32 @@ def translate_events(events, client, model, source="the spoken language", target
             raise RuntimeError(f"Translation incomplete after {retries} tries: {last}")
         for i, e in enumerate(chunk):
             e["text"] = got.get(b + i, "")
-        log(f"🌐 Translated {min(b + batch, len(events))}/{len(events)} subtitles")
+        with lock:
+            done += len(chunk)
+            log(f"🌐 Translated {done}/{len(events)} subtitles")
+
+    starts = list(range(0, len(events), batch))
+    if starts:
+        one_batch(starts.pop(0))
+    if starts:
+        pool = ThreadPoolExecutor(max_workers=parallel_calls(client))
+        jobs = {b: pool.submit(one_batch, b) for b in starts}
+        try:
+            # Stop at the first failure, wherever it is in the queue.
+            finished, _ = wait(jobs.values(), return_when=FIRST_EXCEPTION)
+            for job in finished:
+                job.result()
+        except Exception as e:
+            pool.shutdown(cancel_futures=True)
+            if not _is_temporary(e):
+                raise
+            # Too much at once for this provider: finish one request at a time.
+            log("   ⏳ The AI provider is busy, sending one request at a time...")
+            for b, job in jobs.items():
+                if job.cancelled() or job.exception():
+                    one_batch(b)
+        finally:
+            pool.shutdown(cancel_futures=True)
     return events
 
 

@@ -4,6 +4,8 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -247,6 +249,75 @@ def test_app_calls_use_the_interactive_cap():
     # Both places a person waits on (retranslate a line, extend a clip).
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py"), encoding="utf-8") as f:
         assert f.read().count("max_wait=translate_mod.INTERACTIVE_MAX_WAIT") == 2
+
+
+class _BusyClient:
+    """Answers every event, or only one request at a time with refuse_parallel."""
+    def __init__(self, base_url=None, refuse_parallel=False):
+        self.lock, self.now, self.peak, self.prompts = threading.Lock(), 0, 0, []
+        self.models, self.settings = self, SimpleNamespace(base_url=base_url)
+        self.refuse_parallel = refuse_parallel
+
+    def generate_content(self, model, contents, config=None):
+        with self.lock:
+            self.now += 1
+            self.peak = max(self.peak, self.now)
+            busy = self.refuse_parallel and self.now > 1
+            self.prompts.append(contents)
+        threading.Event().wait(0.03)
+        with self.lock:
+            self.now -= 1
+        if busy:
+            raise RuntimeError("429 rate limit")
+        ids = [e["id"] for e in json.loads(contents.split("Events to translate (JSON):\n", 1)[1].split("\n\nReply", 1)[0])]
+        return SimpleNamespace(text=json.dumps({"events": [{"id": i, "text": f"T{i}"} for i in ids]}))
+
+
+def test_long_translation_runs_side_by_side_and_keeps_order():
+    client = _BusyClient()
+    ev = _translate(client, _events(1000))
+    assert [e["text"] for e in ev] == [f"T{i}" for i in range(1000)]
+    assert 1 < client.peak <= tr.PARALLEL_CALLS
+    # Every later batch is shown finished translations, so terms stay the same.
+    assert all('"translation": "T' in p for p in client.prompts[1:])
+
+
+def test_local_model_gets_one_request_at_a_time():
+    client = _BusyClient(base_url="http://localhost:11434/v1")
+    _translate(client, _events(300))
+    assert client.peak == 1
+
+
+def test_provider_that_refuses_parallel_requests_still_finishes(monkeypatch):
+    monkeypatch.setattr(tr.time, "sleep", lambda s: None)
+    ev = _translate(_BusyClient(refuse_parallel=True), _events(1000))
+    assert [e["text"] for e in ev] == [f"T{i}" for i in range(1000)]
+
+
+def test_a_lasting_failure_stops_the_queued_requests():
+    client, real = _BusyClient(), _BusyClient.generate_content
+
+    def fail_second_batch(model, contents, config=None):
+        if '"id": 60,' in contents:
+            raise RuntimeError("401 bad key")
+        return real(client, model, contents, config)
+
+    client.generate_content = fail_second_batch
+    with pytest.raises(RuntimeError, match="401"):
+        _translate(client, _events(3000))
+    assert len(client.prompts) < 20  # of 50
+
+
+def test_a_stop_ends_the_side_by_side_requests():
+    client, stop = _BusyClient(), threading.Event()
+
+    def log(message):
+        if "Translated 60/" in message:  # the first batch is in, the rest is about to start
+            stop.set()
+
+    with pytest.raises(tr.Stopped):
+        tr.translate_events(_events(3000), client, "m", log=log, stop=stop)
+    assert len(client.prompts) == 1
 
 
 if __name__ == "__main__":  # without this, `python test_translate.py` "passes" having run nothing
