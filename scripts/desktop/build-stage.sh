@@ -281,6 +281,19 @@ if [[ "${TARGET_ARCH}" == "x64" ]]; then
 fi
 "${EMULATE[@]}" "${PYBIN}" -m pip install "${PIP_ARGS[@]}"
 
+# On Intel, torch and ctranslate2 (Whisper) each bring their own copy of Intel's
+# threading library, which ends the whole process as soon as a job uses both.
+# Point every copy at ctranslate2's, the newest one.
+if [[ "${TARGET_ARCH}" == "x64" ]]; then
+  SITE="$(dirname "$(find "${STAGE}/python/lib" -maxdepth 3 -name ctranslate2 -type d | head -1)")"
+  for lib in torch/lib functorch/.dylibs; do
+    [[ -f "${SITE}/${lib}/libiomp5.dylib" ]] && ln -sfn ../../ctranslate2/.dylibs/libiomp5.dylib "${SITE}/${lib}/libiomp5.dylib"
+  done
+  [[ "$(find "${SITE}" -name libiomp5.dylib -type f | wc -l)" -eq 1 ]] \
+    || die "expected one shared libiomp5.dylib: $(find "${SITE}" -name libiomp5.dylib)"
+  info "torch and ctranslate2 share one libiomp5.dylib"
+fi
+
 # Keep the complete pip-resolved runtime. These packages are not optional from
 # the installer's point of view: faster-whisper, mediapipe, ultralytics and
 # torch all declare dependencies that are loaded lazily on real code paths.
