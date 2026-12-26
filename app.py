@@ -1643,7 +1643,7 @@ def _merge_more_clips(job_id: str, output_dir: str, meta_path: str, scratch_dir:
         raise
 
     # Rebuild the in-memory result from the full (merged) shorts list — robust
-    #    even if the job was resurrected from disk with a partial/empty one.
+    # even if the job was resurrected from disk with a partial/empty one.
     job = jobs.get(job_id)
     if job is not None:
         job["result"] = _project_result(job_id, output_dir, meta_path, data)
@@ -1692,8 +1692,8 @@ def _more_clips_summary(added: int, planned: int, code: Optional[str], stalled: 
 def _more_clips_worker(job_id: str, ai: "llm.LLMSettings"):
     """Blocking worker (runs in an executor thread): spawn main.py in more-clips
     mode, stream its logs into the job, then merge the clips it finished, also
-    when the run failed or was stopped partway. Always lands the job back on 'completed' — a failed run must never damage existing
-    results."""
+    when the run failed or was stopped partway. Always lands the job back on
+    'completed' — a failed run must never damage existing results."""
     output_dir = os.path.join(OUTPUT_DIR, job_id)
     original_path = os.path.join(output_dir, "original.mp4")
     scratch_dir = os.path.join(output_dir, f"more_{uuid.uuid4().hex[:8]}")
