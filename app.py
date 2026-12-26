@@ -1828,6 +1828,11 @@ def _more_clips_worker(job_id: str, count, ai: "llm.LLMSettings"):
         with open(meta_path) as f:
             meta = json.load(f)
         transcript = meta.get("transcript")
+        if transcript and transcript.get("partial"):
+            _log("Transcribing the rest of the video first...")
+            _complete_transcript(job_id)
+            meta_path, meta = _job_metadata(output_dir)
+            transcript = meta.get("transcript")
         # Parse defensively: one malformed clip shouldn't abort the whole run.
         # A range we fail to parse just isn't excluded (the overlap post-filter
         # in main.py is the backstop).
@@ -2236,6 +2241,79 @@ class ExtendClipRequest(BaseModel):
 EXTEND_MAX_SECONDS = 120.0
 
 
+# "Don't clip" with a short trim transcribes only the trimmed part of a long
+# video (main.transcribe_part). The rest is written down here, once, the first
+# time something needs it: the Extend picker's button, or "Generate more clips".
+_transcript_fills: Dict[str, Dict] = {}  # job_id -> {"status": "running"|"error", ...}
+_transcript_fill_lock = threading.Lock()
+
+
+def _job_metadata(output_dir: str):
+    """(path, contents) of a project's saved clip metadata."""
+    path = glob.glob(os.path.join(output_dir, "*_metadata.json"))[0]
+    with open(path) as f:
+        return path, json.load(f)
+
+
+def _complete_transcript(job_id: str) -> None:
+    """Make sure the project's saved transcript covers the whole video.
+    Blocking (minutes on a long video). Raises when it could not be done; the
+    partial transcript then stays as it was."""
+    output_dir = os.path.join(OUTPUT_DIR, job_id)
+    with _transcript_fill_lock:
+        partial = (_job_metadata(output_dir)[1].get("transcript") or {}).get("partial")
+        if not partial:
+            return
+        out = os.path.join(output_dir, ".full_transcript.json")
+        env = os.environ.copy()
+        if partial.get("backend"):
+            env["WHISPER_BACKEND"] = partial["backend"]
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-u", os.path.join(os.path.dirname(os.path.abspath(__file__)), "main.py"),
+                 "-i", os.path.join(output_dir, "original.mp4"),
+                 "--whisper-model", partial.get("whisper_model") or "base",
+                 "--transcribe-out", out],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+            if proc.returncode != 0:
+                raise RuntimeError(f"transcription failed: {proc.stdout.decode(errors='replace')[-500:]}")
+            with open(out) as f:
+                full = json.load(f)
+            # Read again: the project may have been edited meanwhile.
+            meta_path, meta = _job_metadata(output_dir)
+            meta["transcript"] = full
+            with open(meta_path + ".tmp", "w") as f:
+                json.dump(meta, f, indent=2)
+            os.replace(meta_path + ".tmp", meta_path)
+        finally:
+            with suppress(OSError):
+                os.remove(out)
+
+
+@app.post("/api/source-transcript/{job_id}/complete")
+async def complete_source_transcript(job_id: str):
+    """Start writing down the rest of a partly transcribed video. Poll
+    GET /api/source-transcript/{job_id} until "partial" is false."""
+    if not _safe_job_id(job_id):
+        raise HTTPException(status_code=400, detail="Invalid job id")
+    if not os.path.isfile(os.path.join(OUTPUT_DIR, job_id, "original.mp4")):
+        raise HTTPException(status_code=409, detail="Original video not available for this project.")
+    if (_transcript_fills.get(job_id) or {}).get("status") == "running":
+        return {"status": "running"}
+    _transcript_fills[job_id] = {"status": "running"}
+
+    def work():
+        try:
+            _complete_transcript(job_id)
+            _transcript_fills.pop(job_id, None)
+        except Exception as e:  # noqa: BLE001 - shown in the picker
+            print(f"⚠️ Could not finish the transcript of job {job_id}: {e}")
+            _transcript_fills[job_id] = {"status": "error"}
+
+    threading.Thread(target=work, daemon=True).start()
+    return {"status": "running"}
+
+
 @app.get("/api/source-transcript/{job_id}")
 async def get_source_transcript(job_id: str):
     """Full-video transcript (segments with word-level, ABSOLUTE-second timings)
@@ -2285,6 +2363,9 @@ async def get_source_transcript(job_id: str):
         "duration": duration,
         "language": transcript.get("language", "en"),
         "segments": segments,
+        # Only the trimmed part (and its surroundings) is written down so far.
+        "partial": bool(transcript.get("partial")),
+        "completing": (_transcript_fills.get(job_id) or {}).get("status"),
     }
 
 

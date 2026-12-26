@@ -46,6 +46,7 @@ export default function ExtendClipModal({ jobId, initialSec, usedRanges = [], on
     const [bounds, setBounds] = useState(null); // { start, end } fine-tuned seconds
     const videoRef = useRef(null);
     const listRef = useRef(null);
+    const openedRef = useRef(false);
     const draggingRef = useRef(false); // mousedown on a segment -> drag extends the selection
 
     const originalUrl = getApiUrl(`/videos/${jobId}/original.mp4`);
@@ -61,6 +62,51 @@ export default function ExtendClipModal({ jobId, initialSec, usedRanges = [], on
             .catch((e) => { if (!cancelled) setLoadError(e.message); });
         return () => { cancelled = true; };
     }, [jobId]);
+
+    // A trimmed "Don't clip" project starts with only the part around the clip
+    // written down. "Write down the rest" does the whole video, then swaps the
+    // full list in and keeps the selected seconds selected.
+    const [completing, setCompleting] = useState(false);
+    const [completeFailed, setCompleteFailed] = useState(false);
+    const selectionRef = useRef(null);
+    useEffect(() => {
+        if (!data?.partial || !(completing || data.completing === 'running')) return;
+        const url = getApiUrl(`/api/source-transcript/${jobId}`);
+        const timer = setInterval(async () => {
+            let d;
+            try {
+                const res = await fetch(url);
+                if (!res.ok) return;
+                d = await res.json();
+            } catch { return; } // offline for a moment: ask again
+            if (d.partial && d.completing === 'running') return;
+            setCompleting(false);
+            setCompleteFailed(d.partial);
+            const sel = selectionRef.current;
+            if (sel && d.segments.length) {
+                const at = (t) => {
+                    const i = d.segments.findIndex((s) => s.end > t);
+                    return i === -1 ? d.segments.length - 1 : i;
+                };
+                setRange({ anchor: at(sel.start), focus: at(sel.end - 0.05) });
+                setBounds(sel);
+            }
+            setData(d);
+        }, 3000);
+        return () => clearInterval(timer);
+    }, [data, completing, jobId]);
+
+    const completeTranscript = async () => {
+        setCompleteFailed(false);
+        setCompleting(true);
+        try {
+            const res = await fetch(getApiUrl(`/api/source-transcript/${jobId}/complete`), { method: 'POST' });
+            if (!res.ok) throw new Error();
+        } catch {
+            setCompleting(false);
+            setCompleteFailed(true);
+        }
+    };
 
     const segments = data?.segments || [];
 
@@ -84,6 +130,7 @@ export default function ExtendClipModal({ jobId, initialSec, usedRanges = [], on
     const end = bounds ? bounds.end : selRange ? segments[selRange.hi]?.end ?? 0 : 0;
     const len = Math.max(0, end - start);
     const tooLong = len > MAX_LEN;
+    useEffect(() => { selectionRef.current = selRange ? { start, end } : null; }, [selRange, start, end]);
 
     // Seek the preview to the selection start whenever it changes.
     useEffect(() => {
@@ -97,7 +144,8 @@ export default function ExtendClipModal({ jobId, initialSec, usedRanges = [], on
     // the timeline yet — Opus behavior: the picker opens where you're
     // extending with the addable part already highlighted, ready to Add.
     useEffect(() => {
-        if (!data || initialSec == null || segments.length === 0) return;
+        if (!data || initialSec == null || segments.length === 0 || openedRef.current) return;
+        openedRef.current = true;
         let best = -1;
         let bestDist = Infinity;
         segments.forEach((s, i) => {
@@ -118,7 +166,7 @@ export default function ExtendClipModal({ jobId, initialSec, usedRanges = [], on
             ?.querySelector(`[data-seg-index="${best}"]`)
             ?.scrollIntoView({ block: 'center' });
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [data]); // once, when the transcript loads
+    }, [data]); // once, when the transcript first loads
 
     // End a drag-selection wherever the mouse is released.
     useEffect(() => {
@@ -204,6 +252,23 @@ export default function ExtendClipModal({ jobId, initialSec, usedRanges = [], on
                             <div className="px-4 py-2 text-[11px] text-muted border-b border-edge shrink-0">
                                 Click or drag to select a section · Shift-click to extend it
                             </div>
+                            {data.partial && (
+                                <div className="px-4 py-2 text-[11px] text-muted border-b border-edge shrink-0 flex items-center gap-2">
+                                    {completing || data.completing === 'running' ? (
+                                        <>
+                                            <Loader2 size={12} className="animate-spin shrink-0" />
+                                            Writing down the rest of the video. You can keep working.
+                                        </>
+                                    ) : (
+                                        <>
+                                            <span>{completeFailed ? 'That did not work. ' : ''}Only the part around your clip is written down.</span>
+                                            <button type="button" onClick={completeTranscript} className="shrink-0 underline text-zinc-300 hover:text-fg">
+                                                {completeFailed ? 'Try again' : 'Write down the rest'}
+                                            </button>
+                                        </>
+                                    )}
+                                </div>
+                            )}
                             <div ref={listRef} className="flex-1 overflow-y-auto custom-scrollbar p-3 space-y-1 select-none">
                                 {segments.map((seg, i) => {
                                     const inSel = selRange && i >= selRange.lo && i <= selRange.hi;

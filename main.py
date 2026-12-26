@@ -2037,6 +2037,55 @@ def transcribe_video(video_path, whisper_model="base"):
         release_models()
 
 
+def trim_range(args, duration):
+    """The [start, end) seconds "Don't clip" mode turns into its one clip."""
+    start = max(0.0, float(args.trim_start)) if args.trim_start is not None else 0.0
+    end = min(duration, float(args.trim_end)) if args.trim_end is not None else duration
+    return (start, end) if end > start else (0.0, duration)
+
+
+# Speech written down on each side of a trimmed part: a run-up gives the speech
+# model its context, and the editor's Extend can offer the nearby sentences.
+TRIM_SPEECH_PAD = 60.0
+
+
+def partial_speech_range(args, duration):
+    """Seconds (start, end) to transcribe when only a short trimmed part of a
+    long video is wanted, else None (transcribe everything, as always)."""
+    if not args.skip_analysis or args.mode != 'normal' or duration <= 0:
+        return None
+    if resolve_backend() == 'soniox':
+        return None  # finishing the transcript later would need the user's key
+    start, end = trim_range(args, duration)
+    start, end = max(0.0, start - TRIM_SPEECH_PAD), min(duration, end + TRIM_SPEECH_PAD)
+    return (start, end) if end - start <= duration / 2 else None
+
+
+def transcribe_part(video_path, whisper_model, start, end):
+    """Transcribe only [start, end) of the video, with times on the whole
+    video's clock. result["partial"] says what was covered and how, so app.py
+    can write down the rest when the user asks for it."""
+    with tempfile.TemporaryDirectory(prefix="openshorts_speech_") as tmp:
+        audio = os.path.join(tmp, "speech.wav")
+        # aresample: silence instead of a shift where the sound starts late.
+        subprocess.run([
+            'ffmpeg', '-v', 'error', '-y', '-ss', str(start), '-t', str(end - start),
+            '-i', video_path, '-vn', '-ac', '1', '-ar', '16000',
+            '-af', 'aresample=async=1:first_pts=0', audio,
+        ], check=True)
+        result = transcribe_video(audio, whisper_model)
+    for segment in result.get('segments', []):
+        for item in (segment, *segment.get('words', [])):
+            for key in ('start', 'end'):
+                if item.get(key) is not None:
+                    item[key] += start
+    result['partial'] = {
+        'start': start, 'end': end,
+        'whisper_model': whisper_model, 'backend': os.getenv('WHISPER_BACKEND'),
+    }
+    return result
+
+
 def transcription_diagnostic_context(whisper_model):
     """Return the selected speech provider and model without loading the model."""
     try:
@@ -3580,7 +3629,17 @@ if __name__ == '__main__':
     parser.add_argument('--analyze-end', type=int, default=None, help="Analysis-only mode: end frame (exclusive) of the window.")
     parser.add_argument('--analysis-out', type=str, default=None, help="Analysis-only mode: write framing decisions (segments + faceTracks) for the window to this JSON file and exit.")
 
+    parser.add_argument('--transcribe-out', type=str, default=None, help="Transcript-only mode: write the whole video's transcript to this JSON file and exit (requires -i).")
+
     args = parser.parse_args()
+
+    if args.transcribe_out is not None:
+        if not args.input:
+            parser.error("--transcribe-out requires -i/--input")
+        full_transcript = transcribe_video(args.input, args.whisper_model)
+        with open(args.transcribe_out, 'w') as f:
+            json.dump(full_transcript, f)
+        sys.exit(0)
 
     if args.analysis_out is not None:
         if not args.input or args.analyze_start is None or args.analyze_end is None:
@@ -3663,6 +3722,13 @@ if __name__ == '__main__':
             input_owned=source_owned,
         )
 
+    # Get duration (guard against a corrupt/unreadable video reporting fps 0)
+    cap = cv2.VideoCapture(input_video)
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    duration = frame_count / fps if fps > 0 else 0.0
+    cap.release()
+
     # 2. Transcribe (captions need word-level timestamps in BOTH modes).
     #    "More clips" mode instead reuses a completed job's SAVED transcript:
     #    it re-runs viral detection on the same original.mp4, so transcribing
@@ -3680,7 +3746,16 @@ if __name__ == '__main__':
         transcription_provider, transcription_model = transcription_diagnostic_context(args.whisper_model)
         print(f"🔊 Transcribing audio ({transcription_model}) with {transcription_provider}...")
         try:
-            transcript = transcribe_video(input_video, args.whisper_model)
+            part = partial_speech_range(args, duration)
+            if part:
+                print(f"✂️  Only the trimmed part is needed: transcribing {part[0]:.0f}s-{part[1]:.0f}s of {duration:.0f}s.")
+                try:
+                    transcript = transcribe_part(input_video, args.whisper_model, *part)
+                except Exception as exc:
+                    print(f"⚠️  Could not transcribe only the trimmed part ({exc}); transcribing the whole video.")
+                    part = None
+            if not part:
+                transcript = transcribe_video(input_video, args.whisper_model)
         except Exception as exc:
             report_failure(
                 'transcribe',
@@ -3701,13 +3776,6 @@ if __name__ == '__main__':
             write_resume_checkpoint(output_dir, transcript=RESUME_TRANSCRIPT_FILE)
         except OSError as e:
             print(f"⚠️  Could not save transcript for retry: {e}")
-
-    # Get duration (guard against a corrupt/unreadable video reporting fps 0)
-    cap = cv2.VideoCapture(input_video)
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    duration = frame_count / fps if fps > 0 else 0.0
-    cap.release()
 
     # Translate mode: the whole video, translated subtitles, no clipping.
     if args.mode == 'translate':
@@ -3808,10 +3876,7 @@ if __name__ == '__main__':
         print(f"🧭 More-clips mode: excluding {len(exclude_ranges)} already-used range(s).")
 
     if args.skip_analysis:
-        seg_start = max(0.0, float(args.trim_start)) if args.trim_start is not None else 0.0
-        seg_end = min(duration, float(args.trim_end)) if args.trim_end is not None else duration
-        if seg_end <= seg_start:
-            seg_start, seg_end = 0.0, duration
+        seg_start, seg_end = trim_range(args, duration)
         print(f"⏩ Don't-clip mode: processing {seg_start:.1f}s–{seg_end:.1f}s as a single clip.")
         clips_data = {'shorts': [{
             'start': seg_start,
