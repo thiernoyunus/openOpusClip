@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15-intel, macos-15]
+        os: ${{ fromJSON(contains(github.event.head_commit.message, '[win]') && '["windows-latest"]' || '["windows-latest","macos-15-intel","macos-15"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     defaults: { run: { shell: bash } }
@@ -33,7 +33,7 @@ jobs:
           mkdir ffbin
           if [ "$RUNNER_OS" = Windows ]; then
             curl -fsSLO https://github.com/GyanD/codexffmpeg/releases/download/8.1.2/ffmpeg-8.1.2-essentials_build.zip
-            unzip -q ffmpeg-*.zip; cp ffmpeg-*/bin/*.exe ffbin; cygpath -w "$PWD/ffbin" >> "$GITHUB_PATH"
+            python -m zipfile -e ffmpeg-*.zip .; cp ffmpeg-*/bin/*.exe ffbin; cygpath -w "$PWD/ffbin" >> "$GITHUB_PATH"
           else
             case $(uname -m) in arm64) u=arm64/1783011502_8.1.2;; *) u=amd64/1783018342_8.1.2;; esac
             for t in ffmpeg ffprobe; do curl -fsSL https://ffmpeg.martin-riedl.de/download/macos/$u/$t.zip -o $t.zip; unzip -oq $t.zip -d ffbin; done
