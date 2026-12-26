@@ -71,6 +71,8 @@ export const whyNotFast = (p: any): string | null => {
   if (f.broll?.length || f.overlays?.some((o: any) => o.kind !== "image")) return "b-roll";
   // Other kinds may move (GIF, WebP).
   if (f.overlays?.some((o: any) => !/\.(png|jpe?g)$/i.test(o.url))) return "image that may be animated";
+  // The normal export shifts .ogg sound slightly where its slices meet; others are untested.
+  if ([f.music, ...(f.audio ?? [])].some((a: any) => a && !/\.(mp3|m4a|wav)$/i.test(a.url))) return "other sound format";
   if (f.transitions?.cutCrossfade && f.transitions.cutStyle === "zoom") return "zoom cuts";
   if (p.width % 2 || p.height % 2) return "odd canvas size";
   const layout = clips.find((c) => !KNOWN_LAYOUTS.has(c.layout));
