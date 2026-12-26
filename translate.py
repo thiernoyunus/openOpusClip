@@ -22,7 +22,16 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
+import time
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 
+import httpx
+
+import llm
+from ffmpeg_utils import ffprobe_json, media_duration
+
+PARALLEL_CALLS = 6  # AI requests in flight at once
 MAX_LINE = 42
 MAX_LINES = 2
 MAX_CPS = 20.0
@@ -58,11 +67,6 @@ _BREAK_BEFORE = {
 
 def _clean(text):
     return re.sub(r"\s+", " ", str(text or "")).strip()
-
-
-def _plain(text):
-    """The text with line breaks turned back into spaces."""
-    return _clean(str(text or "").replace("\n", " "))
 
 
 # --- 1. Cut the speech into subtitle events -----------------------------------
@@ -161,7 +165,7 @@ def _break_score(left, right):
 
 def wrap(text, max_line=MAX_LINE):
     """Split a subtitle into at most two lines the way broadcast subtitles do."""
-    text = _plain(text)
+    text = _clean(text)
     if len(text) <= max_line:
         return text
     words = text.split(" ")
@@ -188,7 +192,7 @@ def fix_timing(cues, duration=None):
         if 0 < nxt - c["end"] < CLOSE_GAP:
             c["end"] = limit
         # Give fast subtitles a little longer to read, into the pause after them.
-        need = max(MIN_DURATION, len(_plain(c.get("text", ""))) / MAX_CPS)
+        need = max(MIN_DURATION, len(_clean(c.get("text", ""))) / MAX_CPS)
         if c["end"] - c["start"] < need:
             c["end"] = min(c["start"] + need, limit)
         c["end"] = min(c["end"], c["start"] + MAX_DURATION, max(limit, c["start"] + 0.2))
@@ -215,7 +219,7 @@ Rules:
 - Qur'an verses: give a faithful meaning translation; do not invent verse references.
 - Do not add a translation for words that were not said.
 {notes}
-Earlier events, already translated (for context only, do not return them):
+Earlier events (for context only, do not return them; reuse the wording of the translated ones for the same terms):
 {context}
 
 Events to translate (JSON):
@@ -241,7 +245,7 @@ def _parse_reply(text):
     for it in items:
         if isinstance(it, dict) and "id" in it:
             try:
-                out[int(it["id"])] = _plain(it.get("text"))
+                out[int(it["id"])] = _clean(it.get("text"))
             except (TypeError, ValueError):
                 continue
     return out
@@ -256,17 +260,55 @@ def _generate(client, model, prompt):
     return resp.text
 
 
+# Longest translate_events may spend waiting per batch when a person is waiting
+# for the answer (the default is for background jobs).
+INTERACTIVE_MAX_WAIT = 5
+
+
+class Stopped(Exception):
+    """translate_events was told to stop (its `stop` event was set)."""
+
+
+def _is_temporary(error):
+    """Provider errors worth waiting out: the shared rules, plus server errors
+    and dropped connections."""
+    return (llm.is_retryable_provider_error(error)
+            or isinstance(error, httpx.TransportError)
+            or re.match(r"5\d\d\b", str(error)) is not None)
+
+
+def parallel_calls(client):
+    """Requests to send at once: one for a model running on this computer (it
+    answers one at a time, and queued requests could time out), else several."""
+    url = getattr(getattr(client, "settings", None), "base_url", None) or ""
+    return 1 if re.search(r"//(localhost|127\.|0\.0\.0\.0|\[::1\]|host\.docker\.internal)", url) else PARALLEL_CALLS
+
+
 def translate_events(events, client, model, source="the spoken language", target="English",
-                     notes="", batch=60, context_n=8, retries=3, log=print, prior=None):
-    """Fill events[i]['text'] with the translation, batch by batch.
+                     notes="", batch=60, context_n=8, retries=3, log=print, prior=None,
+                     max_wait=240, stop=None):
+    """Fill events[i]['text'] with the translation. The first batch goes alone,
+    then the rest go out side by side.
 
     prior: already-translated events before these ({source, text}), shown to
-    the model as context for the first batch."""
+    the model as context for the first batch.
+    max_wait: most seconds to spend waiting on a busy provider, per batch. A
+    longer wait than that raises the provider's error straight away.
+    stop: a threading.Event; once set, no further AI call is made, waits end
+    at once and Stopped is raised."""
     notes_block = f"\nUser instructions / glossary (follow these):\n{notes.strip()}\n" if notes and notes.strip() else ""
-    for b in range(0, len(events), batch):
+    done, lock = 0, threading.Lock()
+
+    def one_batch(b):
+        nonlocal done
         chunk = events[b:b + batch]
         before = (list(prior or []) + events[:b])[-context_n:]
         ctx = [{"source": e["source"], "translation": e.get("text", "")} for e in before]
+        if b and not ctx[-1]["translation"]:
+            # The batch before is still being translated: give its words, plus
+            # the end of the first batch so names, terms and tone stay the same.
+            ctx = [{"source": e["source"], "translation": e["text"]}
+                   for e in events[:batch][-context_n:]] + [{"source": c["source"]} for c in ctx]
         payload = [{
             "id": b + i,
             "source": e["source"],
@@ -274,7 +316,10 @@ def translate_events(events, client, model, source="the spoken language", target
         } for i, e in enumerate(chunk)]
         got = {}
         last = None
+        waited = 0
         for attempt in range(1, retries + 1):
+            if stop and stop.is_set():
+                raise Stopped("Translation stopped")
             # Each try asks only for the events still missing, so a reply that
             # skips a line never turns into a silent gap in the subtitles.
             ask = [p for p in payload if not got.get(p["id"])]
@@ -291,14 +336,47 @@ def translate_events(events, client, model, source="the spoken language", target
                 if not missing:
                     break
                 last = ValueError(f"{len(missing)} subtitle(s) missing from the reply")
-            except Exception as e:  # provider error or bad JSON: try again
+            except ValueError as e:  # bad JSON: ask again at once
                 last = e
+            except Exception as e:  # provider error: wait it out, or give up
+                wait = llm.get_gemini_retry_delay(e, min(60, 5 * 2 ** (attempt - 1)))
+                if attempt == retries or not _is_temporary(e) or waited + wait > max_wait:
+                    raise
+                log(f"   ⏳ Translation batch {b // batch + 1} attempt {attempt} failed: {e}. Trying again in {wait}s...")
+                stop.wait(wait) if stop else time.sleep(wait)
+                waited += wait
+                continue
             log(f"   ⚠️ Translation batch {b // batch + 1} attempt {attempt} failed: {last}")
         else:
             raise RuntimeError(f"Translation incomplete after {retries} tries: {last}")
         for i, e in enumerate(chunk):
             e["text"] = got.get(b + i, "")
-        log(f"🌐 Translated {min(b + batch, len(events))}/{len(events)} subtitles")
+        with lock:
+            done += len(chunk)
+            log(f"🌐 Translated {done}/{len(events)} subtitles")
+
+    starts = list(range(0, len(events), batch))
+    if starts:
+        one_batch(starts.pop(0))
+    if starts:
+        pool = ThreadPoolExecutor(max_workers=parallel_calls(client))
+        jobs = {b: pool.submit(one_batch, b) for b in starts}
+        try:
+            # Stop at the first failure, wherever it is in the queue.
+            finished, _ = wait(jobs.values(), return_when=FIRST_EXCEPTION)
+            for job in finished:
+                job.result()
+        except Exception as e:
+            pool.shutdown(cancel_futures=True)
+            if not _is_temporary(e):
+                raise
+            # Too much at once for this provider: finish one request at a time.
+            log("   ⏳ The AI provider is busy, sending one request at a time...")
+            for b, job in jobs.items():
+                if job.cancelled() or job.exception():
+                    one_batch(b)
+        finally:
+            pool.shutdown(cancel_futures=True)
     return events
 
 
@@ -352,7 +430,7 @@ def _range(cues, start=None, end=None):
 def to_srt(cues, include_source=False, start=None, end=None):
     parts = []
     for i, c in enumerate(_range(cues, start, end), 1):
-        if not _plain(c.get("text")) and include_source != "only":
+        if not _clean(c.get("text")) and include_source != "only":
             continue
         parts.append(f"{i}\n{_ts(c['start'])} --> {_ts(c['end'])}\n{_cue_lines(c, include_source)}\n")
     return "\n".join(parts)
@@ -361,7 +439,7 @@ def to_srt(cues, include_source=False, start=None, end=None):
 def to_vtt(cues, include_source=False, start=None, end=None):
     parts = ["WEBVTT\n"]
     for c in _range(cues, start, end):
-        if not _plain(c.get("text")) and include_source != "only":
+        if not _clean(c.get("text")) and include_source != "only":
             continue
         parts.append(f"{_ts(c['start'], '.')} --> {_ts(c['end'], '.')}\n{_cue_lines(c, include_source)}\n")
     return "\n".join(parts)
@@ -434,7 +512,7 @@ def to_ass(cues, width, height, style="netflix", size=1.0, position="bottom",
     lines = []
     for c in _range(cues, start, end):
         text = c.get("text", "")
-        if not _plain(text):
+        if not _clean(text):
             continue
         if any(len(line) > MAX_LINE for line in str(text).split("\n")):
             text = wrap(text)  # a hand-typed long line: break it like the rest
@@ -447,12 +525,10 @@ def to_ass(cues, width, height, style="netflix", size=1.0, position="bottom",
 
 
 def probe_size(path):
-    out = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-         "stream=width,height:stream_side_data=rotation", "-of", "json", path],
-        capture_output=True, text=True, check=True,
-    ).stdout
-    st = (json.loads(out).get("streams") or [{}])[0]
+    info = ffprobe_json(path)
+    if not info:
+        raise RuntimeError(f"Couldn't read the video file {os.path.basename(path)}.")
+    st = next((x for x in info.get("streams", []) if x.get("codec_type") == "video"), {})
     w, h = int(st.get("width") or 1920), int(st.get("height") or 1080)
     rot = 0
     for sd in st.get("side_data_list") or []:
@@ -465,8 +541,15 @@ def probe_size(path):
 ASPECTS = {"original": None, "9:16": (1080, 1920), "1:1": (1080, 1080), "16:9": (1920, 1080), "4:5": (1080, 1350)}
 
 
+def _filter_path(path):
+    """A file path for an ffmpeg filter option. ffmpeg unescapes it twice: as an
+    option value, then as part of the filter graph."""
+    path = re.sub(r"([\\':])", r"\\\1", path.replace("\\", "/"))
+    return re.sub(r"([\\'\[\],;])", r"\\\1", path)
+
+
 def burn(video, cues, out_path, style="netflix", size=1.0, position="bottom", show_source=False,
-         aspect="original", start=None, end=None, fonts_dir=None, on_progress=None):
+         aspect="original", start=None, end=None, on_progress=None):
     """Write an MP4 with the subtitles burned in. Other aspects fit the whole
     picture on a blurred fill of itself (nothing is cropped off a lecture).
     on_progress(fraction) is called as ffmpeg works through the video."""
@@ -477,14 +560,14 @@ def burn(video, cues, out_path, style="netflix", size=1.0, position="bottom", sh
     with open(ass_path, "w", encoding="utf-8") as f:
         f.write(to_ass(cues, w, h, style=style, size=size, position=position,
                        show_source=show_source, start=start, end=end))
-    esc = ass_path.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-    sub = f"subtitles='{esc}'"
-    if fonts_dir and os.path.isdir(fonts_dir):
-        fd = fonts_dir.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-        sub += f":fontsdir='{fd}'"
+    sub = f"subtitles={_filter_path(ass_path)}"
     if target:
-        vf = (f"[0:v]split[a][b];[a]scale={w}:{h}:force_original_aspect_ratio=increase,"
-              f"crop={w}:{h},boxblur=24:2[bg];[b]scale={w}:{h}:force_original_aspect_ratio=decrease[fg];"
+        # Blur the fill at a third of the size, then enlarge it: same look, much
+        # faster. Every ASPECTS size divides by 3 into even numbers, so the
+        # pixel shape stays exact (a quarter would skew 4:5).
+        bw, bh = w // 3, h // 3
+        vf = (f"[0:v]split[a][b];[a]scale={bw}:{bh}:force_original_aspect_ratio=increase,"
+              f"crop={bw}:{bh},boxblur=8:2,scale={w}:{h}[bg];[b]scale={w}:{h}:force_original_aspect_ratio=decrease[fg];"
               f"[bg][fg]overlay=(W-w)/2:(H-h)/2,{sub}[v]")
     else:
         vf = f"[0:v]scale={w}:{h},{sub}[v]"
@@ -520,12 +603,8 @@ def burn(video, cues, out_path, style="netflix", size=1.0, position="bottom", sh
 
 def _span_seconds(video, start, end):
     """Length of the part being exported, or None when it can't be read."""
-    try:
-        dur = float(subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", video],
-            capture_output=True, text=True, check=True,
-        ).stdout.strip())
-    except (subprocess.CalledProcessError, ValueError, OSError):
+    dur = media_duration(video)
+    if dur is None:
         return None
     s = float(start) if start is not None else 0.0
     e = min(float(end), dur) if end is not None else dur
@@ -585,14 +664,15 @@ def clip_transcript(transcript, start, end):
 
 
 def translate_clip(transcript, start, end, client, model, source="auto", target="English",
-                   notes="", log=print):
+                   notes="", log=print, max_wait=240, stop=None):
     """Translated subtitles for one clip, timed from the clip's start (seconds)."""
     events = segment_events(clip_transcript(transcript, start, end))
     if not events:
         return []
     detected = transcript.get("language")
     src = source if source and source != "auto" else (detected or "the spoken language (detect it)")
-    translate_events(events, client, model, source=src, target=target, notes=notes, log=log)
+    translate_events(events, client, model, source=src, target=target, notes=notes, log=log,
+                     max_wait=max_wait, stop=stop)
     for e in events:
         e["start"] = max(0.0, e["start"] - start)
         e["end"] = max(e["start"] + 0.2, min(end, e["end"]) - start)

@@ -4,9 +4,9 @@ import { Video } from "@remotion/media";
 import type {
   CropRect,
   FramingConfig,
-  FramingSegment,
 } from "../lib/types";
-import { placedRanges, type PlacedRange } from "../lib/edl";
+import { placedClips, type PlacedClip } from "../lib/edl";
+import { PREMOUNT_FRAMES, useNearPlayhead } from "../lib/nearPlayhead";
 
 /**
  * Non-destructive reframing: renders a 9:16 (or any) canvas from the ORIGINAL
@@ -15,78 +15,20 @@ import { placedRanges, type PlacedRange } from "../lib/edl";
  * edited by the web editor — preview (Player) and export (render-service) run
  * this exact component, so what you see is what you get.
  *
- * Coordinate conventions (see docs/video-editor-plan.md §2):
+ * Coordinate conventions (schema: lib/types.ts):
  * - crops/face boxes are normalized 0-1 relative to the source frame
  * - frame numbers inside FramingConfig are in SOURCE fps; the composition may
  *   run at a different fps, so we convert via sourceFrame()
  */
 
-// Pure crop math lives in lib/reframe.ts (no React/remotion imports) so it can
-// be self-checked with plain node. Re-exported here: the dashboard editor
-// imports these from this module.
-export {
-  interpolateCrop,
-  smoothedFaceRect,
-  cropForFace,
-  centerCrop,
-} from "../lib/reframe";
 import {
   interpolateCrop,
   smoothedFaceRect,
   cropForFace,
   centerCrop,
+  panelsForLayout,
+  type PanelRect,
 } from "../lib/reframe";
-
-interface PanelRect {
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-  /** Screen/gameplay capture panel: show the whole frame (contain), not a face crop. */
-  content?: boolean;
-}
-
-/** Panel grid per layout for a canvas of width x height px. */
-export const panelsForLayout = (
-  layout: FramingSegment["layout"],
-  width: number,
-  height: number
-): PanelRect[] => {
-  switch (layout) {
-    case "split":
-      return [
-        { left: 0, top: 0, width, height: height / 2 },
-        { left: 0, top: height / 2, width, height: height / 2 },
-      ];
-    case "three":
-      return [
-        { left: 0, top: 0, width, height: height / 3 },
-        { left: 0, top: height / 3, width, height: height / 3 },
-        { left: 0, top: (2 * height) / 3, width, height: height / 3 },
-      ];
-    case "four":
-      return [
-        { left: 0, top: 0, width: width / 2, height: height / 2 },
-        { left: width / 2, top: 0, width: width / 2, height: height / 2 },
-        { left: 0, top: height / 2, width: width / 2, height: height / 2 },
-        { left: width / 2, top: height / 2, width: width / 2, height: height / 2 },
-      ];
-    case "screenshare":
-      // screen capture on top 60%, speaker bottom 40%
-      return [
-        { left: 0, top: 0, width, height: height * 0.6, content: true },
-        { left: 0, top: height * 0.6, width, height: height * 0.4 },
-      ];
-    case "gameplay":
-      // speaker top 30%, gameplay bottom 70%
-      return [
-        { left: 0, top: 0, width, height: height * 0.3 },
-        { left: 0, top: height * 0.3, width, height: height * 0.7, content: true },
-      ];
-    default:
-      return [{ left: 0, top: 0, width, height }];
-  }
-};
 
 // --- rendering ---
 // Every <Video> sets `_experimentalInitiallyDrawCachedFrame` so a freshly
@@ -97,6 +39,8 @@ export const panelsForLayout = (
 // ponytail: deliberately NOT reusing elements / decoupling audio here — that
 // path froze the live frame loop (see memory: layout-switch-black-flash).
 
+const FULL_FRAME: CropRect = { x: 0, y: 0, w: 1, h: 1 };
+
 const CroppedVideo: React.FC<{
   src: string;
   crop: CropRect;
@@ -106,10 +50,12 @@ const CroppedVideo: React.FC<{
   muted: boolean;
   trimBefore: number;
   volume?: number;
-}> = ({ src, crop, panel, srcW, srcH, muted, trimBefore, volume = 1 }) => {
+  /** Fit the whole crop inside the panel instead of covering it. */
+  contain?: boolean;
+}> = ({ src, crop, panel, srcW, srcH, muted, trimBefore, volume = 1, contain = false }) => {
   // Scale the source so the crop region covers the panel, then offset so the
   // crop region is centered in the panel. GPU-cheap (transform only).
-  const scale = Math.max(
+  const scale = (contain ? Math.min : Math.max)(
     panel.width / (crop.w * srcW),
     panel.height / (crop.h * srcH)
   );
@@ -140,48 +86,6 @@ const CroppedVideo: React.FC<{
           position: "absolute",
           left: offsetX,
           top: offsetY,
-          width: videoW,
-          height: videoH,
-          maxWidth: "none",
-          maxHeight: "none",
-        }}
-      />
-    </div>
-  );
-};
-
-/** Whole source frame fit (contained) inside a panel — for screen/gameplay capture. */
-const ContentPanel: React.FC<{
-  src: string;
-  panel: PanelRect;
-  srcW: number;
-  srcH: number;
-  trimBefore: number;
-}> = ({ src, panel, srcW, srcH, trimBefore }) => {
-  const scale = Math.min(panel.width / srcW, panel.height / srcH);
-  const videoW = srcW * scale;
-  const videoH = srcH * scale;
-  return (
-    <div
-      style={{
-        position: "absolute",
-        left: panel.left,
-        top: panel.top,
-        width: panel.width,
-        height: panel.height,
-        overflow: "hidden",
-        backgroundColor: "#000",
-      }}
-    >
-      <Video
-        src={src}
-        _experimentalInitiallyDrawCachedFrame
-        muted
-        trimBefore={trimBefore}
-        style={{
-          position: "absolute",
-          left: (panel.width - videoW) / 2,
-          top: (panel.height - videoH) / 2,
           width: videoW,
           height: videoH,
           maxWidth: "none",
@@ -252,11 +156,13 @@ const FitFrame: React.FC<{
  * The framing renderer for one kept EDL range. Runs inside a <Sequence>, so
  * useCurrentFrame() is range-relative; source position = range start + offset.
  * All Videos get trimBefore so the media engine plays the right source region.
+ * lib/footagePlan.ts repeats these layout decisions for the fast export - keep
+ * the two in step.
  */
 const RangeContent: React.FC<{
   src: string;
   framing: FramingConfig;
-  range: PlacedRange;
+  range: PlacedClip;
   originalVolume: number;
 }> = ({ src, framing, range, originalVolume }) => {
   const frame = useCurrentFrame();
@@ -271,34 +177,38 @@ const RangeContent: React.FC<{
   );
 
   const sourceFrame = Math.min(
-    range.startFrame + Math.round(frame * (source.fps / fps)),
-    range.endFrame - 1
+    range.sourceStart + Math.round(frame * (source.fps / fps)),
+    range.sourceEnd - 1
   );
-  const trimBefore = Math.round((range.startFrame / source.fps) * fps);
+  const trimBefore = Math.round((range.sourceStart / source.fps) * fps);
 
   // The placed range carries its clip's framing decision (layout/crop/faces);
   // a v3 clip is internally single-layout, so no per-frame segment lookup.
   const segment = range.clip;
   // Zoom is held per clip (see medianFaceSize): a face track can span a scene
   // cut, and the two shots must not average into one wrong crop size.
-  const faceRange = { from: range.startFrame, to: range.endFrame };
+  const faceRange = { from: range.sourceStart, to: range.sourceEnd };
+
+  // One crop over the whole canvas. A plain function, not a component created
+  // here, so switching branches never remounts the video.
+  const fullCanvas = (crop: CropRect) => (
+    <AbsoluteFill style={{ backgroundColor: "#000" }}>
+      <CroppedVideo
+        src={src}
+        crop={crop}
+        panel={{ left: 0, top: 0, width, height }}
+        srcW={source.width}
+        srcH={source.height}
+        muted={false}
+        trimBefore={trimBefore}
+        volume={originalVolume}
+      />
+    </AbsoluteFill>
+  );
 
   // Manual crop always wins, regardless of layout
   if (segment.manualCrop) {
-    return (
-      <AbsoluteFill style={{ backgroundColor: "#000" }}>
-        <CroppedVideo
-          src={src}
-          crop={segment.manualCrop}
-          panel={{ left: 0, top: 0, width, height }}
-          srcW={source.width}
-          srcH={source.height}
-          muted={false}
-          trimBefore={trimBefore}
-          volume={originalVolume}
-        />
-      </AbsoluteFill>
-    );
+    return fullCanvas(segment.manualCrop);
   }
 
   // Non-9:16 outputs don't need the per-segment layout machinery (fill/split/
@@ -312,7 +222,7 @@ const RangeContent: React.FC<{
     const srcAspect = source.width / source.height;
     let crop: CropRect;
     if (outAspect >= srcAspect - 1e-3) {
-      crop = { x: 0, y: 0, w: 1, h: 1 }; // full frame — nothing to crop
+      crop = FULL_FRAME; // nothing to crop
     } else {
       const trackId = segment.trackedFaceIds?.[0];
       const track = trackId != null ? faceTrackById.get(trackId) : undefined;
@@ -321,20 +231,7 @@ const RangeContent: React.FC<{
         ? cropForFace(face, outAspect, source.width, source.height)
         : centerCrop(outAspect, source.width, source.height);
     }
-    return (
-      <AbsoluteFill style={{ backgroundColor: "#000" }}>
-        <CroppedVideo
-          src={src}
-          crop={crop}
-          panel={{ left: 0, top: 0, width, height }}
-          srcW={source.width}
-          srcH={source.height}
-          muted={false}
-          trimBefore={trimBefore}
-          volume={originalVolume}
-        />
-      </AbsoluteFill>
-    );
+    return fullCanvas(crop);
   }
 
   if (segment.layout === "fit") {
@@ -347,20 +244,7 @@ const RangeContent: React.FC<{
     const crop =
       interpolateCrop(segment.cameraKeyframes, sourceFrame) ??
       centerCrop(width / height, source.width, source.height);
-    return (
-      <AbsoluteFill style={{ backgroundColor: "#000" }}>
-        <CroppedVideo
-          src={src}
-          crop={crop}
-          panel={{ left: 0, top: 0, width, height }}
-          srcW={source.width}
-          srcH={source.height}
-          muted={false}
-          trimBefore={trimBefore}
-          volume={originalVolume}
-        />
-      </AbsoluteFill>
-    );
+    return fullCanvas(crop);
   }
 
   // Multi-panel layouts: split / three / four / screenshare / gameplay.
@@ -377,13 +261,16 @@ const RangeContent: React.FC<{
         const pinned = panelCrops?.[i] ?? null;
         if (panel.content && !pinned) {
           return (
-            <ContentPanel
+            <CroppedVideo
               key={i}
               src={src}
+              crop={FULL_FRAME}
               panel={panel}
               srcW={source.width}
               srcH={source.height}
+              muted
               trimBefore={trimBefore}
+              contain
             />
           );
         }
@@ -422,20 +309,21 @@ export const ReframedVideo: React.FC<{
   framing: FramingConfig;
 }> = ({ src, framing }) => {
   const { fps } = useVideoConfig();
-  // placedRanges walks all clips; memoize so it doesn't re-run every frame.
-  const ranges = React.useMemo(() => placedRanges(framing, fps), [framing, fps]);
+  // placedClips walks all clips; memoize so it doesn't re-run every frame.
+  const ranges = React.useMemo(() => placedClips(framing, fps), [framing, fps]);
+  const isNear = useNearPlayhead();
   // sourceVolume is the v3 field; legacy configs that never passed through the
   // editor still carry it on music.originalVolume.
   const originalVolume = framing.sourceVolume ?? (framing.music ? framing.music.originalVolume : 1);
 
   return (
     <AbsoluteFill style={{ backgroundColor: "#000" }}>
-      {ranges.map((range) => (
+      {ranges.filter((r) => isNear(r.outStart, r.outDuration)).map((range) => (
         <Sequence
-          key={`${range.startFrame}-${range.outStart}`}
+          key={`${range.sourceStart}-${range.outStart}`}
           from={range.outStart}
           durationInFrames={range.outDuration}
-          premountFor={30}
+          premountFor={PREMOUNT_FRAMES}
         >
           <RangeContent
             src={src}

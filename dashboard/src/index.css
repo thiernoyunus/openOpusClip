@@ -1,4 +1,4 @@
-@import url('https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Poppins:wght@500;600;700&family=Noto+Serif:wght@700&display=swap');
+@import './fonts/geist.css';
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
@@ -58,45 +58,14 @@
   }
 }
 
-@keyframes scan {
-  0% {
-    top: 0%;
+@keyframes fadeIn {
+  from {
     opacity: 0;
   }
 
-  10% {
+  to {
     opacity: 1;
   }
-
-  90% {
-    opacity: 1;
-  }
-
-  100% {
-    top: 100%;
-    opacity: 0;
-  }
-}
-
-@keyframes scan-overlay {
-  0% {
-    top: -20%;
-  }
-
-  100% {
-    top: 100%;
-  }
-}/* Keep PostHog surveys disabled; Feedback remains available but hidden for now. */
-#__POSTHOG_SURVEY__,
-.ph-survey,
-.ph-survey-modal,
-[class^="PostHogSurvey"],
-[class*="posthog-survey"],
-div:has(> [href*="posthog.com/surveys"]),
-.ph-no-survey * .ph-survey * {
-  display: none !important;
-  visibility: hidden !important;
-  pointer-events: none !important;
 }
 
 /* Platform tour: make the highlighted element pop against the dark app so

@@ -79,10 +79,8 @@ $PyTarball = "cpython-$PyVersion+$PyRelease-x86_64-pc-windows-msvc-install_only.
 $PyUrl     = "https://github.com/astral-sh/python-build-standalone/releases/download/$PyRelease/$PyTarball"
 $PySha256  = '7e0a8abfee952efc63dff290022a73f0185b586f522678ae7a757a56f23c289b'
 
-# Static ffmpeg/ffprobe from BtbN/FFmpeg-Builds. The `-gpl` build is the one
-# that carries libx264; `-shared` is deliberately NOT used (it splits the
-# codecs into DLLs we would then have to stage alongside the exes).
-# Pinned to ffmpeg 8.1.2, matching the macOS stage.
+# Static ffmpeg/ffprobe from GyanD/codexffmpeg. The essentials build includes
+# libx264. Pinned to ffmpeg 8.1.2, matching the macOS stage.
 $FfmpegTag  = '8.1.2'
 $FfmpegName = 'ffmpeg-8.1.2-essentials_build'
 $FfmpegUrl  = "https://github.com/GyanD/codexffmpeg/releases/download/$FfmpegTag/$FfmpegName.zip"
@@ -154,15 +152,43 @@ function Get-FolderSizeMB {
 # =============================================================================
 Write-Log "Staging into: $Stage"
 
+# --- Portable Python: start pip in the background ----------------------------
+# pip mostly waits on disk and network, so it runs alongside the npm builds in
+# steps a-c instead of after them. Step d waits for it and checks the result.
+#
+# --no-compile: .pyc files are matched to their .py by modification time, and
+# the installer does not keep modification times. In an installed 1.0.28,
+# 17,099 of 17,121 .pyc files were stale and Python ignored them, so building
+# and shipping them only cost time and download size.
+Write-Log "Staging portable CPython $PyVersion + starting pip in the background"
+$PyCached = Join-Path $Cache $PyTarball
+Get-Pinned -Url $PyUrl -Destination $PyCached -Sha256 $PySha256
+
+$PyExe = Join-Path $Stage 'python\python.exe'
+if (-not (Test-Path $PyExe)) {
+    Write-Info 'extracting Python ...'
+    $PyDir = Join-Path $Stage 'python'
+    if (Test-Path $PyDir) { Remove-Item -Recurse -Force $PyDir }
+    # Windows 10+ ships bsdtar as tar.exe, which reads .tar.gz natively.
+    # The tarball extracts to a top-level "python\" dir.
+    Invoke-Native { tar -xzf $PyCached -C $Stage } 'python tar extract'
+}
+if (-not (Test-Path $PyExe)) { Die "portable python missing at $PyExe" }
+Write-Info "python: $(& $PyExe --version)"
+Invoke-Native { & $PyExe -m pip install --upgrade pip --quiet --no-compile } 'pip self-upgrade'
+
+$PipLog = Join-Path $env:TEMP 'openopusclip-pip.log'
+$PipErrorLog = Join-Path $env:TEMP 'openopusclip-pip-errors.log'
+$PipInstall = Start-Process -FilePath $PyExe -PassThru -NoNewWindow `
+    -RedirectStandardOutput $PipLog -RedirectStandardError $PipErrorLog `
+    -ArgumentList @('-m', 'pip', 'install', '--no-compile', '-r', "`"$(Join-Path $RepoRoot 'requirements-runtime.txt')`"")
+$null = $PipInstall.Handle   # without this, .NET loses the exit code
+
 # --- a. Dashboard build ------------------------------------------------------
 Write-Log 'a. Building dashboard (Vite)'
 Push-Location (Join-Path $RepoRoot 'dashboard')
 if (-not (Test-Path 'node_modules')) { Write-Info 'installing dashboard deps...'; Invoke-Native { npm install } 'npm install (dashboard)' }
-# The dashboard bundles remotion source through the @remotion-src alias in
-# dashboard/vite.config.js, so remotion's own deps must be installed BEFORE the
-# Vite build, not later in step b. Without this a fresh clone fails with
-# "Rollup failed to resolve import @remotion/lottie"; a machine that happened to
-# have remotion/node_modules from earlier work built fine and hid the bug.
+# Needed by the bundle in step b and the pinned Chrome version in step g.
 if (-not (Test-Path (Join-Path $RepoRoot 'remotion\node_modules'))) {
     Write-Info 'installing remotion deps...'
     Push-Location (Join-Path $RepoRoot 'remotion')
@@ -176,8 +202,6 @@ $env:VITE_API_URL = ''
 Invoke-Native { npm run build } 'dashboard build'
 Remove-Item Env:\VITE_API_URL -ErrorAction SilentlyContinue
 Pop-Location
-$OldDashboard = Join-Path $Stage 'dashboard'
-if (Test-Path $OldDashboard) { Remove-Item -Recurse -Force $OldDashboard }
 
 # --- b. Renderer code + prebuilt Remotion bundle -----------------------------
 Write-Log 'b. Building renderer (tsc) + prebuilding Remotion bundle'
@@ -227,33 +251,18 @@ if (-not (Get-ChildItem -Recurse -File -Filter '*.exe' $Compositor | Select-Obje
 }
 Write-Info 'prod node_modules OK: renderer + win32 compositor + express, no bundler/rspack'
 
-# --- d. Portable Python + pip install requirements ---------------------------
-Write-Log "d. Staging portable CPython $PyVersion + pip deps"
-$PyCached = Join-Path $Cache $PyTarball
-Get-Pinned -Url $PyUrl -Destination $PyCached -Sha256 $PySha256
-
-$PyExe = Join-Path $Stage 'python\python.exe'
-if ((-not (Test-Path $PyExe)) -or (Test-Path (Join-Path $Stage 'python\Lib\site-packages\mcp'))) {
-    Write-Info 'extracting Python ...'
-    $PyDir = Join-Path $Stage 'python'
-    if (Test-Path $PyDir) { Remove-Item -Recurse -Force $PyDir }
-    # Windows 10+ ships bsdtar as tar.exe, which reads .tar.gz natively.
-    # The tarball extracts to a top-level "python\" dir.
-    Invoke-Native { tar -xzf $PyCached -C $Stage } 'python tar extract'
-}
-if (-not (Test-Path $PyExe)) { Die "portable python missing at $PyExe" }
-Write-Info "python: $(& $PyExe --version)"
-
-Write-Info 'pip install -r requirements-runtime.txt (all Python runtime dependencies; may be slow) ...'
-Invoke-Native { & $PyExe -m pip install --upgrade pip --quiet } 'pip self-upgrade'
-Invoke-Native { & $PyExe -m pip install -r (Join-Path $RepoRoot 'requirements-runtime.txt') } 'pip install requirements'
+# --- d. Finish the Python install started above ------------------------------
+Write-Log 'd. Waiting for the background pip install'
+$PipInstall.WaitForExit()
+Get-Content $PipLog, $PipErrorLog | Write-Host
+if ($PipInstall.ExitCode -ne 0) { Die "pip install requirements failed (exit $($PipInstall.ExitCode))" }
 
 # Keep the complete pip-resolved runtime. These packages are not optional from
 # the installer's point of view: faster-whisper, mediapipe, ultralytics and
 # torch all declare dependencies that are loaded lazily on real code paths.
 # Removing them made `pip check` fail and let the installer ship an app that
 # launched successfully but crashed only when a feature was exercised.
-Write-Log 'd2. Verifying Python dependency graph and removing only debug symbols'
+Write-Log 'd2. Verifying Python dependency graph and removing debug symbols and bytecode'
 $PyDir = Join-Path $Stage 'python'
 $before = Get-FolderSizeMB $PyDir
 $PipCheckOutput = @(& $PyExe -m pip check 2>&1)
@@ -274,7 +283,8 @@ if ($LASTEXITCODE -ne 0) {
 }
 # The .pdb files are Windows-only dead weight: python-build-standalone ships
 # debug symbols for every .pyd, which nothing in a released app can use.
-Get-ChildItem -Path $PyDir -Recurse -File -Filter '*.pdb' -ErrorAction SilentlyContinue |
+# The .pyc files are unusable after installation (see the pip step above).
+Get-ChildItem -Path $PyDir -Recurse -File -Include '*.pdb', '*.pyc' -ErrorAction SilentlyContinue |
     Remove-Item -Force -ErrorAction SilentlyContinue
 $after = Get-FolderSizeMB $PyDir
 Write-Info "python runtime: $before MB -> $after MB"
@@ -284,17 +294,17 @@ Write-Info 'smoke-testing backend imports and native runtime paths ...'
 $SmokeFile = Join-Path $env:TEMP 'openopusclip-smoke.py'
 Copy-Item -Force (Join-Path $ScriptDir 'smoke-python-runtime.py') $SmokeFile
 $env:PYTHONPATH = "$RepoRoot" + $(if ($env:PYTHONPATH) { ";$($env:PYTHONPATH)" } else { '' })
-Invoke-Native { & $PyExe $SmokeFile } 'python runtime smoke test'
+Invoke-Native { & $PyExe -B $SmokeFile } 'python runtime smoke test'  # -B: write no bytecode
 Remove-Item -Force $SmokeFile -ErrorAction SilentlyContinue
 
 # --- e. Backend source -------------------------------------------------------
-Write-Log 'e. Staging backend Python source + fonts'
+Write-Log 'e. Staging backend Python source'
 $Backend = Join-Path $Stage 'backend'
 if (Test-Path $Backend) { Remove-Item -Recurse -Force $Backend }
 New-Item -ItemType Directory -Force -Path $Backend | Out-Null
 # Exact set of local modules the app imports (grep-verified in app.py/main.py/etc.).
 foreach ($f in @('app.py', 'main.py', 'editor.py', 'gemini_models.py', 'llm.py', 'chatgpt_auth.py', 'translate.py',
-                 'transcription.py', 'transcription_worker.py', 'word_align.py', 's3_uploader.py',
+                 'transcription.py', 'transcription_worker.py', 'word_align.py',
                  'ffmpeg_utils.py', 'requirements-runtime.txt')) {
     Copy-Item -Force (Join-Path $RepoRoot $f) (Join-Path $Backend $f)
 }
@@ -302,7 +312,7 @@ foreach ($f in @('app.py', 'main.py', 'editor.py', 'gemini_models.py', 'llm.py',
 Copy-Tree (Join-Path $RepoRoot 'dashboard\dist') (Join-Path $Backend 'dashboard\dist')
 $Fixtures = Join-Path $Backend 'dashboard\dist\dev-fixtures'
 if (Test-Path $Fixtures) { Remove-Item -Recurse -Force $Fixtures }
-Write-Info "backend -> $Backend (modules + fonts + dashboard/dist)"
+Write-Info "backend -> $Backend (modules + dashboard/dist)"
 
 # --- f. Static ffmpeg + ffprobe ----------------------------------------------
 Write-Log 'f. Staging static ffmpeg + ffprobe (x64)'
@@ -350,9 +360,6 @@ Copy-Item -Force (Join-Path $NodeExtract "$NodeName\node.exe") (Join-Path $BinDi
 Remove-Item -Recurse -Force $NodeExtract
 $stagedNodeVersion = (& (Join-Path $BinDir 'node.exe') --version).Trim()
 if ($stagedNodeVersion -ne $NodeVersion) { Die "staged node reports $stagedNodeVersion, expected $NodeVersion" }
-# yt-dlp refuses anything below 22 and silently falls back to a slower path.
-$nodeMajor = [int]($stagedNodeVersion.TrimStart('v').Split('.')[0])
-if ($nodeMajor -lt 22) { Die "staged node is $stagedNodeVersion; yt-dlp needs >= 22" }
 Write-Info "node -> $BinDir\node.exe ($stagedNodeVersion)"
 
 # --- g. chrome-headless-shell ------------------------------------------------

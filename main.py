@@ -1,4 +1,5 @@
 import math
+import errno
 import time
 import cv2
 import subprocess
@@ -6,6 +7,8 @@ import argparse
 import re
 import sys
 import threading
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from scenedetect import open_video, SceneManager
 from scenedetect.detectors import ContentDetector
 import os
@@ -14,13 +17,13 @@ import tempfile
 import numpy as np
 from tqdm import tqdm
 import yt_dlp
-from google.genai import types
 from dotenv import load_dotenv
 import json
-from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, resolve_backend, transcribe
-from ffmpeg_utils import video_codec_args
+from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, SONIOX_SENTENCE_END, release_models, resolve_backend, transcribe
+from ffmpeg_utils import concat_command, video_codec_args, write_concat_list
 from gemini_models import DEFAULT_GEMINI_MODEL
 import llm
+from llm import classify_provider_error, get_gemini_retry_delay, is_retryable_provider_error
 
 import warnings
 warnings.filterwarnings("ignore", category=UserWarning, module='google.protobuf')
@@ -30,13 +33,10 @@ load_dotenv()
 
 def report_stage(name, state):
     """Emit a machine-readable stage marker for the dashboard checklist."""
-    if name not in {'download', 'transcribe', 'analyze', 'translate', 'extract', 'reframe', 'finalize'}:
-        name = 'unknown'
-    if state not in {'start', 'done'}:
-        state = 'start'
     print(f"📍 OPENSHORTS_STAGE:{name}:{state}", flush=True)
 
 
+# app.py keeps the same two lists for the reading side: change both together.
 PIPELINE_STAGES = frozenset({
     'download', 'transcribe', 'analyze', 'translate', 'extract', 'reframe', 'finalize',
 })
@@ -84,8 +84,6 @@ def report_failure(stage, code, provider=None, model=None):
     print(marker, flush=True)
 
 # --- Constants ---
-ASPECT_RATIO = 9 / 16
-
 
 def _active_ai():
     """Provider/model chosen for this run, for failure labels (Gemini if unset)."""
@@ -130,7 +128,7 @@ STRICT EXCLUSIONS:
 - No generic intros/outros or purely sponsorship segments unless they contain the hook.
 - No clips < {min_len} s or > {max_len} s.
 
-OUTPUT — RETURN ONLY VALID JSON (no markdown, no comments). Order clips by predicted performance (best to worst). In the descriptions, ALWAYS include a CTA like "Follow me and comment X and I'll send you the workflow" (especially if discussing an n8n workflow):
+OUTPUT — RETURN ONLY VALID JSON (no markdown, no comments). Order clips by predicted performance (best to worst). End each description with a short, natural call to action that fits the video (e.g. a question to answer in the comments, or an invitation to follow for more on the topic). NEVER promise viewers anything, such as a giveaway, a link or a file:
 {{
   "shorts": [
     {{
@@ -159,8 +157,8 @@ The virality_score MUST be consistent with the ordering (higher score = earlier 
 # cold-open script from verbatim transcript spans, THEN maps each line to
 # timestamps. This is what real Diary-of-a-CEO intros do — complete thoughts,
 # question->answer pairs, a spoken identity card, and exactly one open loop at
-# the very end. (The old "rapid 2-4s fragment montage" prompt produced
-# unintelligible word-salad; see docs/trailer-doac-alignment-plan.md.)
+# the very end. (A "rapid 2-4s fragment montage" prompt produces
+# unintelligible word-salad; see docs/decisions.md.)
 # Format placeholders: {transcript} {duration} {min_moments} {max_moments}
 # {target_seconds} {speaker_context}. speaker_context is the diarization-aware
 # SPEAKERS block from _trailer_speaker_context ('' when the transcript has no
@@ -192,40 +190,12 @@ Video duration: {duration} seconds.
 Return ONLY valid JSON, no prose, no markdown fences, with this shape: an object with key script (string — the full assembled trailer read from step 1, for review) and key moments_ordered (array, in PLAYBACK order, of objects each having start (sec number), end (sec number), p (int 1-5), accent_word (string), emotion (one of danger|payoff|power|curiosity|neutral), reason (string), text (the verbatim spoken text of that moment))."""
 
 # Trailer pace presets: (min_moments, max_moments, target_seconds). Moments are
-# now COMPLETE THOUGHTS (~4-10s each), so a given length needs far fewer cuts
-# than the old fragment montage. The preset scales how many coherent beats the
+# COMPLETE THOUGHTS (~4-10s each). The preset scales how many coherent beats the
 # trailer holds. Surfaced to the user on the trailer page.
 TRAILER_PACE_PRESETS = {
     'punchy':   (5, 9, 35),
     'standard': (8, 14, 60),
     'extended': (12, 18, 90),
-}
-
-TRAILER_PROVIDER, TRAILER_MODEL = VIRAL_ANALYSIS_PROVIDER, VIRAL_ANALYSIS_MODEL
-TRAILER_JUDGE_MODEL = DEFAULT_GEMINI_MODEL
-
-# How many candidate selections to sample. 1 = single-shot (the judge is skipped).
-# Best-of-N only helps against random variance, not the systematic biases above,
-# so we run single-shot on the better model. Bump this to re-enable best-of-N.
-TRAILER_CANDIDATES = int(os.environ.get('TRAILER_CANDIDATES', '1'))
-
-# Flash judge: pick the best of the sampled trailer candidates. Weighted toward
-# the two dims flash fails most — no filler, and a real unresolved cliffhanger.
-TRAILER_JUDGE_TEMPLATE = """You are the senior editor at 'The Diary of a CEO' choosing which of {n} cold-open trailer cuts to publish. Judge ONLY on these, in priority order:
-1. ENDING IS A REAL CLIFFHANGER (most important): the LAST line leaves a burning, UNRESOLVED question — it cuts right before a payoff, or is an open question. A last line that RESOLVES or concludes (e.g. ends on a neat summary/label) is BAD.
-2. NO FILLER: reject crosstalk and disfluency — "okay", "yeah", "exactly", "thank you", "uh", "um", repeated stray words, half-phrases that say nothing.
-3. SHOCKING SELF-CONTAINED HOOK: the FIRST line is the most arresting, stands alone with zero setup.
-4. COHERENT READ: the whole thing reads as one gripping story, not disconnected bits.
-
-CANDIDATES:
-{candidates}
-
-Return ONLY valid JSON, no prose, no fences: an object with key best (the 0-based index of the single best candidate) and key reason (one short sentence)."""
-
-# Relative disfluency markers for the deterministic judge fallback only. Kept to
-# unambiguous fillers so real content words are not penalized.
-_TRAILER_FILLER = {
-    'okay', 'ok', 'yeah', 'yep', 'yup', 'uh', 'um', 'erm', 'mhm', 'hmm', 'exactly',
 }
 
 # Single source of truth for accent colors. None == neutral (no accent applied).
@@ -298,9 +268,13 @@ def get_face_detection():
     return det
 
 
+def _check_ffmpeg_space(stderr, stage):
+    if re.search(r"No space left on device|There is not enough space on the disk|Disk quota exceeded", stderr, re.I):
+        raise PipelineFailure(stage, 'disk_full', f"FFmpeg details: {stderr[-2000:]}", provider='ffmpeg')
+
+
 def run_logged_command(command, label, output_path=None, check=False, interval=10,
-                       failure_stage=None, failure_code=None,
-                       failure_provider=None, failure_model=None):
+                       failure_stage=None, failure_code=None):
     print(f"   ▶️  {label}...")
     start = time.time()
     # ponytail: stderr -> temp file, not PIPE. We don't drain the pipe inside the
@@ -308,8 +282,14 @@ def run_logged_command(command, label, output_path=None, check=False, interval=1
     # A temp file has no such limit and avoids spinning up a reader thread.
     with tempfile.TemporaryFile() as stderr_file:
         process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=stderr_file)
-        while process.poll() is None:
-            time.sleep(interval)
+        # wait() returns the moment ffmpeg exits; `interval` only paces the log
+        # line (sleeping it out held every short step for a full 10s).
+        while True:
+            try:
+                process.wait(timeout=interval)
+                break
+            except subprocess.TimeoutExpired:
+                pass
             message = f"   ⏳ {label} still running ({time.time() - start:.0f}s)"
             if output_path and os.path.exists(output_path):
                 message += f", output {os.path.getsize(output_path) / (1024 * 1024):.1f} MB"
@@ -319,6 +299,7 @@ def run_logged_command(command, label, output_path=None, check=False, interval=1
         stderr = stderr_file.read()
     if process.returncode != 0:
         print(f"   ❌ {label} failed (exit code {process.returncode}).")
+        _check_ffmpeg_space(stderr.decode(errors='replace'), failure_stage or 'extract')
         if check:
             if failure_stage:
                 raise PipelineFailure(
@@ -326,8 +307,8 @@ def run_logged_command(command, label, output_path=None, check=False, interval=1
                     failure_code or 'process_exit',
                     f"{label} failed with exit code {process.returncode}. "
                     f"FFmpeg details:\n{stderr.decode(errors='replace')[-2000:] or '(empty)'}",
-                    provider=failure_provider,
-                    model=failure_model,
+                    provider='ffmpeg',
+                    model='ffmpeg',
                 )
             raise subprocess.CalledProcessError(process.returncode, command, stderr=stderr)
     else:
@@ -340,101 +321,81 @@ class SmoothedCameraman:
     Simplified Logic: "Heavy Tripod"
     Only moves if the subject leaves the center safe zone.
     Moves slowly and linearly.
+
+    The crop always has the output's shape. It spans the full height and pans
+    sideways, or, when the source is narrower than the output, spans the full
+    width and pans up and down.
     """
     def __init__(self, output_width, output_height, video_width, video_height):
-        self.output_width = output_width
-        self.output_height = output_height
         self.video_width = video_width
         self.video_height = video_height
-        
-        # Initial State
-        self.current_center_x = video_width / 2
-        self.target_center_x = video_width / 2
-        
+
         # Calculate crop dimensions once, from the requested output aspect.
-        aspect = self.output_width / self.output_height
+        aspect = output_width / output_height
         self.crop_height = video_height
         self.crop_width = int(self.crop_height * aspect)
         if self.crop_width > video_width:
-             self.crop_width = video_width
-             self.crop_height = int(self.crop_width / aspect)
-             
-        # Safe Zone: 20% of the video width
-        # As long as the target is within this zone relative to current center, DO NOT MOVE.
-        self.safe_zone_radius = self.crop_width * 0.25
+            self.crop_width = video_width
+            self.crop_height = int(self.crop_width / aspect)
+
+        self.recenter()
+
+    def recenter(self):
+        """Point the camera at the middle of the frame."""
+        self.current_center_x = self.target_center_x = self.video_width / 2
+        self.current_center_y = self.target_center_y = self.video_height / 2
 
     def update_target(self, face_box):
         """
         Updates the target center based on detected face/person.
         """
-        if face_box:
-            x, y, w, h = face_box
-            self.target_center_x = x + w / 2
-    
+        x, y, w, h = face_box
+        self.target_center_x = x + w / 2
+        # Face center at 42% from the crop top (headroom), as in SplitCameraman.
+        self.target_center_y = y + h / 2 + 0.08 * self.crop_height
+
+    @staticmethod
+    def _pan(current, target, crop_size, safe_zone):
+        """One frame of movement: hold still while the target is within
+        safe_zone (a fraction of the crop) of the center, else move towards it
+        at a steady pace, faster when it is far away."""
+        diff = target - current
+        if abs(diff) <= crop_size * safe_zone:
+            return current
+        speed = 15.0 if abs(diff) > crop_size * 0.5 else 3.0
+        return current + math.copysign(min(speed, abs(diff)), diff)
+
     def get_crop_box(self, force_snap=False):
         """
         Returns the (x1, y1, x2, y2) for the current frame.
         """
         if force_snap:
             self.current_center_x = self.target_center_x
+            self.current_center_y = self.target_center_y
         else:
-            diff = self.target_center_x - self.current_center_x
-            
-            # SIMPLIFIED LOGIC:
-            # 1. Is the target outside the safe zone?
-            if abs(diff) > self.safe_zone_radius:
-                # 2. If yes, move towards it slowly (Linear Speed)
-                # Determine direction
-                direction = 1 if diff > 0 else -1
-                
-                # Speed: 2 pixels per frame (Slow pan)
-                # If the distance is HUGE (scene change or fast movement), speed up slightly
-                if abs(diff) > self.crop_width * 0.5:
-                    speed = 15.0 # Fast re-frame
-                else:
-                    speed = 3.0  # Slow, steady pan
-                
-                self.current_center_x += direction * speed
-                
-                # Check if we overshot (prevent oscillation)
-                new_diff = self.target_center_x - self.current_center_x
-                if (direction == 1 and new_diff < 0) or (direction == -1 and new_diff > 0):
-                    self.current_center_x = self.target_center_x
-            
-            # If inside safe zone, DO NOTHING (Stationary Camera)
-                
-        # Clamp center
-        half_crop = self.crop_width / 2
-        
-        if self.current_center_x - half_crop < 0:
-            self.current_center_x = half_crop
-        if self.current_center_x + half_crop > self.video_width:
-            self.current_center_x = self.video_width - half_crop
-            
-        x1 = int(self.current_center_x - half_crop)
-        x2 = int(self.current_center_x + half_crop)
-        
-        x1 = max(0, x1)
-        x2 = min(self.video_width, x2)
-        
-        y1 = 0
-        y2 = self.video_height
-        
-        return x1, y1, x2, y2
+            self.current_center_x = self._pan(
+                self.current_center_x, self.target_center_x, self.crop_width, 0.25)
+            # Tighter than sideways: a head near the top edge loses its hair.
+            self.current_center_y = self._pan(
+                self.current_center_y, self.target_center_y, self.crop_height, 0.15)
+
+        # Keep the crop inside the frame
+        half_w, half_h = self.crop_width / 2, self.crop_height / 2
+        self.current_center_x = min(max(self.current_center_x, half_w), self.video_width - half_w)
+        self.current_center_y = min(max(self.current_center_y, half_h), self.video_height - half_h)
+
+        x1 = int(self.current_center_x - half_w)
+        y1 = int(self.current_center_y - half_h)
+        return x1, y1, x1 + self.crop_width, y1 + self.crop_height
 
 class SpeakerTracker:
     """
     Tracks speakers over time to prevent rapid switching and handle temporary obstructions.
     """
-    def __init__(self, stabilization_frames=15, cooldown_frames=30):
+    def __init__(self, cooldown_frames=30):
         self.active_speaker_id = None
         self.speaker_scores = {}  # {id: score}
-        self.last_seen = {}       # {id: frame_number}
-        self.locked_counter = 0   # How long we've been locked on current speaker
-        
-        # Hyperparameters
-        self.stabilization_threshold = stabilization_frames # Frames needed to confirm a new speaker
-        self.switch_cooldown = cooldown_frames              # Minimum frames before switching again
+        self.switch_cooldown = cooldown_frames  # Minimum frames before switching again
         self.last_switch_frame = -1000
         
         # ID tracking
@@ -500,41 +461,24 @@ class SpeakerTracker:
             # to avoid black screen or jump to 0,0
             return None 
             
-        best_candidate = None
-        max_score = -1
-        
-        for cand in current_candidates:
-            pid = cand['id']
-            total_score = self.speaker_scores.get(pid, 0)
-            
-            # Hysteresis: HUGE Bonus for current active speaker
-            if pid == self.active_speaker_id:
-                total_score *= 3.0 # Sticky factor
-                
-            if total_score > max_score:
-                max_score = total_score
-                best_candidate = cand
+        # Hysteresis: HUGE bonus for the current active speaker
+        best_candidate = max(
+            current_candidates,
+            key=lambda c: self.speaker_scores[c['id']] * (3.0 if c['id'] == self.active_speaker_id else 1.0))
 
         # 4. Decide Switch
-        if best_candidate:
-            target_id = best_candidate['id']
-            
-            if target_id == self.active_speaker_id:
-                self.locked_counter += 1
-                return best_candidate['box']
-            
-            # New person
-            if frame_number - self.last_switch_frame < self.switch_cooldown:
-                old_cand = next((c for c in current_candidates if c['id'] == self.active_speaker_id), None)
-                if old_cand:
-                    return old_cand['box']
-            
-            self.active_speaker_id = target_id
-            self.last_switch_frame = frame_number
-            self.locked_counter = 0
+        if best_candidate['id'] == self.active_speaker_id:
             return best_candidate['box']
-            
-        return None
+
+        # New person
+        if frame_number - self.last_switch_frame < self.switch_cooldown:
+            old_cand = next((c for c in current_candidates if c['id'] == self.active_speaker_id), None)
+            if old_cand:
+                return old_cand['box']
+
+        self.active_speaker_id = best_candidate['id']
+        self.last_switch_frame = frame_number
+        return best_candidate['box']
 
 class FaceTrackRecorder:
     """
@@ -774,17 +718,10 @@ class SplitCameraman:
 def compose_split_frame(frame, crops, output_width, output_height):
     """Stack two panel crops vertically into the output frame."""
     panel_h = output_height // 2
-    panels = []
-    for (x1, y1, x2, y2) in crops:
-        if x2 > x1 and y2 > y1:
-            cropped = frame[y1:y2, x1:x2]
-        else:
-            cropped = frame
-        panels.append(cv2.resize(cropped, (output_width, panel_h), interpolation=cv2.INTER_LINEAR))
-    stacked = cv2.vconcat(panels)
-    if stacked.shape[0] != output_height:
-        stacked = cv2.resize(stacked, (output_width, output_height), interpolation=cv2.INTER_LINEAR)
-    return stacked
+    return cv2.vconcat([
+        cv2.resize(frame[y1:y2, x1:x2], (output_width, panel_h), interpolation=cv2.INTER_LINEAR)
+        for (x1, y1, x2, y2) in crops
+    ])
 
 def create_general_frame(frame, output_width, output_height):
     """
@@ -812,13 +749,10 @@ def create_general_frame(frame, output_width, output_height):
     # at a fraction of the per-frame cost.
     small = cv2.resize(
         background,
-        (max(1, output_width // 4), max(1, output_height // 4)),
+        (output_width // 4, output_height // 4),
         interpolation=cv2.INTER_AREA,
     )
-    # Kernel must be odd and no larger than the plate (tiny custom resolutions)
-    ksize_w = min(13, max(1, (small.shape[1] - 1) | 1))
-    ksize_h = min(13, max(1, (small.shape[0] - 1) | 1))
-    small = cv2.GaussianBlur(small, (ksize_w, ksize_h), 0)
+    small = cv2.GaussianBlur(small, (13, 13), 0)
     background = cv2.resize(small, (output_width, output_height), interpolation=cv2.INTER_LINEAR)
     
     # 2. Foreground — CONTAIN within the output (fit width normally, but fall back
@@ -834,11 +768,9 @@ def create_general_frame(frame, output_width, output_height):
     y_offset = (output_height - fg_h) // 2
     x_offset = (output_width - fg_w) // 2
 
-    # Clone background to avoid modifying it
-    final_frame = background.copy()
-    final_frame[y_offset:y_offset+fg_h, x_offset:x_offset+fg_w] = foreground
+    background[y_offset:y_offset+fg_h, x_offset:x_offset+fg_w] = foreground
 
-    return final_frame
+    return background
 
 def analyze_scenes_strategy(video_path, scenes):
     """
@@ -932,10 +864,12 @@ def sanitize_filename(filename):
     """Remove invalid characters from filename."""
     filename = re.sub(r'[<>:"/\\|?*#]', '', filename)
     filename = filename.replace(' ', '_')
-    return filename[:100]
+    # Linux allows 255 bytes per file name, and a letter in many scripts takes
+    # three. The rest is room for endings like _clip_12_source.mp4.
+    return filename[:100].encode('utf-8', 'ignore')[:180].decode('utf-8', 'ignore')
 
 
-def retain_or_cleanup_original(input_video, output_dir, is_url, keep_flag, required=False):
+def retain_or_cleanup_original(input_video, output_dir, is_url, required=False):
     """Keep the FULL source video as output/<job>/original.mp4 so the web
     editor's "Extend a clip" can later pull an arbitrary section of it into a
     short. Gated by env OPENSHORTS_KEEP_ORIGINAL (default ON; set to '0' for the
@@ -980,7 +914,7 @@ def retain_or_cleanup_original(input_video, output_dir, is_url, keep_flag, requi
     if required:
         return os.path.exists(os.path.join(output_dir, "original.mp4"))
     # Retention disabled or failed → legacy behavior (only URL downloads are ours to delete).
-    if is_url and not keep_flag and input_video and os.path.exists(input_video):
+    if is_url and input_video and os.path.exists(input_video):
         os.remove(input_video)
         print("🗑️  Cleaned up downloaded video.")
 
@@ -1001,22 +935,56 @@ OPENSHORTS_FAILURE:download:youtube_auth_required
 
 NEXT STEP: In OpenOpusClips Settings, choose YouTube access → Sign in to YouTube, then retry.
 """
+    reason = ""
+    if "http error 429" in str(error).lower():
+        reason = "\nREASON: YouTube is refusing downloads from this network for now (too many requests).\n"
     return f"""
 ❌ ================================================================= ❌
 ❌ FATAL ERROR: YOUTUBE DOWNLOAD FAILED
 ❌ ================================================================= ❌
 
-REASON: YouTube has blocked the download request (Error 429/Unavailable).
-        This is likely a temporary IP ban on this server.
-
+ERROR: {str(error)}
+{reason}
 👇 SOLUTION FOR USER 👇
 ---------------------------------------------------------------------
-1. Download the video manually to your computer.
-2. Use the 'Upload Video' tab in this app to process it.
+1. Check that the video plays in your browser, then retry.
+2. If it still fails, download the video manually and use the
+   'Upload Video' tab in this app to process it.
 ---------------------------------------------------------------------
-
-Technical Details: {str(error)}
 """
+
+
+def _download_reusing_lookup(ydl, url, info):
+    """Download with the lookup we already have instead of asking YouTube again.
+
+    Same steps as yt-dlp's own --load-info-json. Falls back to one full lookup if
+    the reused details fail (e.g. an expired or refused link).
+    """
+    formats = info.get("formats") or []
+    if (
+        info.get("_type", "video") != "video"
+        or "entries" in info
+        # Just-ended livestreams list their pieces on demand, for the chosen format
+        # only. Copying would fetch that list for every format, or fail outright.
+        or info.get("live_status") == "post_live"
+        or any(callable(f.get("fragments")) for f in formats)
+    ):
+        return ydl.extract_info(url, download=True)
+
+    reused = ydl.sanitize_info(info, True)
+    # sanitize_info drops this private mark. yt-dlp needs it to test the HLS
+    # formats of newly uploaded videos before picking one.
+    for copy, original in zip(reused.get("formats") or [], formats):
+        if original.get("__needs_testing"):
+            copy["__needs_testing"] = True
+    try:
+        return ydl.process_ie_result(reused, download=True)
+    except (yt_dlp.utils.DownloadError, yt_dlp.utils.ExtractorError) as e:
+        cause = (getattr(e, "exc_info", None) or (None, None))[1]
+        if isinstance(cause, yt_dlp.utils.PostProcessingError):
+            raise  # Local ffmpeg problem: a new lookup can't fix it.
+        print(f"⚠️ Download with the first lookup failed ({e}); looking the video up again.")
+        return ydl.extract_info(url, download=True)
 
 
 def download_youtube_video(url, output_dir="."):
@@ -1024,24 +992,22 @@ def download_youtube_video(url, output_dir="."):
     Downloads a YouTube video using yt-dlp.
     Returns the path to the downloaded video and the video title.
     """
-    print(f"🔍 Debug: yt-dlp version: {yt_dlp.version.__version__}")
+    print(f"🔍 yt-dlp version: {yt_dlp.version.__version__}")
     print("📥 Downloading video from YouTube...")
     step_start_time = time.time()
 
-    cookies_path = os.path.join(tempfile.gettempdir(), f"openshorts_youtube_cookies_{os.getpid()}_{int(time.time())}.txt")
+    cookies_path = None
     cookies_env = os.environ.get("YOUTUBE_COOKIES")
     if cookies_env:
         print("🍪 Found YOUTUBE_COOKIES env var, creating cookies file...")
         try:
-            with open(cookies_path, 'w') as f:
+            # mkstemp makes a file only this user can read.
+            fd, cookies_path = tempfile.mkstemp(prefix="openshorts_youtube_cookies_", suffix=".txt")
+            with os.fdopen(fd, 'w') as f:
                 f.write(cookies_env)
-            if os.path.exists(cookies_path):
-                 print(f"   Debug: Cookies file created. Size: {os.path.getsize(cookies_path)} bytes")
         except Exception as e:
             print(f"⚠️ Failed to write cookies file: {e}")
-            cookies_path = None
     else:
-        cookies_path = None
         signed_in_file = os.environ.get("YOUTUBE_COOKIES_FILE")
         if signed_in_file and os.path.isfile(signed_in_file):
             cookies_path = signed_in_file
@@ -1119,11 +1085,12 @@ def download_youtube_video(url, output_dir="."):
     # and for the download, so a shared cache avoids re-fetching on each.
     ytdlp_cache_dir = os.environ.get("YTDLP_CACHE_DIR") or os.path.join(tempfile.gettempdir(), "openshorts_ytdlp_cache")
 
-    # Let yt-dlp use its current default YouTube clients. Forcing older clients
-    # can hide high-quality formats and fall back to 360p format 18.
     _COMMON_YDL_OPTS = {
         'quiet': False,
         'verbose': True,
+        # The bar redraws one line without line breaks, so the job log would get all
+        # of it as a single line of up to several hundred KB.
+        'noprogress': True,
         'no_warnings': False,
         'cookiefile': cookies_path if cookies_path else None,
         'cookiesfrombrowser': (cookies_from_browser,) if cookies_from_browser and not cookies_path else None,
@@ -1131,8 +1098,9 @@ def download_youtube_video(url, output_dir="."):
         'retries': 10,
         'fragment_retries': 10,
         'concurrent_fragment_downloads': concurrent_fragments,
-        'nocheckcertificate': True,
         'cachedir': ytdlp_cache_dir,
+        # A link to one video opened from a playlist (watch?v=...&list=...) means that video.
+        'noplaylist': True,
         'js_runtimes': js_runtimes,
         'remote_components': remote_components,
         'extractor_args': extractor_args,
@@ -1145,60 +1113,31 @@ def download_youtube_video(url, output_dir="."):
         },
     }
 
-    with yt_dlp.YoutubeDL(_COMMON_YDL_OPTS) as ydl:
-        try:
-            info = ydl.extract_info(url, download=False)
-            video_title = info.get('title', 'youtube_video')
-            sanitized_title = sanitize_filename(video_title)
-        except Exception as e:
-            # Force print to stderr/stdout immediately so it's captured before crash
-            import sys
-            import traceback
-            
-            # Print minimal error first to ensure something gets out
-            print("🚨 YOUTUBE DOWNLOAD ERROR 🚨", file=sys.stderr)
-            
-            error_msg = _youtube_download_error_message(e)
-            # Print to both streams to ensure capture
-            print(error_msg, file=sys.stdout)
-            print(error_msg, file=sys.stderr)
-            
-            # Force flush
-            sys.stdout.flush()
-            sys.stderr.flush()
-            
-            # Wait a split second to allow buffer to drain before raising
-            time.sleep(0.5)
-            
-            raise e
-    
-    output_template = os.path.join(output_dir, f'{sanitized_title}.%(ext)s')
-    expected_file = os.path.join(output_dir, f'{sanitized_title}.mp4')
-    if os.path.exists(expected_file):
-        os.remove(expected_file)
-        print(f"🗑️  Removed existing file to re-download with H.264 codec")
-    
-    ydl_opts = {
-        **_COMMON_YDL_OPTS,
-        'format': (
-            # Prefer resilient HLS (fragmented, survives the mid-download reconnect
-            # 403 that kills android_vr's progressive URLs) when it's offered, then
-            # fall back to progressive/DASH mp4.
-            'best[height<=1080][protocol^=m3u8]/'
-            'bestvideo[height<=1080][protocol^=m3u8]+bestaudio/'
-            'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/'
-            'bestvideo[height<=1080]+bestaudio/'
-            'best[height<=1080]/best'
-        ),
-        'format_sort': ['res:1080', 'fps', 'vcodec', 'acodec'],
-        'outtmpl': output_template,
-        'merge_output_format': 'mp4',
-        'overwrites': True,
-    }
-    
     try:
+        with yt_dlp.YoutubeDL(_COMMON_YDL_OPTS) as ydl:
+            info = ydl.extract_info(url, download=False)
+        sanitized_title = sanitize_filename(info.get('title', 'youtube_video'))
+
+        ydl_opts = {
+            **_COMMON_YDL_OPTS,
+            'format': (
+                # Prefer resilient HLS (fragmented, survives the mid-download reconnect
+                # 403 that kills android_vr's progressive URLs) when it's offered, then
+                # fall back to progressive/DASH mp4.
+                'best[height<=1080][protocol^=m3u8]/'
+                'bestvideo[height<=1080][protocol^=m3u8]+bestaudio/'
+                'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/'
+                'bestvideo[height<=1080]+bestaudio/'
+                'best[height<=1080]/best'
+            ),
+            'format_sort': ['res:1080', 'fps', 'vcodec', 'acodec'],
+            'outtmpl': os.path.join(output_dir, f'{sanitized_title}.%(ext)s'),
+            'merge_output_format': 'mp4',
+            'overwrites': True,
+        }
+
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+            info = _download_reusing_lookup(ydl, url, info)
             requested = info.get("requested_downloads") or info.get("requested_formats") or []
             if requested:
                 selected = ", ".join(
@@ -1209,26 +1148,16 @@ def download_youtube_video(url, output_dir="."):
             else:
                 print(f"🎞️  Selected YouTube format: {info.get('format_id', 'unknown')} {info.get('resolution', '')}")
     except Exception as e:
-        print("🚨 YOUTUBE DOWNLOAD ERROR 🚨", file=sys.stderr)
-        error_msg = _youtube_download_error_message(e)
-        print(error_msg, file=sys.stdout)
-        print(error_msg, file=sys.stderr)
-        sys.stdout.flush()
-        sys.stderr.flush()
-        time.sleep(0.5)
+        print(_youtube_download_error_message(e), flush=True)
         raise
     finally:
         if cookies_env and cookies_path and os.path.exists(cookies_path):
             os.remove(cookies_path)
     
-    downloaded_file = os.path.join(output_dir, f'{sanitized_title}.mp4')
-    
-    if not os.path.exists(downloaded_file):
-        for f in os.listdir(output_dir):
-            if f.startswith(sanitized_title) and f.endswith('.mp4'):
-                downloaded_file = os.path.join(output_dir, f)
-                break
-    
+    # yt-dlp reports the real path, except for a playlist link.
+    downloaded_file = ((info.get('requested_downloads') or [{}])[0].get('filepath')
+                       or os.path.join(output_dir, f'{sanitized_title}.mp4'))
+
     step_end_time = time.time()
     print(f"✅ Video downloaded in {step_end_time - step_start_time:.2f}s: {downloaded_file}")
     
@@ -1241,6 +1170,22 @@ def download_youtube_video(url, output_dir="."):
 # single crop+scale pass instead — visually the same clip, a fraction of the
 # work. Toggle off with OPENSHORTS_STATIC_FASTPATH=0.
 STATIC_FASTPATH = os.environ.get("OPENSHORTS_STATIC_FASTPATH", "1") != "0"
+
+
+def _track_id(candidates, rec_ids, box):
+    """The recorder track of the detection that has this box."""
+    return next(rid for cand, rid in zip(candidates, rec_ids) if cand['box'] == box)
+
+
+def _normalized_crop(crop_box, width, height):
+    """A pixel crop as the fractions framing.json keyframes use."""
+    x1, y1, x2, y2 = crop_box
+    return {
+        'x': round(x1 / width, 4),
+        'y': round(y1 / height, 4),
+        'w': round((x2 - x1) / width, 4),
+        'h': round((y2 - y1) / height, 4),
+    }
 
 
 def plan_static_reframe(input_video, scene_boundaries, scene_strategies,
@@ -1259,11 +1204,9 @@ def plan_static_reframe(input_video, scene_boundaries, scene_strategies,
     not a single static crop."""
     if not STATIC_FASTPATH:
         return None
-    if not scene_strategies or any(s != 'TRACK' for s in scene_strategies):
+    if any(s != 'TRACK' for s in scene_strategies):
         print("   ⏭️ Static fast path skipped: mixed scene layouts "
               "(group/split scenes need the per-frame compositor).")
-        return None
-    if not scene_boundaries:
         return None
 
     # Crop geometry mirrors SmoothedCameraman: full height, width from aspect.
@@ -1273,13 +1216,9 @@ def plan_static_reframe(input_video, scene_boundaries, scene_strategies,
     if crop_width > original_width:
         crop_width = original_width
         crop_height = int(crop_width / aspect)
-    # Only fire the fast path when the crop keeps full source height. The
-    # tracking cameraman never crops vertically (get_crop_box always spans
-    # 0..height), so a full-height fixed crop is provably identical to it. When
-    # the output is WIDER than the source, crop_height shrinks and we'd have to
-    # pick a vertical band — the eligibility check only tracks X, so a face high
-    # or low in the frame could be cropped out. Rare case; let the tracking loop
-    # handle it faithfully instead of guessing.
+    # Only fire the fast path when the crop keeps full source height. When the
+    # output is WIDER than the source, the cameraman pans up and down instead of
+    # sideways, and the eligibility check below only tracks X.
     if crop_height < original_height:
         print("   ⏭️ Static fast path skipped: output aspect wider than source "
               "(needs vertical framing the tracking loop handles).")
@@ -1305,9 +1244,11 @@ def plan_static_reframe(input_video, scene_boundaries, scene_strategies,
     # keeping each face one connected track. Still ~3x fewer detections than
     # the tracking loop's every-5-frames, with zero encode cost.
     step = max(1, min(span // 40, 15))
+    sample_frames = range(win_start, win_end, step)
     centers = []
+    lowest, highest = float('inf'), float('-inf')
     sampled = 0
-    segment_votes = {}  # scene index -> {recorder_track_id: votes}
+    segment_votes = defaultdict(Counter)  # scene index -> {recorder_track_id: votes}
 
     cap = cv2.VideoCapture(input_video)
     try:
@@ -1317,7 +1258,7 @@ def plan_static_reframe(input_video, scene_boundaries, scene_strategies,
         # grab() decodes but skips read()'s retrieve/convert cost for the
         # frames we don't sample.
         current_f = 0
-        for f in range(win_start, win_end, step):
+        for f in sample_frames:
             while current_f < f:
                 if not cap.grab():
                     break
@@ -1338,12 +1279,16 @@ def plan_static_reframe(input_video, scene_boundaries, scene_strategies,
                     break
             target_box = tracker.get_target(candidates, f, original_width)
             if target_box:
-                centers.append(target_box[0] + target_box[2] / 2.0)
-                for ci, cand in enumerate(candidates):
-                    if cand['box'] == target_box:
-                        votes = segment_votes.setdefault(scene_idx, {})
-                        votes[rec_ids[ci]] = votes.get(rec_ids[ci], 0) + 1
-                        break
+                center = target_box[0] + target_box[2] / 2.0
+                centers.append(center)
+                lowest, highest = min(lowest, center), max(highest, center)
+                segment_votes[scene_idx][_track_id(candidates, rec_ids, target_box)] += 1
+            # Stop reading once the checks below can only say no: the spread
+            # never shrinks, and with over a third of all planned samples
+            # missed, faces can't reach two thirds even if the rest all hit.
+            if (highest - lowest > safe_zone_radius
+                    or (sampled - len(centers)) * 3 > len(sample_frames)):
+                break
     finally:
         cap.release()
 
@@ -1362,18 +1307,10 @@ def plan_static_reframe(input_video, scene_boundaries, scene_strategies,
               f"{int(safe_zone_radius)}px safe zone) → per-frame tracking.")
         return None
 
-    # The editor only shows a face track (re-track picker, panel assignment,
-    # non-9:16 tracking) when tracksInClip() sees coverage > 0.1, where
-    # coverage = samples_in_clip / (clip_len / 2) — see
-    # dashboard/src/components/editor/useEditorState.js:515-526. Crucially,
-    # "clip" there is per SEGMENT, not the whole bake span: framingToClips()
-    # (remotion/src/lib/edl.ts:60-78) turns each scene segment into its own
-    # clip, so a multi-scene TRACK clip is checked scene-by-scene. Evaluating
-    # one global winner over the full span (as an earlier version of this
-    # check did) both under- and over-counts: it can reject clips where every
-    # individual scene would clear the per-scene cutoff, and it can't catch a
-    # scene whose own coverage is too low while the overall total looks fine.
-    # Check every scene's own winning track against its own segment length.
+    # The editor hides a face track (re-track picker, panel assignment,
+    # non-9:16 tracking) when it covers 10% or less of a clip, and every scene
+    # becomes its own clip there (tracksInClip in useEditorState.js,
+    # framingToClips in edl.ts). So check each scene's winning track.
     for i, (s_f, e_f) in enumerate(scene_boundaries):
         votes = segment_votes.get(i, {})
         winning_id = max(votes, key=votes.get) if votes else None
@@ -1408,19 +1345,12 @@ def plan_static_reframe(input_video, scene_boundaries, scene_strategies,
     x1 = max(0, int(center_x - half))
     x2 = min(original_width, int(center_x + half))
 
-    # Full source height — the guard above guarantees crop_height ==
-    # original_height, matching the tracking cameraman, which never crops
-    # vertically (get_crop_box always spans 0..height).
+    # The guard above guarantees crop_height == original_height.
     y1, y2 = 0, original_height
 
     # One static keyframe per scene (normalized), matching the tracking loop's
     # 'fill' segment schema so the editor can re-frame non-destructively.
-    norm_kf = {
-        'x': round(x1 / original_width, 4),
-        'y': round(y1 / original_height, 4),
-        'w': round((x2 - x1) / original_width, 4),
-        'h': round((y2 - y1) / original_height, 4),
-    }
+    norm_kf = _normalized_crop((x1, y1, x2, y2), original_width, original_height)
     segment_keyframes = {i: [{'frame': s, **norm_kf}]
                          for i, (s, e) in enumerate(scene_boundaries)}
 
@@ -1454,29 +1384,78 @@ def render_static_crop(input_video, temp_video_output, crop_box, fps,
         check=True,
         failure_stage='reframe',
         failure_code='ffmpeg_reframe_error',
-        failure_provider='ffmpeg',
-        failure_model='ffmpeg',
     )
 
 
-def process_video_to_vertical(input_video, final_output_video, framing_output_path=None,
-                              framing_source_override=None, aspect_ratio="9:16",
-                              bake_in_frame=0, bake_out_frame=None):
+def add_audio_and_save(input_video, temp_video_output, temp_audio_output, final_output_video,
+                       fps, window_active, bake_in_frame, bake_end_frame):
+    """Steps 5-6 of the reframe: cut the clip's audio and join it to the silent video."""
+    print("\n   🔊 Step 5: Extracting audio...")
+    if window_active:
+        # Only the baked window's audio; re-encode so the cut is sample-accurate
+        # (stream copy can only cut on packet boundaries).
+        # float(): fps can be a Fraction (NTSC 30000/1001); str() on a Fraction
+        # yields "3003/1000", which ffmpeg -ss/-to reject -> silent clip.
+        in_seconds = bake_in_frame / float(fps)
+        out_seconds = bake_end_frame / float(fps)
+        audio_extract_command = [
+            'ffmpeg', '-y', '-ss', str(in_seconds), '-to', str(out_seconds),
+            '-i', input_video, '-vn', '-c:a', 'aac', temp_audio_output
+        ]
+    else:
+        audio_extract_command = [
+            'ffmpeg', '-y', '-i', input_video, '-vn', '-acodec', 'copy', temp_audio_output
+        ]
+    try:
+        run_logged_command(audio_extract_command, "Extracting audio", temp_audio_output, check=True)
+    except subprocess.CalledProcessError:
+        print("\n   ❌ Audio extraction failed (maybe no audio?). Proceeding without audio.")
+
+    print("\n   ✨ Step 6: Merging...")
+    if os.path.exists(temp_audio_output):
+        merge_command = [
+            'ffmpeg', '-y', '-i', temp_video_output, '-i', temp_audio_output,
+            '-c:v', 'copy', '-c:a', 'copy', final_output_video
+        ]
+    else:
+         merge_command = [
+            'ffmpeg', '-y', '-i', temp_video_output,
+            '-c:v', 'copy', final_output_video
+        ]
+        
+    try:
+        run_logged_command(
+            merge_command,
+            "Merging audio/video",
+            final_output_video,
+            check=True,
+            failure_stage='finalize',
+            failure_code='ffmpeg_merge_error',
+        )
+        print(f"   ✅ Clip saved to {final_output_video}")
+    except PipelineFailure:
+        print("\n   ❌ Final merge failed.")
+        raise
+
+def process_video_to_vertical(input_video, final_output_video, framing_output_path,
+                              aspect_ratio="9:16",
+                              bake_in_frame=0, bake_out_frame=None, analysis_only=False):
     """
     Core logic to convert horizontal video to vertical using scene detection and Active Speaker Tracking (MediaPipe).
 
-    When framing_output_path is provided, also writes a framing.json describing
-    every framing decision (face tracks, per-segment layout, crop keyframes) in
-    normalized coordinates, so the web editor can re-frame non-destructively.
-    The baked output is identical either way.
+    Also writes framing_output_path, a framing.json describing every framing
+    decision (face tracks, per-segment layout, crop keyframes) in normalized
+    coordinates, so the web editor can re-frame non-destructively.
 
     bake_in_frame / bake_out_frame (optional) restrict the bake to a frame
     window of the input file (None = whole file). This lets the clip pipeline
     feed the PADDED editor source directly and bake only the clip's window —
     no second re-encoded cut needed. Scene detection, frame numbering and all
     recorded framing coordinates stay in ABSOLUTE input-file frames, so when
-    the input is the padded source they are already padded-source coordinates
-    (the framing writer applies no extra offset in that case).
+    the input is the padded source they are already padded-source coordinates.
+
+    analysis_only makes the same framing decisions and writes the same
+    framing.json, but builds no output video.
     """
     # Define temporary file paths based on the output name
     base_name = os.path.splitext(final_output_video)[0]
@@ -1496,9 +1475,8 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
     scenes, fps = detect_scenes(input_video, start_frame=bake_in_frame, end_frame=bake_out_frame)
 
     if not scenes:
-        print("   ❌ No scenes were detected. Using full video as one scene.")
-        # If scene detection fails or finds nothing, treat the whole bake
-        # window (or whole video when no window) as one scene.
+        # PySceneDetect returns nothing for a video without a cut.
+        print("   No cuts found, treating the clip as one scene.")
         cap = cv2.VideoCapture(input_video)
         file_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         cap.release()
@@ -1552,14 +1530,12 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
         # Filter scene_strategies in tandem so the two stay index-aligned
         # (the bake loop and the framing writer both index them together).
         kept_boundaries, kept_strategies = [], []
-        for idx, (s, e) in enumerate(scene_boundaries):
+        for (s, e), strategy in zip(scene_boundaries, scene_strategies):
             cs, ce = max(bake_in_frame, s), min(bake_end_frame, e)
             if ce <= cs:
                 continue  # scene lies entirely outside the bake window
             kept_boundaries.append((cs, ce))
-            kept_strategies.append(
-                scene_strategies[idx] if idx < len(scene_strategies) else 'TRACK'
-            )
+            kept_strategies.append(strategy)
         scene_boundaries = kept_boundaries
         scene_strategies = kept_strategies
         if not scene_boundaries:
@@ -1572,10 +1548,10 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
     speaker_tracker = SpeakerTracker(cooldown_frames=30)
 
     # Framing recording (editor metadata) — observational only
-    face_recorder = FaceTrackRecorder(original_width, original_height) if framing_output_path else None
-    segment_votes = {}      # scene_index -> {recorder_track_id: vote_count}
+    face_recorder = FaceTrackRecorder(original_width, original_height)
+    segment_votes = defaultdict(Counter)  # scene_index -> {recorder_track_id: vote_count}
     segment_keyframes = {}  # scene_index -> [normalized crop keyframes]
-    split_votes = {}        # scene_index -> {(panel_idx, recorder_track_id): vote_count}
+    split_votes = defaultdict(Counter)    # scene_index -> {(panel_idx, recorder_track_id): vote_count}
 
     # Cameraman for stacked two-person SPLIT scenes (panels are W x H/2)
     split_cameraman = SplitCameraman(original_width, original_height, OUTPUT_WIDTH / (OUTPUT_HEIGHT / 2))
@@ -1590,9 +1566,10 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
         cap.release()
         print("   ⚡ Single speaker with stable framing → one-pass static crop "
               "(skipping per-frame tracking).")
-        render_static_crop(
-            input_video, temp_video_output, crop_box, fps,
-            OUTPUT_WIDTH, OUTPUT_HEIGHT, bake_in_frame, bake_end_frame, window_active)
+        if not analysis_only:
+            render_static_crop(
+                input_video, temp_video_output, crop_box, fps,
+                OUTPUT_WIDTH, OUTPUT_HEIGHT, bake_in_frame, bake_end_frame, window_active)
     else:
         command = [
             'ffmpeg', '-y', '-f', 'rawvideo', '-vcodec', 'rawvideo',
@@ -1601,7 +1578,12 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
             '-vf', 'unsharp=5:5:1.5,eq=brightness=0.06:contrast=1.1:saturation=1.15',
             *video_codec_args('final'), '-an', temp_video_output
         ]
-        ffmpeg_process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        # stderr goes to a file: nobody reads it until the last frame is written,
+        # and on a long clip FFmpeg's progress lines would fill a pipe and hang.
+        stderr_file = tempfile.TemporaryFile()
+        ffmpeg_process = None if analysis_only else subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr_file)
+        scene_starts = {s for s, _ in scene_boundaries}
 
         # Skip decode up to the window start. cap.grab() frame-by-frame is the
         # reliable way — CAP_PROP_POS_FRAMES seeking is not frame-accurate.
@@ -1617,18 +1599,18 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
             while cap.isOpened():
                 if bake_out_frame is not None and frame_number >= bake_out_frame:
                     break
-                ret, frame = cap.read()
+                if analysis_only and frame_number % DETECT_EVERY and frame_number not in scene_starts:
+                    ret, frame = cap.grab(), None  # no face detection on this frame: pixels unused
+                else:
+                    ret, frame = cap.read()
                 if not ret:
                     break
 
                 # Update Scene Index
-                if current_scene_index < len(scene_boundaries):
-                    start_f, end_f = scene_boundaries[current_scene_index]
-                    if frame_number >= end_f and current_scene_index < len(scene_boundaries) - 1:
-                        current_scene_index += 1
-            
-                # Determine Strategy for current frame based on scene
-                current_strategy = scene_strategies[current_scene_index] if current_scene_index < len(scene_strategies) else 'TRACK'
+                if (frame_number >= scene_boundaries[current_scene_index][1]
+                        and current_scene_index < len(scene_boundaries) - 1):
+                    current_scene_index += 1
+                current_strategy = scene_strategies[current_scene_index]
 
                 # Snap cameras on scene change to avoid panning from previous scene position
                 is_scene_start = (frame_number == scene_boundaries[current_scene_index][0])
@@ -1636,16 +1618,15 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                 # Apply Strategy
                 if current_strategy == 'GENERAL':
                     # "Plano General" -> Blur Background + Fit Width
-                    output_frame = create_general_frame(frame, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+                    output_frame = None if analysis_only else create_general_frame(frame, OUTPUT_WIDTH, OUTPUT_HEIGHT)
 
                     # Reset cameraman/tracker so they don't drift while inactive
-                    cameraman.current_center_x = original_width / 2
-                    cameraman.target_center_x = original_width / 2
+                    cameraman.recenter()
 
                     # Record face tracks even in GENERAL scenes (multi-person scenes
                     # land here — the editor needs these tracks to offer split/three/four).
                     # Recorder only; never feeds speaker_tracker, so baked output is untouched.
-                    if face_recorder is not None and (frame_number % DETECT_EVERY == 0 or is_scene_start):
+                    if frame_number % DETECT_EVERY == 0 or is_scene_start:
                         face_recorder.add(frame_number, detect_face_candidates(frame))
 
                 elif current_strategy == 'SPLIT':
@@ -1654,22 +1635,18 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                     # scene's faces, not stale positions from the previous scene.
                     if frame_number % DETECT_EVERY == 0 or is_scene_start:
                         candidates = detect_face_candidates(frame)
-                        rec_ids = face_recorder.add(frame_number, candidates) if face_recorder is not None else []
+                        rec_ids = face_recorder.add(frame_number, candidates)
                         # Two most prominent faces, ordered left -> right
                         top2 = sorted(candidates, key=lambda c: -c['score'])[:2]
                         ordered = sorted(top2, key=lambda c: c['box'][0])
                         split_cameraman.update(ordered, force_snap=is_scene_start)
                         # Record which recorder track each panel follows
-                        if face_recorder is not None:
-                            for panel_idx, face in enumerate(ordered):
-                                for ci, cand in enumerate(candidates):
-                                    if cand['box'] == face['box']:
-                                        votes = split_votes.setdefault(current_scene_index, {})
-                                        key = (panel_idx, rec_ids[ci])
-                                        votes[key] = votes.get(key, 0) + 1
-                                        break
+                        for panel_idx, face in enumerate(ordered):
+                            track = _track_id(candidates, rec_ids, face['box'])
+                            split_votes[current_scene_index][(panel_idx, track)] += 1
 
-                    output_frame = compose_split_frame(frame, split_cameraman.get_crops(), OUTPUT_WIDTH, OUTPUT_HEIGHT)
+                    output_frame = None if analysis_only else compose_split_frame(
+                        frame, split_cameraman.get_crops(), OUTPUT_WIDTH, OUTPUT_HEIGHT)
 
                 else:
                     # "Single Speaker" -> Track & Crop
@@ -1678,18 +1655,13 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                     # plus on scene-start so the snap lands on the new speaker.
                     if frame_number % DETECT_EVERY == 0 or is_scene_start:
                         candidates = detect_face_candidates(frame)
-                        rec_ids = face_recorder.add(frame_number, candidates) if face_recorder is not None else []
+                        rec_ids = face_recorder.add(frame_number, candidates)
                         target_box = speaker_tracker.get_target(candidates, frame_number, original_width)
                         if target_box:
                             cameraman.update_target(target_box)
                             # Vote: which recorder track is the active speaker in this scene?
-                            # get_target always returns a box from `candidates`, so identity-match it.
-                            if face_recorder is not None:
-                                for ci, cand in enumerate(candidates):
-                                    if cand['box'] == target_box:
-                                        votes = segment_votes.setdefault(current_scene_index, {})
-                                        votes[rec_ids[ci]] = votes.get(rec_ids[ci], 0) + 1
-                                        break
+                            track = _track_id(candidates, rec_ids, target_box)
+                            segment_votes[current_scene_index][track] += 1
                         else:
                             person_box = detect_person_yolo(frame)
                             if person_box:
@@ -1698,27 +1670,20 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                     x1, y1, x2, y2 = cameraman.get_crop_box(force_snap=is_scene_start)
 
                     # Record the smoothed crop window as a keyframe (every 3rd frame)
-                    if face_recorder is not None and (frame_number % 3 == 0 or is_scene_start):
+                    if frame_number % 3 == 0 or is_scene_start:
                         segment_keyframes.setdefault(current_scene_index, []).append({
                             'frame': frame_number,
-                            'x': round(x1 / original_width, 4),
-                            'y': round(y1 / original_height, 4),
-                            'w': round((x2 - x1) / original_width, 4),
-                            'h': round((y2 - y1) / original_height, 4),
+                            **_normalized_crop((x1, y1, x2, y2), original_width, original_height),
                         })
-                
-                    # Crop
-                    if y2 > y1 and x2 > x1:
-                        cropped = frame[y1:y2, x1:x2]
-                        output_frame = cv2.resize(cropped, (OUTPUT_WIDTH, OUTPUT_HEIGHT), interpolation=cv2.INTER_LINEAR)
-                    else:
-                        output_frame = cv2.resize(frame, (OUTPUT_WIDTH, OUTPUT_HEIGHT), interpolation=cv2.INTER_LINEAR)
 
-                # Guard against any wrong-sized/typed frame desyncing the raw stream.
-                if output_frame.shape[0] != OUTPUT_HEIGHT or output_frame.shape[1] != OUTPUT_WIDTH:
-                    output_frame = cv2.resize(output_frame, (OUTPUT_WIDTH, OUTPUT_HEIGHT), interpolation=cv2.INTER_LINEAR)
-                if output_frame.dtype != np.uint8:
-                    output_frame = output_frame.astype(np.uint8)
+                    # Crop
+                    if not analysis_only:
+                        output_frame = cv2.resize(frame[y1:y2, x1:x2], (OUTPUT_WIDTH, OUTPUT_HEIGHT), interpolation=cv2.INTER_LINEAR)
+
+                if analysis_only:
+                    frame_number += 1
+                    pbar.update(1)
+                    continue
 
                 # If FFmpeg already died, stop and surface ITS error below instead of
                 # letting an opaque BrokenPipeError bubble up with no context.
@@ -1731,17 +1696,21 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                 frame_number += 1
                 pbar.update(1)
 
-        try:
-            ffmpeg_process.stdin.close()
-        except BrokenPipeError:
-            pass
-        stderr_output = ffmpeg_process.stderr.read().decode(errors="replace")
-        ffmpeg_process.wait()
+        if ffmpeg_process is not None:
+            try:
+                ffmpeg_process.stdin.close()
+            except BrokenPipeError:
+                pass
+            ffmpeg_process.wait()
+            stderr_file.seek(0)
+            stderr_output = stderr_file.read().decode(errors="replace")
+        stderr_file.close()
         cap.release()
 
-        if pipe_broke or ffmpeg_process.returncode != 0:
+        if ffmpeg_process is not None and (pipe_broke or ffmpeg_process.returncode != 0):
             print(f"\n   ❌ FFmpeg frame processing failed (exit code {ffmpeg_process.returncode}).")
             print("   FFmpeg stderr:\n" + (stderr_output.strip() or "(empty)"))
+            _check_ffmpeg_space(stderr_output, 'reframe')
             # Raise with the real cause so it lands in the job log, instead of a bare
             # BrokenPipeError that hides why FFmpeg exited.
             raise PipelineFailure(
@@ -1753,185 +1722,92 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                 model='ffmpeg',
             )
 
-    print("\n   🔊 Step 5: Extracting audio...")
-    if window_active:
-        # Only the baked window's audio; re-encode so the cut is sample-accurate
-        # (stream copy can only cut on packet boundaries).
-        # float(): fps can be a Fraction (NTSC 30000/1001); str() on a Fraction
-        # yields "3003/1000", which ffmpeg -ss/-to reject -> silent clip.
-        in_seconds = bake_in_frame / float(fps)
-        out_seconds = bake_end_frame / float(fps)
-        audio_extract_command = [
-            'ffmpeg', '-y', '-ss', str(in_seconds), '-to', str(out_seconds),
-            '-i', input_video, '-vn', '-c:a', 'aac', temp_audio_output
-        ]
-    else:
-        audio_extract_command = [
-            'ffmpeg', '-y', '-i', input_video, '-vn', '-acodec', 'copy', temp_audio_output
-        ]
-    try:
-        run_logged_command(audio_extract_command, "Extracting audio", temp_audio_output, check=True)
-    except subprocess.CalledProcessError:
-        print("\n   ❌ Audio extraction failed (maybe no audio?). Proceeding without audio.")
-        pass
-
-    print("\n   ✨ Step 6: Merging...")
-    if os.path.exists(temp_audio_output):
-        merge_command = [
-            'ffmpeg', '-y', '-i', temp_video_output, '-i', temp_audio_output,
-            '-c:v', 'copy', '-c:a', 'copy', final_output_video
-        ]
-    else:
-         merge_command = [
-            'ffmpeg', '-y', '-i', temp_video_output,
-            '-c:v', 'copy', final_output_video
-        ]
-        
-    try:
-        run_logged_command(
-            merge_command,
-            "Merging audio/video",
-            final_output_video,
-            check=True,
-            failure_stage='finalize',
-            failure_code='ffmpeg_merge_error',
-            failure_provider='ffmpeg',
-            failure_model='ffmpeg',
-        )
-        print(f"   ✅ Clip saved to {final_output_video}")
-    except PipelineFailure:
-        print("\n   ❌ Final merge failed.")
-        raise
-    except subprocess.CalledProcessError as e:
-        print("\n   ❌ Final merge failed.")
-        print("   Stderr:", e.stderr.decode(errors="replace"))
-        raise PipelineFailure(
-            'finalize',
-            'ffmpeg_merge_error',
-            "Final merge failed. Stderr:\n" + (e.stderr.decode(errors="replace")[-2000:] or "(empty)"),
-            provider='ffmpeg',
-            model='ffmpeg',
-        ) from e
+    if not analysis_only:
+        add_audio_and_save(input_video, temp_video_output, temp_audio_output, final_output_video,
+                           fps, window_active, bake_in_frame, bake_end_frame)
 
     # Clean up temp files
     if os.path.exists(temp_video_output): os.remove(temp_video_output)
     if os.path.exists(temp_audio_output): os.remove(temp_audio_output)
 
-    # Write framing metadata for the web editor (schema v2:
-    # docs/video-editor-plan-2.md §1).
-    # - Windowed bake (bake_in/out set): the input IS the padded source and
-    #   frame_number ran in absolute input-file frames, so every recorded
-    #   coordinate is already in padded-source frames — apply NO extra offset;
-    #   the clip bounds are the bake window itself.
-    # - No window (legacy/trailer path): the analysis ran on the UNPADDED clip;
-    #   when the kept _source.mp4 is a padded cut (framing_source_override),
-    #   shift every recorded frame number by the padding offset so coordinates
-    #   are in padded-source frames, and record the clip bounds for trim/extend.
-    if framing_output_path:
-        if window_active:
-            offset = 0
-            clip_in_frame = bake_in_frame
-            clip_out_frame = bake_end_frame
+    # Write framing metadata for the web editor (schema:
+    # remotion/src/lib/types.ts).
+    # frame_number ran in absolute input-file frames, so every recorded
+    # coordinate is already in input-file frames.
+    segments_out = []
+    for i, (s_f, e_f) in enumerate(scene_boundaries):
+        strategy = scene_strategies[i]
+        if strategy == 'SPLIT':
+            layout = 'split'
+            # Per panel: the recorder track it followed most often
+            votes = split_votes.get(i, {})
+            tracked = []
+            for panel_idx in range(2):
+                panel_votes = {tid: n for (p, tid), n in votes.items() if p == panel_idx}
+                if panel_votes:
+                    tracked.append(max(panel_votes, key=panel_votes.get))
+        elif strategy == 'GENERAL':
+            layout = 'fit'
+            tracked = []
         else:
-            offset = framing_source_override['offsetFrames'] if framing_source_override else 0
-            clip_in_frame = offset
-            clip_out_frame = offset + total_frames
-        segments_out = []
-        for i, (s_f, e_f) in enumerate(scene_boundaries):
-            strategy = scene_strategies[i] if i < len(scene_strategies) else 'TRACK'
-            if strategy == 'SPLIT':
-                layout = 'split'
-                # Per panel: the recorder track it followed most often
-                votes = split_votes.get(i, {})
-                tracked = []
-                for panel_idx in range(2):
-                    panel_votes = {tid: n for (p, tid), n in votes.items() if p == panel_idx}
-                    if panel_votes:
-                        tracked.append(max(panel_votes, key=panel_votes.get))
-            elif strategy == 'GENERAL':
-                layout = 'fit'
-                tracked = []
-            else:
-                layout = 'fill'
-                votes = segment_votes.get(i, {})
-                tracked = [max(votes, key=votes.get)] if votes else []
-            segments_out.append({
-                'id': f'seg-{i}',
-                'startFrame': s_f + offset,
-                'endFrame': e_f + offset,
-                'layout': layout,
-                'trackedFaceIds': tracked,
-                'cameraKeyframes': [
-                    {**kf, 'frame': kf['frame'] + offset}
-                    for kf in segment_keyframes.get(i, [])
-                ],
-                'manualCrop': None,
-            })
-        face_tracks_out = face_recorder.to_face_tracks()
-        if offset:
-            face_tracks_out = [
-                {
-                    'id': t['id'],
-                    'samples': [{**s, 'frame': s['frame'] + offset} for s in t['samples']],
-                }
-                for t in face_tracks_out
-            ]
-        framing_data = {
-            'version': 2,
-            'source': {
-                'file': framing_source_override['file'] if framing_source_override else os.path.basename(input_video),
-                'fps': float(fps),
-                'width': original_width,
-                'height': original_height,
-                'durationFrames': framing_source_override['durationFrames'] if framing_source_override else total_frames,
-            },
-            'outputWidth': OUTPUT_WIDTH,
-            'outputHeight': OUTPUT_HEIGHT,
-            'clipInFrame': clip_in_frame,
-            'clipOutFrame': clip_out_frame,
-            # Immutable caption origin: word ms are relative to the original clip
-            # start (== this initial clipInFrame). Recorded separately so trimming
-            # the head later doesn't shift the subtitles.
-            'captionsOriginFrame': clip_in_frame,
-            'cuts': [],
-            'segments': segments_out,
-            'faceTracks': face_tracks_out,
-        }
-        if framing_source_override:
-            # ffmpeg -ss seeking isn't frame-exact; keep bounds inside the
-            # actual padded file so the editor/validator never see overflow
-            padded_dur = framing_source_override['durationFrames']
-            framing_data['clipOutFrame'] = min(framing_data['clipOutFrame'], padded_dur)
-            if segments_out:
-                segments_out[-1]['endFrame'] = framing_data['clipOutFrame']
-        with open(framing_output_path, 'w') as f:
-            json.dump(framing_data, f)
-        print(f"   🎯 Framing metadata saved to {framing_output_path}")
+            layout = 'fill'
+            votes = segment_votes.get(i, {})
+            tracked = [max(votes, key=votes.get)] if votes else []
+        segments_out.append({
+            'id': f'seg-{i}',
+            'startFrame': s_f,
+            'endFrame': e_f,
+            'layout': layout,
+            'trackedFaceIds': tracked,
+            'cameraKeyframes': segment_keyframes.get(i, []),
+            'manualCrop': None,
+        })
+    if window_active:
+        segments_out[-1]['endFrame'] = bake_end_frame
+    framing_data = {
+        'version': 2,
+        'source': {
+            'file': os.path.basename(input_video),
+            'fps': float(fps),
+            'width': original_width,
+            'height': original_height,
+            'durationFrames': total_frames,
+        },
+        'outputWidth': OUTPUT_WIDTH,
+        'outputHeight': OUTPUT_HEIGHT,
+        'clipInFrame': bake_in_frame,
+        'clipOutFrame': bake_end_frame,
+        # Immutable caption origin: word ms are relative to the original clip
+        # start (== this initial clipInFrame). Recorded separately so trimming
+        # the head later doesn't shift the subtitles.
+        'captionsOriginFrame': bake_in_frame,
+        'cuts': [],
+        'segments': segments_out,
+        'faceTracks': face_recorder.to_face_tracks(),
+    }
+    with open(framing_output_path, 'w') as f:
+        json.dump(framing_data, f)
+    print(f"   🎯 Framing metadata saved to {framing_output_path}")
 
     report_stage("reframe", "done")
-    return True
 
 def analyze_framing_range(input_video, start_frame, end_frame, aspect_ratio, out_path):
-    """Framing analysis for one frame window of `input_video` without keeping
-    any video: run the normal reframe bake into throwaway files and keep only
-    the framing decisions. Writes {"segments": [...], "faceTracks": [...]} to
+    """Framing analysis for one frame window of `input_video`: run the normal
+    reframe without building any video. Writes {"segments": [...], "faceTracks": [...]} to
     out_path (frame numbers absolute in the input file). Used by the editor's
     "Extend a clip" so an appended section is reframed exactly like the
     original pipeline framed the clip."""
-    # ponytail: reuses the full bake (throwaway encode) instead of duplicating
-    # an analysis-only frame loop; extract one if Extend ever feels too slow.
     tmp_dir = tempfile.mkdtemp(prefix="openshorts_analyze_")
     try:
-        tmp_video = os.path.join(tmp_dir, "bake.mp4")
+        tmp_video = os.path.join(tmp_dir, "bake.mp4")  # never written
         tmp_framing = os.path.join(tmp_dir, "framing.json")
-        ok = process_video_to_vertical(
+        process_video_to_vertical(
             input_video, tmp_video,
             framing_output_path=tmp_framing,
             aspect_ratio=aspect_ratio,
             bake_in_frame=int(start_frame), bake_out_frame=int(end_frame),
+            analysis_only=True,
         )
-        if not ok or not os.path.exists(tmp_framing):
-            raise RuntimeError("Framing analysis failed")
         with open(tmp_framing) as f:
             data = json.load(f)
         with open(out_path, "w") as f:
@@ -1943,7 +1819,12 @@ def analyze_framing_range(input_video, start_frame, end_frame, aspect_ratio, out
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 def transcribe_video(video_path, whisper_model="base"):
-    return transcribe(video_path, whisper_model)
+    try:
+        return transcribe(video_path, whisper_model)
+    finally:
+        # The rest of the job is video work: don't hold 1-4 GB of speech
+        # models in memory while clips are being tracked and encoded.
+        release_models()
 
 
 def transcription_diagnostic_context(whisper_model):
@@ -1969,84 +1850,28 @@ class ClipAnalysisError(Exception):
         self.model = _safe_diagnostic_value(model)
         super().__init__(message)
 
-def is_retryable_provider_error(error):
-    error_text = str(error).lower()
-    retryable_markers = [
-        "503",
-        "529",
-        "overloaded",
-        "unavailable",
-        "high demand",
-        "429",
-        "resource_exhausted",
-        "rate limit",
-        "temporarily",
-        "timeout",
-    ]
-    return any(marker in error_text for marker in retryable_markers)
-
-
-def classify_provider_error(error):
-    """Map provider exceptions to stable, provider-neutral failure labels."""
-    error_text = str(error).lower()
-    if any(marker in error_text for marker in ("429", "rate limit", "resource_exhausted")):
-        return 'provider_rate_limited'
-    if any(marker in error_text for marker in ("timeout", "timed out")):
-        return 'provider_timeout'
-    return 'provider_request_error'
-
-def get_gemini_retry_delay(error, fallback_seconds):
-    """Use Gemini's suggested retry delay when the API includes one."""
-    error_text = str(error)
-    patterns = [
-        r"'retryDelay':\s*'(\d+(?:\.\d+)?)s'",
-        r'"retryDelay":\s*"(\d+(?:\.\d+)?)s"',
-        r"retry in (\d+(?:\.\d+)?)s",
-    ]
-    for pattern in patterns:
-        match = re.search(pattern, error_text, re.IGNORECASE)
-        if match:
-            return min(120, max(1, int(float(match.group(1))) + 1))
-    return fallback_seconds
-
-def build_more_clips_prompt(exclude_ranges, num_clips=None, base_prompt=""):
+def build_more_clips_prompt(exclude_ranges, base_prompt=""):
     """Compose the moment_prompt for 'generate more clips'.
 
     Lists the already-used [start, end] ranges (mm:ss for readability + raw
-    seconds) and demands NEW, NON-OVERLAPPING moments. When num_clips is given
-    it acts as an upper bound; otherwise the model decides how many strong
-    moments remain — same 3–15 quality bar as a first pass, no padding.
+    seconds) and demands NEW, NON-OVERLAPPING moments. The model decides how
+    many strong moments remain — same 3–15 quality bar as a first pass, no padding.
     """
     def _fmt(t):
-        t = max(0, int(round(float(t))))
+        t = max(0, int(round(t)))
         return f"{t // 60}:{t % 60:02d}"
 
-    lines = []
-    for r in exclude_ranges:
-        # Skip malformed entries rather than crash: filter_excluded_overlaps
-        # applies the same tolerance and is the hard backstop either way.
-        try:
-            s, e = float(r[0]), float(r[1])
-        except (TypeError, ValueError, IndexError, KeyError):
-            continue
-        lines.append(f"  - {_fmt(s)}–{_fmt(e)} (seconds {s:.2f}–{e:.2f})")
-    ranges_block = "\n".join(lines) if lines else "  (none)"
-
-    if num_clips:
-        cap = f"Return AT MOST {num_clips} new moment(s)."
-    else:
-        cap = (
-            "Find ALL remaining genuinely viral moments OUTSIDE those ranges. "
-            "Apply the same quality bar as a first pass — if only a few strong "
-            "moments remain, return fewer; do NOT pad with weak picks."
-        )
+    ranges_block = "\n".join(
+        f"  - {_fmt(s)}–{_fmt(e)} (seconds {s:.2f}–{e:.2f})" for s, e in exclude_ranges)
 
     instruction = (
         "GENERATE MORE CLIPS — the time ranges below were ALREADY turned into "
         "clips and MUST NOT be reused. Choose only NEW moments that do NOT "
         "overlap any of them:\n"
         f"{ranges_block}\n"
-        f"{cap}"
+        "Find ALL remaining genuinely viral moments OUTSIDE those ranges. "
+        "Apply the same quality bar as a first pass — if only a few strong "
+        "moments remain, return fewer; do NOT pad with weak picks."
     )
 
     if base_prompt and base_prompt.strip():
@@ -2063,25 +1888,9 @@ def filter_excluded_overlaps(shorts, exclude_ranges, overlap_threshold=0.2):
     """
     kept, dropped = [], 0
     for s in shorts:
-        try:
-            s_start, s_end = float(s['start']), float(s['end'])
-        except (KeyError, TypeError, ValueError):
-            kept.append(s)  # malformed entry: leave it for downstream to handle
-            continue
-        s_dur = s_end - s_start
-        if s_dur <= 0:
-            kept.append(s)
-            continue
-        worst = 0.0
-        for r in exclude_ranges:
-            try:
-                r_start, r_end = float(r[0]), float(r[1])
-            except (TypeError, ValueError, IndexError, KeyError):
-                continue
-            overlap = max(0.0, min(s_end, r_end) - max(s_start, r_start))
-            frac = overlap / s_dur
-            if frac > worst:
-                worst = frac
+        s_start, s_end = s['start'], s['end']
+        worst = max((min(s_end, r_end) - max(s_start, r_start)) / (s_end - s_start)
+                    for r_start, r_end in exclude_ranges)
         if worst > overlap_threshold:
             dropped += 1
         else:
@@ -2089,8 +1898,8 @@ def filter_excluded_overlaps(shorts, exclude_ranges, overlap_threshold=0.2):
     return kept, dropped
 
 
-class ClipReplyShapeError(ValueError):
-    """The model answered with JSON, but not JSON that holds clips."""
+class ReplyShapeError(ValueError):
+    """The model answered with JSON, but not JSON that holds usable moments."""
 
 
 _CLIP_LIST_KEYS = ("shorts", "clips", "moments", "viral_moments", "viral_clips", "results", "items", "data")
@@ -2159,7 +1968,7 @@ def parse_clip_response(text):
     """Turn a model reply into {"shorts": [...]} or raise.
 
     Raises json.JSONDecodeError when there is no JSON at all, and ValueError
-    when the JSON holds no usable clips (ClipReplyShapeError). Clips missing a numeric start/end
+    when the JSON holds no usable clips (ReplyShapeError). Clips missing a numeric start/end
     are dropped rather than failing the whole run.
     """
     value = _decode_first_json(text)
@@ -2168,7 +1977,7 @@ def parse_clip_response(text):
         shape = type(value).__name__
         if isinstance(value, dict):
             shape += " with keys " + ", ".join(sorted(map(str, value.keys()))[:8])
-        raise ClipReplyShapeError(f"no clip list found in the reply (got {shape})")
+        raise ReplyShapeError(f"no clip list found in the reply (got {shape})")
     usable = []
     for clip in clips:
         try:
@@ -2179,7 +1988,7 @@ def parse_clip_response(text):
             continue
         usable.append({**clip, "start": start, "end": end})
     if not usable:
-        raise ClipReplyShapeError(f"the reply listed {len(clips)} clip(s) but none had a valid start/end")
+        raise ReplyShapeError(f"the reply listed {len(clips)} clip(s) but none had a valid start/end")
     result = dict(value) if isinstance(value, dict) else {}
     result["shorts"] = usable
     return result
@@ -2200,37 +2009,144 @@ def _save_raw_reply(debug_dir, attempt, text):
         print(f"   (Could not save the raw reply: {e})")
 
 
-def get_viral_clips(transcript_result, video_duration, max_retries=3,
-                    min_clip_length=15, max_clip_length=60, moment_prompt="",
-                    debug_dir=None):
-    """Ask the selected AI model to identify timestamped viral moments.
-
-    A reply that is not usable JSON is retried (it is usually a one-off), and
-    each bad reply is saved to debug_dir so the cause can be checked later.
-    """
-    provider = VIRAL_ANALYSIS_PROVIDER
-    model_name = VIRAL_ANALYSIS_MODEL
+def _open_ai():
+    """The chosen AI provider's settings and client, or ClipAnalysisError."""
     # The request boundary validates the setting; this keeps direct CLI runs
     # safe too and lets diagnostics identify the actual model used.
     try:
         ai = llm.settings_from_env()
     except ValueError as e:
         raise ClipAnalysisError(
-            str(e), 'provider_invalid_response', provider=provider, model=VIRAL_ANALYSIS_MODEL)
-    provider, model_name = ai.provider, ai.model
-    print(f"🤖  Analyzing with {ai.label}...")
-
+            str(e), provider=VIRAL_ANALYSIS_PROVIDER, model=VIRAL_ANALYSIS_MODEL)
     if not llm.has_credentials(ai):
         print(f"❌ Error: no API key for {ai.label}.")
         raise ClipAnalysisError(
             f"API key for {ai.label} is missing.",
             'provider_missing_credentials',
-            provider=provider,
-            model=model_name,
+            provider=ai.provider,
+            model=ai.model,
         )
-
     client = llm.make_client(ai)
-    print(f"🤖  Initializing {ai.label} with model: {model_name}")
+    print(f"🤖  Initializing {ai.label} with model: {ai.model}")
+    return ai, client
+
+
+def _call_cost(response, model_name):
+    """Token usage and cost of one model response, or None when the provider
+    reports no usage. total_cost is None when it publishes no price."""
+    try:
+        usage = response.usage_metadata
+        if not usage:
+            return None
+        input_tokens = usage.prompt_token_count
+        output_tokens = llm.output_tokens(usage)
+        input_cost, output_cost, total_cost, basis = llm.estimate_cost(model_name, usage)
+        cost_note = f" (${total_cost:.6f} estimated)" if total_cost is not None else ""
+        print(f"💰 {model_name}: {input_tokens} tokens in, {output_tokens} out{cost_note}")
+        return {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "input_cost": input_cost,
+            "output_cost": output_cost,
+            "total_cost": total_cost,
+            "model": model_name,
+            "estimate_basis": basis,
+        }
+    except Exception as e:
+        print(f"⚠️ Could not calculate cost: {e}")
+        return None
+
+
+def _ask_ai_json(ai, client, prompt, parse, goal, max_retries=3, debug_dir=None):
+    """Send prompt to the model and return parse(reply text), a dict, with the
+    call's cost added as 'cost_analysis'.
+
+    parse raises json.JSONDecodeError or ReplyShapeError for an unusable reply.
+    Such a reply is asked for again (it is usually a one-off) and saved to
+    debug_dir so the cause can be checked later. Raises ClipAnalysisError when
+    no attempt worked; goal completes its "could not ..." message.
+    """
+    from google.genai import types  # slow to load, see llm._gemini_client
+    last_error = None
+    last_failure_code = 'provider_request_error'
+    for attempt in range(1, max_retries + 1):
+        try:
+            call_started = time.perf_counter()
+            response = client.models.generate_content(
+                model=ai.model,
+                contents=prompt,
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            )
+            latency_ms = int(round((time.perf_counter() - call_started) * 1000))
+            cost_analysis = _call_cost(response, ai.model)
+
+            text = response.text or ""
+            try:
+                result = parse(text)
+            except (json.JSONDecodeError, ReplyShapeError):
+                _save_raw_reply(debug_dir, attempt, text)
+                raise
+            if cost_analysis:
+                result['cost_analysis'] = {
+                    **cost_analysis,
+                    "latency_ms": latency_ms,
+                    "attempts_used": attempt,
+                    "max_retries": max_retries,
+                }
+            return result
+        except json.JSONDecodeError as e:
+            last_error = e
+            last_failure_code = 'provider_invalid_json'
+            print(f"❌ AI attempt {attempt}/{max_retries} returned invalid JSON: {e}")
+        except ReplyShapeError as e:
+            last_error = f"Model returned JSON in an unexpected shape: {e}"
+            last_failure_code = 'provider_invalid_response'
+            print(f"❌ AI attempt {attempt}/{max_retries} returned JSON in an unexpected shape: {e}")
+        except Exception as e:
+            last_error = e
+            last_failure_code = classify_provider_error(e)
+            print(f"❌ AI attempt {attempt}/{max_retries} failed: {e}")
+            if not is_retryable_provider_error(e):
+                break
+            if attempt < max_retries:
+                fallback_wait = min(60, 5 * (2 ** (attempt - 1)))
+                wait_seconds = get_gemini_retry_delay(e, fallback_wait)
+                print(f"⏳ AI retry {attempt + 1}/{max_retries} in {wait_seconds}s...")
+                time.sleep(wait_seconds)
+            continue
+        # A malformed reply: ask again right away (same prompt, new sample).
+        if attempt < max_retries:
+            print(f"🔁 Asking the model again ({attempt + 1}/{max_retries})...")
+
+    raise ClipAnalysisError(
+        f"The AI model could not {goal} after retrying. Last error: {last_error}",
+        last_failure_code,
+        provider=ai.provider,
+        model=ai.model,
+    )
+
+
+def _clips_inside_video(clips_data, duration):
+    """Cut clips off at the end of the video and drop those that start there:
+    one that cannot be cut would fail the whole job. Changes clips_data in place."""
+    inside = []
+    for clip in clips_data['shorts']:
+        start, end = max(0.0, clip['start']), min(clip['end'], duration)
+        if end - start >= min(1.0, clip['end'] - clip['start']):
+            inside.append({**clip, 'start': start, 'end': end})
+        else:
+            print(f"⚠️ Dropped a clip outside the video ({clip['start']}s - {clip['end']}s).")
+    if not inside:
+        raise ReplyShapeError(f"every clip is outside the {duration:.1f}s video")
+    clips_data['shorts'] = inside
+    return clips_data
+
+
+def get_viral_clips(transcript_result, video_duration, max_retries=3,
+                    min_clip_length=15, max_clip_length=60, moment_prompt="",
+                    debug_dir=None):
+    """Ask the selected AI model to identify timestamped viral moments."""
+    ai, client = _open_ai()
 
     # Extract words as compact [word, start, end] arrays (rounded to 2dp) —
     # ~40-50% fewer prompt tokens than verbose {w,s,e} dicts, same information.
@@ -2254,111 +2170,34 @@ def get_viral_clips(transcript_result, video_duration, max_retries=3,
 
     prompt = GEMINI_PROMPT_TEMPLATE.format(
         video_duration=video_duration,
-        transcript_text=json.dumps(transcript_result['text']),
-        words_json=json.dumps(words, separators=(',', ':')),
+        transcript_text=json.dumps(transcript_result['text'], ensure_ascii=False),
+        words_json=json.dumps(words, separators=(',', ':'), ensure_ascii=False),
         min_len=min_clip_length,
         max_len=max_clip_length,
         user_focus=user_focus,
     )
 
-    last_error = None
-    last_failure_code = 'provider_request_error'
-    for attempt in range(1, max_retries + 1):
-        try:
-            call_started = time.perf_counter()
-            response = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(response_mime_type="application/json"),
-            )
-            latency_ms = int(round((time.perf_counter() - call_started) * 1000))
+    return _ask_ai_json(
+        ai, client, prompt,
+        lambda text: _clips_inside_video(parse_clip_response(text), video_duration),
+        "identify clips", max_retries, debug_dir)
 
-            # --- Cost Calculation ---
-            cost_analysis = None
-            try:
-                usage = response.usage_metadata
-                if usage:
-                    prompt_tokens = usage.prompt_token_count
-                    output_tokens = usage.candidates_token_count
-                    input_cost, output_cost, total_cost, basis = llm.estimate_cost(model_name, usage)
+def _timed_words(transcript_result):
+    """Every transcript word that has timestamps (bad ASR output can lack them)."""
+    return [w for segment in transcript_result['segments'] for w in segment.get('words', [])
+            if w.get('start') is not None and w.get('end') is not None]
 
-                    cost_analysis = {
-                        "input_tokens": prompt_tokens,
-                        "output_tokens": output_tokens,
-                        "input_cost": input_cost,
-                        "output_cost": output_cost,
-                        "total_cost": total_cost,
-                        "model": model_name,
-                        "estimate_basis": basis,
-                        "latency_ms": latency_ms,
-                        "attempts_used": attempt,
-                        "max_retries": max_retries,
-                    }
 
-                    print(f"💰 Token Usage ({model_name}):")
-                    print(f"   - Input Tokens: {prompt_tokens}")
-                    print(f"   - Output Tokens: {output_tokens}")
-                    if total_cost is not None:
-                        print(f"   - Total Estimated Cost: ${total_cost:.6f}")
+# Arabic marks come with Soniox's list; the last three are Chinese/Japanese.
+SENTENCE_END = tuple(SONIOX_SENTENCE_END) + ('。', '？', '！')
 
-            except Exception as e:
-                print(f"⚠️ Could not calculate cost: {e}")
-                cost_analysis = None
-            # ------------------------
-
-            text = response.text or ""
-            try:
-                result_json = parse_clip_response(text)
-            except (json.JSONDecodeError, ClipReplyShapeError):
-                _save_raw_reply(debug_dir, attempt, text)
-                raise
-            if cost_analysis:
-                result_json['cost_analysis'] = cost_analysis
-
-            return result_json
-        except json.JSONDecodeError as e:
-            last_error = e
-            last_failure_code = 'provider_invalid_json'
-            print(f"❌ AI attempt {attempt}/{max_retries} returned invalid JSON: {e}")
-        except ClipReplyShapeError as e:
-            last_error = f"Model returned JSON in an unexpected shape: {e}"
-            last_failure_code = 'provider_invalid_response'
-            print(f"❌ AI attempt {attempt}/{max_retries} returned JSON in an unexpected shape: {e}")
-        except ClipAnalysisError as e:
-            last_error = e
-            last_failure_code = e.code
-            print(f"❌ AI attempt {attempt}/{max_retries} failed: {e}")
-            break
-        except Exception as e:
-            last_error = e
-            last_failure_code = classify_provider_error(e)
-            print(f"❌ AI attempt {attempt}/{max_retries} failed: {e}")
-            if not is_retryable_provider_error(e):
-                break
-            if attempt < max_retries:
-                fallback_wait = min(60, 5 * (2 ** (attempt - 1)))
-                wait_seconds = get_gemini_retry_delay(e, fallback_wait)
-                print(f"⏳ AI retry {attempt + 1}/{max_retries} in {wait_seconds}s...")
-                time.sleep(wait_seconds)
-            continue
-        # A malformed reply: ask again right away (same prompt, new sample).
-        if attempt < max_retries:
-            print(f"🔁 Asking the model again ({attempt + 1}/{max_retries})...")
-
-    raise ClipAnalysisError(
-        "The AI model could not identify clips after retrying. "
-        f"Last error: {last_error}",
-        last_failure_code,
-        provider=provider,
-        model=model_name,
-    )
 
 def _build_sentence_transcript(transcript_result):
     """Group transcript words into sentences for script-first trailer selection.
 
     Returns a list of {i, s, e, text}: sentence index, start sec, end sec, and
     the verbatim joined text. A sentence ends on a word carrying terminal
-    punctuation (.?!…), after a >1.2s pause, after ~22 words (so a rambling
+    punctuation (SENTENCE_END), after a >1.2s pause, after ~22 words (so a rambling
     unpunctuated ASR stream still splits), or on a speaker change. When the
     transcript carries diarization labels (Soniox), each sentence also gets
     'sp' — its speaker id — so the trailer model knows who said what; a
@@ -2385,29 +2224,24 @@ def _build_sentence_transcript(transcript_result):
             sentences.append(sentence)
         cur.clear()
 
-    TERM = ('.', '?', '!', '…')
     prev_end = None
-    for segment in transcript_result['segments']:
-        for w in segment.get('words', []):
-            if w.get('start') is None or w.get('end') is None:
-                continue  # skip words with missing timestamps (bad ASR output)
-            if cur and prev_end is not None and float(w['start']) - prev_end > 1.2:
-                flush()
-            if cur and w.get('speaker') is not None and cur[-1].get('speaker') is not None \
-                    and w['speaker'] != cur[-1]['speaker']:
-                flush()
-            cur.append(w)
-            prev_end = float(w['end'])
-            tok = w['word'].strip()
-            if tok.endswith(TERM) or len(cur) >= 22:
-                flush()
+    for w in _timed_words(transcript_result):
+        if cur and prev_end is not None and float(w['start']) - prev_end > 1.2:
+            flush()
+        if cur and w.get('speaker') is not None and cur[-1].get('speaker') is not None \
+                and w['speaker'] != cur[-1]['speaker']:
+            flush()
+        cur.append(w)
+        prev_end = float(w['end'])
+        if w['word'].strip().endswith(SENTENCE_END) or len(cur) >= 22:
+            flush()
     flush()
     return sentences
 
 
 # Question punctuation across the languages we transcribe: ASCII '?', Arabic
-# '؟' (U+061F), fullwidth '？' (U+FF1F, CJK). Keep in sync with the question
-# marks in transcription.SONIOX_SENTENCE_END — the host of an interview is
+# '؟' (U+061F), fullwidth '？' (U+FF1F, CJK). Each must also be in SENTENCE_END, or sentences are not
+# split at it — the host of an interview is
 # identified by question COUNT, so a missing mark would report 0 questions for
 # every speaker and silently kill host detection in that language.
 # ponytail: no Greek ';' (U+037E) — it NFC-normalizes to ASCII ';' (U+003B), so
@@ -2426,7 +2260,7 @@ def _trailer_speaker_context(sentences):
     (the host is reliably the low-talk-share, high-question voice), plus
     conversation-shape rules keyed to the speaker count. The 1- and 2-speaker
     rules are grounded in real DOAC intro analysis
-    (docs/trailer-doac-alignment-plan.md); the 3+ panel rule is our own
+    (docs/decisions.md); the 3+ panel rule is our own
     extrapolation — no published breakdown of panel cold-opens exists.
     """
     talk = {}
@@ -2492,7 +2326,7 @@ def _refine_trailer_moments(moments, words, duration):
     sliced mid-utterance:
       - snap start -> nearest word start, end -> nearest word end
       - enforce >= MIN_DUR (2.0s); a too-short non-final moment is extended to the
-        next sentence-ending word, else dropped. The FINAL moment (the open-loop
+        first sentence end that makes it long enough, else dropped. The FINAL moment (the open-loop
         cliffhanger) may stay short, down to MIN_FINAL (1.2s).
       - pad start/end outward ONLY into real silence (never into an adjacent word,
         which would clip it), clamped to [0, duration]
@@ -2500,8 +2334,8 @@ def _refine_trailer_moments(moments, words, duration):
     """
     MIN_DUR = 2.0
     MIN_FINAL = 1.2
+    MAX_DUR = 15.0  # the longest moment the prompt allows
     PAD = 0.15
-    TERM = ('.', '?', '!', '…')
     if not words:
         return moments
     ws = sorted(words, key=lambda w: float(w['start']))
@@ -2528,16 +2362,14 @@ def _refine_trailer_moments(moments, words, duration):
         s = starts[si]
         e = ends[ei]
 
-        # Extend a too-short non-final moment to the next sentence end, else drop.
+        # Extend a too-short non-final moment to a sentence end, else drop. Speech
+        # without punctuation has none, so there any word past the floor will do.
         floor = MIN_FINAL if is_final else MIN_DUR
         if (e - s) < floor and not is_final:
-            j = ei
-            while j < len(ws) - 1 and (ends[j] - s) < MIN_DUR:
-                j += 1
-                if ws[j]['word'].strip().endswith(TERM):
-                    break
-            e = ends[j]
-            ei = j
+            reach = [j for j in range(ei + 1, len(ws)) if MIN_DUR <= ends[j] - s <= MAX_DUR]
+            if reach:
+                ei = next((j for j in reach if ws[j]['word'].strip().endswith(SENTENCE_END)), reach[0])
+                e = ends[ei]
         if (e - s) < floor:
             print(f"   ⚠️  Trailer moment {idx} too short after refine "
                   f"({e - s:.2f}s); dropping.")
@@ -2628,183 +2460,36 @@ def _verbatim_align_moments(moments, sentences, words, match_threshold=0.85):
     return out
 
 
-def _strip_json_fence(text):
-    """Strip ```json / ``` code fences a model may wrap JSON in."""
-    text = text.strip()
-    if text.startswith("```json"):
-        text = text[7:]
-    elif text.startswith("```"):
-        text = text[3:]
-    if text.endswith("```"):
-        text = text[:-3]
-    return text.strip()
-
-
-def _trailer_cost(response, model_name):
-    """Extract token usage/cost from a model response; prints and returns a dict
-    (or None). Cost is None when the provider doesn't report or publish one."""
-    try:
-        usage = response.usage_metadata
-        if not usage:
-            return None
-        pt = usage.prompt_token_count
-        ot = usage.candidates_token_count
-        input_cost, output_cost, total, basis = llm.estimate_cost(model_name, usage)
-        cost_note = f" (${total:.6f})" if total is not None else ""
-        print(f"💰 {model_name}: in={pt} out={ot}{cost_note}")
-        return {
-            "input_tokens": pt, "output_tokens": ot,
-            "input_cost": input_cost, "output_cost": output_cost,
-            "total_cost": total, "model": model_name,
-            "estimate_basis": basis,
-        }
-    except Exception as e:
-        print(f"⚠️ Could not calculate cost: {e}")
-        return None
-
-
-def _sum_costs(costs):
-    """Add up per-call costs; None if any call had no price (e.g. DeepSeek direct)."""
-    costs = list(costs)
-    return None if any(c is None for c in costs) else sum(costs)
-
-
-def _augment_attempt_metrics(cost_analysis, latency_ms, attempts_used, max_retries):
-    """Attach bounded numeric latency/retry metadata to a Gemini cost dict.
-
-    Returns cost_analysis unchanged when it's None (preserves the existing
-    behaviour of get_viral_clips / _generate_trailer_candidate when usage
-    metadata was unavailable). When a dict is present, three integer fields
-    are added in place — no prompt bodies, transcripts, response text, or
-    identifiers cross this boundary.
-    """
-    if cost_analysis is None:
-        return None
-    cost_analysis['latency_ms'] = int(latency_ms)
-    cost_analysis['attempts_used'] = int(attempts_used)
-    cost_analysis['max_retries'] = int(max_retries)
-    return cost_analysis
-
-
-def _generate_trailer_candidate(client, model_name, prompt, sentences,
-                                refine_words, video_duration, lo, hi, max_retries):
-    """One flash selection call (with transient-error retries) -> a validated,
-    refined candidate {moments_ordered, script, cost_analysis}. Raises
-    ClipAnalysisError on structural failure or exhausted retries."""
-    last_error = None
-    last_failure_code = 'provider_request_error'
-    for attempt in range(1, max_retries + 1):
+def _parse_trailer_reply(text, sentences, refine_words, video_duration, lo, hi):
+    """Turn a model reply into {moments_ordered, script} with cleaned-up moments,
+    or raise json.JSONDecodeError / ReplyShapeError."""
+    reply = _decode_first_json(text)
+    if not isinstance(reply, dict):
+        raise ReplyShapeError("the trailer reply is not a JSON object")
+    moments = reply.get('moments_ordered')
+    if not isinstance(moments, list):
+        raise ReplyShapeError("the trailer reply has no 'moments_ordered' array")
+    if not (lo <= len(moments) <= hi):
+        raise ReplyShapeError(f"a trailer needs {lo}-{hi} moments, got {len(moments)}")
+    for idx, m in enumerate(moments):
         try:
-            call_started = time.perf_counter()
-            response = client.models.generate_content(
-                model=model_name, contents=prompt,
-                config=types.GenerateContentConfig(response_mime_type="application/json"),
-            )
-            latency_ms = int(round((time.perf_counter() - call_started) * 1000))
-            cost_analysis = _trailer_cost(response, model_name)
-            if cost_analysis is not None:
-                cost_analysis = _augment_attempt_metrics(
-                    cost_analysis, latency_ms, attempts_used=attempt, max_retries=max_retries)
-            result_json = json.loads(_strip_json_fence(response.text))
-            if not isinstance(result_json, dict):
-                raise ClipAnalysisError("Trailer response was not a JSON object.")
+            start, end = float(m['start']), min(float(m['end']), video_duration)
+        except (KeyError, TypeError, ValueError):
+            raise ReplyShapeError(f"moment {idx} has no valid start/end")
+        if not 0 <= start < end:
+            raise ReplyShapeError(
+                f"moment {idx} is out of range: start={start}, end={m['end']}, duration={video_duration}")
+        m['end'] = end
 
-            moments = result_json.get('moments_ordered')
-            if not isinstance(moments, list):
-                raise ClipAnalysisError("Trailer response missing 'moments_ordered' array.")
-            if not (lo <= len(moments) <= hi):
-                raise ClipAnalysisError(f"Trailer needs {lo}-{hi} moments, got {len(moments)}.")
-            for idx, m in enumerate(moments):
-                if not isinstance(m, dict):
-                    raise ClipAnalysisError(f"Moment {idx} is not an object.")
-                try:
-                    s = float(m['start']); e = float(m['end'])
-                except (KeyError, TypeError, ValueError):
-                    raise ClipAnalysisError(f"Moment {idx} has invalid start/end.")
-                if not (0 <= s < e <= video_duration):
-                    raise ClipAnalysisError(
-                        f"Moment {idx} bounds out of range: start={s}, end={e}, duration={video_duration}.")
+    moments = _verbatim_align_moments(moments, sentences, refine_words)
+    moments = _refine_trailer_moments(moments, refine_words, video_duration)
+    if len(moments) < lo:
+        raise ReplyShapeError(f"only {len(moments)} usable moments survived refine (need >= {lo})")
 
-            moments = _verbatim_align_moments(moments, sentences, refine_words)
-            moments = _refine_trailer_moments(moments, refine_words, video_duration)
-            if len(moments) < lo:
-                raise ClipAnalysisError(
-                    f"Only {len(moments)} usable moments survived refine (need >= {lo}).")
-
-            script = result_json.get('script')
-            if not isinstance(script, str) or not script.strip():
-                script = ' '.join(str(m.get('text', '')).strip() for m in moments).strip()
-            return {'moments_ordered': moments, 'script': script,
-                    'cost_analysis': cost_analysis}
-        except ClipAnalysisError as e:
-            if e.provider is None:
-                e.provider = TRAILER_PROVIDER
-            if e.model is None:
-                e.model = model_name
-            raise  # structural failure — this candidate is unusable, don't retry
-        except json.JSONDecodeError as e:
-            last_error = e
-            last_failure_code = 'provider_invalid_json'
-            print(f"❌ Trailer candidate attempt {attempt}/{max_retries} returned invalid JSON: {e}")
-            break
-        except Exception as e:
-            last_error = e
-            last_failure_code = classify_provider_error(e)
-            print(f"❌ Trailer candidate attempt {attempt}/{max_retries} failed: {e}")
-            if not is_retryable_provider_error(e):
-                break
-            if attempt < max_retries:
-                wait = get_gemini_retry_delay(e, min(60, 5 * (2 ** (attempt - 1))))
-                print(f"⏳ retry {attempt + 1}/{max_retries} in {wait}s...")
-                time.sleep(wait)
-    raise ClipAnalysisError(
-        f"Trailer candidate failed after retries. Last error: {last_error}",
-        last_failure_code,
-        provider=TRAILER_PROVIDER,
-        model=model_name,
-    )
-
-
-def _deterministic_best_trailer(candidates):
-    """Fallback pick when the LLM judge is unavailable: lowest filler ratio, with
-    a penalty for a resolved (non-cliffhanger) ending. Relative across same-episode
-    candidates, so it only needs to rank, not score absolutely."""
-    best_i, best_score = 0, None
-    for i, c in enumerate(candidates):
-        toks = _norm_text(c['script']).split()
-        filler_ratio = sum(1 for w in toks if w in _TRAILER_FILLER) / max(len(toks), 1)
-        last = (c['moments_ordered'][-1].get('text') or '').strip()
-        resolved = 0.3 if last.endswith(('.', '!')) else 0.0  # '?' / mid-cut = better
-        score = filler_ratio + resolved
-        if best_score is None or score < best_score:
-            best_i, best_score = i, score
-    return best_i
-
-
-def _judge_trailer_candidates(client, model_name, candidates):
-    """Flash judge: pick the best trailer candidate on DOAC criteria (cliffhanger
-    + no filler weighted highest). Returns an index; falls back to a deterministic
-    pick on any judge failure."""
-    listing = []
-    for i, c in enumerate(candidates):
-        last = (c['moments_ordered'][-1].get('text') or c['script'].split('.')[-1]).strip()
-        listing.append(f"CANDIDATE {i}:\nSCRIPT: {c['script']}\nLAST LINE: {last}\n")
-    judge_prompt = TRAILER_JUDGE_TEMPLATE.format(
-        n=len(candidates), candidates="\n".join(listing))
-    try:
-        resp = client.models.generate_content(
-            model=model_name, contents=judge_prompt,
-            config=types.GenerateContentConfig(response_mime_type="application/json"),
-        )
-        obj = json.loads(_strip_json_fence(resp.text))
-        best = int(obj['best'])
-        if 0 <= best < len(candidates):
-            print(f"   🧑‍⚖️ Judge picked candidate {best}: {obj.get('reason', '')}")
-            return best
-        print(f"   ⚠️ Judge returned out-of-range index {best}; using deterministic pick.")
-    except Exception as e:
-        print(f"   ⚠️ Judge failed ({e}); using deterministic pick.")
-    return _deterministic_best_trailer(candidates)
+    script = reply.get('script')
+    if not isinstance(script, str) or not script.strip():
+        script = ' '.join(str(m.get('text', '')).strip() for m in moments).strip()
+    return {'moments_ordered': moments, 'script': script}
 
 
 def get_trailer_moments(transcript_result, video_duration, pace='standard', max_retries=3):
@@ -2815,43 +2500,20 @@ def get_trailer_moments(transcript_result, video_duration, pace='standard', max_
     TRAILER_PACE_PRESETS entry (moment count + target seconds). moments_ordered is
     PLAYBACK order (may be non-chronological). Validates bounds, then
     _refine_trailer_moments snaps to word edges / enforces min durations / drops
-    incoherent picks. Returns {moments_ordered, script, phrases}. Raises
-    ClipAnalysisError on any structural/bounds failure (no silent fallback).
+    incoherent picks. Returns {moments_ordered, script[, cost_analysis]}. Raises
+    ClipAnalysisError when no reply was usable (no silent fallback).
     """
     min_moments, max_moments, target_seconds = TRAILER_PACE_PRESETS.get(
         pace, TRAILER_PACE_PRESETS['standard'])
     print(f"🎬  Analyzing trailer moments (pace={pace}, "
           f"~{target_seconds}s, {min_moments}-{max_moments} cuts)...")
 
-    try:
-        ai = llm.settings_from_env()
-    except ValueError as e:
-        raise ClipAnalysisError(str(e))
-    if not llm.has_credentials(ai):
-        print(f"❌ Error: no API key for {ai.label}.")
-        raise ClipAnalysisError(
-            f"API key for {ai.label} is missing.",
-            'provider_missing_credentials',
-            provider=ai.provider,
-            model=ai.model,
-        )
-    client = llm.make_client(ai)
-    model_name = ai.model
-    print(f"🤖  Initializing {ai.label} with model: {model_name}")
+    ai, client = _open_ai()
 
     # Sentence-grouped transcript for the model (script-first selection), plus a
     # flat full-word list kept ONLY for deterministic boundary snapping afterward.
     sentences = _build_sentence_transcript(transcript_result)
-    refine_words = []
-    for segment in transcript_result['segments']:
-        for word in segment.get('words', []):
-            if word.get('start') is None or word.get('end') is None:
-                continue  # skip words with missing timestamps (bad ASR output)
-            refine_words.append({
-                'word': word['word'],
-                'start': word['start'],
-                'end': word['end'],
-            })
+    refine_words = _timed_words(transcript_result)
     print(f"   🧩 Grouped transcript into {len(sentences)} sentences "
           f"from {len(refine_words)} words.")
 
@@ -2865,7 +2527,7 @@ def get_trailer_moments(transcript_result, video_duration, pace='standard', max_
               "model will infer host/guest from text alone.")
 
     prompt = TRAILER_PROMPT_TEMPLATE.format(
-        transcript=json.dumps(sentences),
+        transcript=json.dumps(sentences, separators=(',', ':'), ensure_ascii=False),
         duration=video_duration,
         min_moments=min_moments,
         max_moments=max_moments,
@@ -2879,72 +2541,16 @@ def get_trailer_moments(transcript_result, video_duration, pace='standard', max_
     lo = 3
     hi = max_moments + 12
 
-    # Sample N candidates and let a judge pick the best — flash follows the
-    # multi-constraint prompt inconsistently, so best-of-N beats single-shot.
-    candidates = []
-    last_candidate_error = None
-    for i in range(TRAILER_CANDIDATES):
-        print(f"   🎲 Trailer candidate {i + 1}/{TRAILER_CANDIDATES}...")
-        try:
-            candidates.append(_generate_trailer_candidate(
-                client, model_name, prompt, sentences, refine_words,
-                video_duration, lo, hi, max_retries))
-        except ClipAnalysisError as e:
-            last_candidate_error = e
-            print(f"   ⚠️ Candidate {i + 1} unusable: {e}")
+    trailer = _ask_ai_json(
+        ai, client, prompt,
+        lambda text: _parse_trailer_reply(text, sentences, refine_words, video_duration, lo, hi),
+        "build a trailer", max_retries)
 
-    if not candidates:
-        if last_candidate_error is not None:
-            raise ClipAnalysisError(
-                "The AI model could not produce any usable trailer candidate. "
-                f"Last error: {last_candidate_error}",
-                last_candidate_error.code,
-                provider=last_candidate_error.provider or TRAILER_PROVIDER,
-                model=last_candidate_error.model or TRAILER_MODEL,
-            )
-        raise ClipAnalysisError(
-            "The AI model could not produce any usable trailer candidate.",
-            'provider_invalid_response',
-            provider=TRAILER_PROVIDER,
-            model=TRAILER_MODEL,
-        )
-
-    if len(candidates) == 1:
-        best = 0
-        print("   🧑‍⚖️ Only one usable candidate; skipping judge.")
-    else:
-        best = _judge_trailer_candidates(client, model_name, candidates)
-    winner = candidates[best]
-    moments = winner['moments_ordered']
-    script = winner['script']
-
-    print("   📜 Trailer script (winner):")
-    print("      " + script.replace("\n", "\n      "))
-    durs = [round(float(m['end']) - float(m['start']), 1) for m in moments]
-    total_s = round(sum(durs), 1)
-    print(f"   ⏱️  {len(moments)} moments, ~{total_s}s, durations(s)={durs}")
-
-    # Aggregate cost across all sampled candidates (judge cost is negligible).
-    costs = [c['cost_analysis'] for c in candidates if c.get('cost_analysis')]
-    out = {'moments_ordered': moments, 'script': script, 'phrases': []}
-    if costs:
-        candidate_latencies = [c.get('latency_ms') for c in costs if c.get('latency_ms') is not None]
-        candidate_attempts = [c.get('attempts_used') for c in costs if c.get('attempts_used') is not None]
-        candidate_retry_caps = [c.get('max_retries') for c in costs if c.get('max_retries') is not None]
-        out['cost_analysis'] = {
-            "input_tokens": sum(c['input_tokens'] for c in costs),
-            "output_tokens": sum(c['output_tokens'] for c in costs),
-            "total_cost": _sum_costs(c['total_cost'] for c in costs),
-            "model": model_name,
-            "estimate_basis": costs[0].get('estimate_basis', 'paid_standard'),
-            "candidates": len(candidates),
-            # Trailer cost covers usable candidate calls; the optional judge
-            # call is intentionally not included because it has no cost dict.
-            "latency_ms": sum(candidate_latencies) if candidate_latencies else None,
-            "attempts_used": sum(candidate_attempts) if candidate_attempts else None,
-            "max_retries": max(candidate_retry_caps) if candidate_retry_caps else None,
-        }
-    return out
+    print("   📜 Trailer script:")
+    print("      " + trailer['script'].replace("\n", "\n      "))
+    durs = [round(float(m['end']) - float(m['start']), 1) for m in trailer['moments_ordered']]
+    print(f"   ⏱️  {len(durs)} moments, ~{round(sum(durs), 1)}s, durations(s)={durs}")
+    return trailer
 
 def _accent_normalize(token):
     """Case- and punctuation-insensitive normalization for accent matching."""
@@ -2970,11 +2576,7 @@ def retime_captions(transcript_result, moments_ordered, offsets_frames, seg_fram
     Returns a list of CaptionWord dicts {text, startMs, endMs[, accentColor]} in
     trailer time order (monotonic by construction).
     """
-    # Flatten transcript words once.
-    all_words = []
-    for segment in transcript_result['segments']:
-        for word in segment.get('words', []):
-            all_words.append(word)
+    all_words = _timed_words(transcript_result)
 
     captions = []
     for k, moment in enumerate(moments_ordered):
@@ -3048,8 +2650,8 @@ def compute_smart_placements(framing_data):
 
     for seg in segments:
         sf, ef = seg['startFrame'], seg['endFrame']
-        crop = seg.get('manualCrop')
-        if not crop and seg.get('cameraKeyframes'):
+        crop = None
+        if seg.get('cameraKeyframes'):
             ks = [k for k in seg['cameraKeyframes'] if sf <= k['frame'] < ef] or seg['cameraKeyframes']
             crop = {k: sum(kf[k] for kf in ks) / len(ks) for k in ('x', 'y', 'w', 'h')}
 
@@ -3107,18 +2709,28 @@ def compute_smart_placements(framing_data):
     return framing_data
 
 
+def _cut_command(input_video, start, end, out_path, audio_filter=None):
+    """ffmpeg command that cuts [start, end] seconds, re-encoded for frame precision."""
+    return [
+        'ffmpeg', '-y',
+        '-ss', str(start),
+        '-to', str(end),
+        '-i', input_video,
+        # Force even width/height — yuv420p (video_codec_args) needs it,
+        # and source videos (local uploads, some downloads) can be odd-sized.
+        '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+        # Dense keyframes (every 0.5s @30fps) so the web editor's
+        # seeks decode fast — long GOPs cause a multi-second black
+        # flash on layout switch in the live preview.
+        *video_codec_args('intermediate', keyframe_interval=15),
+        *(['-af', audio_filter] if audio_filter else []),
+        '-c:a', 'aac',
+        out_path,
+    ]
+
+
 def assemble_trailer(input_video, output_dir, video_title, transcript, duration, fps, aspect_ratio, pace='standard', smart_placement=False):
     """Build a Diary-of-a-CEO-style cold-open trailer (Option B: concat-then-frame-once).
-
-    Steps (LOCKED spec):
-      2. get_trailer_moments -> ordered moments (+ phrases)
-      3. cut each moment k (playback order) as a re-encoded seg_k.mp4
-      4. concat (-c copy; re-encode fallback) -> trailer source
-      5. frame offsets O_k from measured F_k
-      6. process_video_to_vertical ONCE (offset=0, native concat coords)
-      7. retime_captions into trailer time
-      8. read back framing.json, inject subtitles {captions, position, style}
-      9. write single-element {video_title}_metadata.json
 
     File naming uses the existing {video_title}_clip_1 convention so app.py's
     _attach_editor_urls resolves source_url/framing_url/video_url unchanged.
@@ -3147,47 +2759,20 @@ def assemble_trailer(input_video, output_dir, video_title, transcript, duration,
         seg_dur = max(end - start, 0.05)
         fade_out_st = max(0.0, seg_dur - 0.012)
         afade = f"afade=t=in:st=0:d=0.012,afade=t=out:st={fade_out_st:.3f}:d=0.012"
-        cut_command = [
-            'ffmpeg', '-y',
-            '-ss', str(start),
-            '-to', str(end),
-            '-i', input_video,
-            *video_codec_args('intermediate', keyframe_interval=15),
-            '-af', afade,
-            '-c:a', 'aac',
-            seg_path,
-        ]
         run_logged_command(
-            cut_command,
+            _cut_command(input_video, start, end, seg_path, audio_filter=afade),
             f"Cutting trailer segment {k}",
             seg_path,
             check=True,
             failure_stage='extract',
             failure_code='ffmpeg_cut_error',
-            failure_provider='ffmpeg',
-            failure_model='ffmpeg',
         )
         return seg_path
 
-    from concurrent.futures import ThreadPoolExecutor
     report_stage("extract", "start")
     with ThreadPoolExecutor(max_workers=4) as pool:
         # list() preserves playback order regardless of completion order.
         seg_paths = list(pool.map(lambda km: _cut_segment(*km), enumerate(moments_ordered)))
-
-    # Fail fast if any cut silently failed (run_logged_command doesn't raise):
-    # a missing/empty segment would otherwise corrupt the offset math and crash
-    # much later, deep inside concat/scenedetect, with a confusing traceback.
-    for k, seg_path in enumerate(seg_paths):
-        if not os.path.exists(seg_path) or os.path.getsize(seg_path) == 0:
-            m = moments_ordered[k]
-            raise PipelineFailure(
-                'extract',
-                'ffmpeg_cut_error',
-                f"Trailer segment {k} failed to cut ({float(m['start']):.3f}s-{float(m['end']):.3f}s).",
-                provider='ffmpeg',
-                model='ffmpeg',
-            )
 
     seg_frames = []
     for k, (seg_path, moment) in enumerate(zip(seg_paths, moments_ordered)):
@@ -3219,48 +2804,20 @@ def assemble_trailer(input_video, output_dir, video_title, transcript, duration,
     #    convention so app.py resolves its URL.
     trailer_source = os.path.join(output_dir, f"{base}_clip_1_source.mp4")
     concat_txt = os.path.join(output_dir, "trailer_concat.txt")
-    with open(concat_txt, 'w') as f:
-        for seg_path in seg_paths:
-            f.write(f"file '{os.path.abspath(seg_path)}'\n")
-
-    concat_command = [
-        'ffmpeg', '-y',
-        '-f', 'concat', '-safe', '0',
-        '-i', concat_txt,
-        '-c', 'copy',
-        trailer_source,
-    ]
-    concat_result = run_logged_command(concat_command, "Concatenating trailer segments", trailer_source)
+    write_concat_list(concat_txt, seg_paths)
+    concat_result = run_logged_command(
+        concat_command(concat_txt, trailer_source), "Concatenating trailer segments", trailer_source)
     if (concat_result.returncode != 0 or not os.path.exists(trailer_source)
             or os.path.getsize(trailer_source) == 0):
         print("   ⚠️  Concat -c copy failed; re-encoding with libx264.")
-        concat_reencode = [
-            'ffmpeg', '-y',
-            '-f', 'concat', '-safe', '0',
-            '-i', concat_txt,
-            *video_codec_args('intermediate', keyframe_interval=15),
-            '-c:a', 'aac',
-            trailer_source,
-        ]
-        reencode_result = run_logged_command(
-            concat_reencode,
+        run_logged_command(
+            concat_command(concat_txt, trailer_source, reencode=True),
             "Re-encoding trailer concat",
             trailer_source,
             check=True,
             failure_stage='extract',
             failure_code='ffmpeg_concat_error',
-            failure_provider='ffmpeg',
-            failure_model='ffmpeg',
         )
-        if (reencode_result.returncode != 0 or not os.path.exists(trailer_source)
-                or os.path.getsize(trailer_source) == 0):
-            raise PipelineFailure(
-                'extract',
-                'ffmpeg_concat_error',
-                "Trailer segment concatenation failed after the stream-copy and re-encode attempts.",
-                provider='ffmpeg',
-                model='ffmpeg',
-            )
     report_stage("extract", "done")
 
     # 5. Concat offsets in FRAMES (authoritative coordinate space).
@@ -3279,7 +2836,6 @@ def assemble_trailer(input_video, output_dir, video_title, transcript, duration,
         process_video_to_vertical(
             trailer_source, final_output,
             framing_output_path=framing_path,
-            framing_source_override=None,
             aspect_ratio=aspect_ratio,
         )
     except PipelineFailure:
@@ -3339,6 +2895,7 @@ def assemble_trailer(input_video, output_dir, video_title, transcript, duration,
             'video_description_for_instagram': '',
         }],
         'transcript': transcript,
+        'cost_analysis': trailer.get('cost_analysis'),
     }
     metadata_file = os.path.join(output_dir, f"{base}_metadata.json")
     with open(metadata_file, 'w') as f:
@@ -3392,11 +2949,12 @@ def clear_resume_checkpoint(output_dir):
             pass
 
 
-def translate_chosen_clips(clips_data, transcript, args):
-    """Translate each chosen clip's speech (--translate-clips) into
-    shorts[i]['translation'] = {target_language, cues}. Exits the job on failure."""
-    import translate as translate_mod
-    report_stage("translate", "start")
+# Clips translated at the same time (--translate-clips).
+TRANSLATE_WORKERS = 3
+
+
+def translate_ai_or_exit():
+    """The AI settings for translating. Exits the job when they are not usable."""
     try:
         ai = llm.settings_from_env()
     except ValueError as e:
@@ -3407,26 +2965,74 @@ def translate_chosen_clips(clips_data, transcript, args):
         report_failure('translate', 'provider_missing_credentials', ai.provider, ai.model)
         print(f"❌ No API key for {ai.label}. Add it in Settings.")
         sys.exit(2)
-    client = llm.make_client(ai)
+    return ai
+
+
+def translate_chosen_clips(clips_data, transcript, args):
+    """Translate each chosen clip's speech (--translate-clips) into
+    shorts[i]['translation'] = {target_language, cues}. Exits the job on failure."""
+    import translate as translate_mod
+    report_stage("translate", "start")
+    ai = translate_ai_or_exit()
     shorts = clips_data['shorts']
-    print(f"🌐 Translating {len(shorts)} clip(s) into {args.target_language} with {ai.label} ({ai.model})...")
-    for i, clip in enumerate(shorts):
+    local = threading.local()  # one AI client per thread
+    stop = threading.Event()  # a clip failed for good: make no more AI calls
+    busy = threading.Event()  # rate limited despite waiting: start no more clips in parallel
+    failures = []  # (clip index, error), first failure first
+
+    def log(message):
+        # One write per line, so lines from different threads never mix.
+        print(f"{message}\n", end="", flush=True)
+
+    def translate_one(i):
+        """Clip i's subtitles. Raises on failure, after telling the others."""
         try:
-            cues = translate_mod.translate_clip(
-                transcript, float(clip['start']), float(clip['end']), client, ai.model,
+            if not hasattr(local, 'client'):
+                local.client = llm.make_client(ai)
+            return translate_mod.translate_clip(
+                transcript, float(shorts[i]['start']), float(shorts[i]['end']), local.client, ai.model,
                 source=args.source_language, target=args.target_language,
                 notes=args.translate_notes,
-                log=lambda m: print(f"   {m}"),
+                log=lambda m: log(f"   Clip {i+1}: {m.strip()}"), stop=stop,
             )
+        except translate_mod.Stopped:
+            raise
         except Exception as e:
-            report_failure('translate', classify_provider_error(e), ai.provider, ai.model)
-            print(f"❌ Translating clip {i+1} failed: {e}")
-            sys.exit(2)
-        clip['translation'] = {'target_language': args.target_language, 'cues': cues}
-        print(f"   ✅ Clip {i+1}: {len(cues)} subtitle(s)")
+            if classify_provider_error(e) == 'provider_rate_limited':
+                busy.set()
+            else:
+                failures.append((i, e))
+                stop.set()
+            raise
+
+    def translate_parallel(i):
+        if stop.is_set() or busy.is_set():
+            raise translate_mod.Stopped("Not started")
+        return translate_one(i)
+
+    log(f"🌐 Translating {len(shorts)} clip(s) into {args.target_language} with {ai.label} ({ai.model})...")
+    with ThreadPoolExecutor(max_workers=TRANSLATE_WORKERS) as pool:
+        futures = [pool.submit(translate_parallel, i) for i in range(len(shorts))]
+    for i, future in enumerate(futures):
+        if failures:
+            break
+        try:
+            # Clips the rate limit stopped are done here, one at a time.
+            cues = translate_one(i) if future.exception() else future.result()
+        except Exception as e:
+            failures.append((i, e))
+            break
+        shorts[i]['translation'] = {'target_language': args.target_language, 'cues': cues}
+        log(f"   ✅ Clip {i+1}: {len(cues)} subtitle(s)")
+    if failures:
+        i, e = failures[0]
+        report_failure('translate', classify_provider_error(e), ai.provider, ai.model)
+        log(f"❌ Translating clip {i+1} failed: {e}")
+        sys.exit(2)
     clips_data['translate_clips'] = {
         'target_language': args.target_language,
         'source_language': args.source_language,
+        'notes': args.translate_notes,
     }
     report_stage("translate", "done")
 
@@ -3449,6 +3055,18 @@ def inject_translated_subtitles(framing_path, cues):
     os.replace(tmp, framing_path)
 
 
+def fail_analysis(error, label):
+    """Report that the AI step failed, and exit the job."""
+    if isinstance(error, ClipAnalysisError):
+        code, provider, model = error.code, error.provider, error.model
+    else:
+        code, provider, model = classify_provider_error(error), VIRAL_ANALYSIS_PROVIDER, VIRAL_ANALYSIS_MODEL
+    report_failure('analyze', code, provider, model)
+    print(f"❌ {label} failed: {error}")
+    print("🛑 Stopping job. Not converting the whole video as a fallback.")
+    sys.exit(2)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="AutoCrop-Vertical with Viral Clip Detection.")
     
@@ -3457,7 +3075,6 @@ if __name__ == '__main__':
     input_group.add_argument('-u', '--url', type=str, help="YouTube URL to download and process.")
     
     parser.add_argument('-o', '--output', type=str, help="Output directory for the generated clip artifacts (mp4 + source + framing/metadata json). Don't-clip mode also writes editable clip artifacts here, not a single file.")
-    parser.add_argument('--keep-original', action='store_true', help="Keep the downloaded YouTube video.")
     parser.add_argument('--skip-analysis', action='store_true', help="Skip AI viral detection; process the whole video (or --trim range) as one clip.")
     parser.add_argument('--whisper-model', choices=sorted(WHISPER_MODELS | {'large-v3'}), default='base', help="Faster-Whisper model to use for transcription.")
     parser.add_argument('--min-clip-length', type=int, default=15, help="Minimum clip length in seconds (AI mode).")
@@ -3478,7 +3095,6 @@ if __name__ == '__main__':
     parser.add_argument('--exclude-ranges', type=str, default=None, help="More-clips mode: path to a JSON file holding [[start,end],...] ranges already turned into clips. New moments must not overlap these.")
     parser.add_argument('--video-title', type=str, default=None, help="Retry mode: name to give the clips instead of deriving it from the -i file name.")
     parser.add_argument('--input-owned', action='store_true', help="Retry mode: the -i video belongs to this job (an earlier download), so move it into place on success instead of copying.")
-    parser.add_argument('--num-clips', type=int, default=None, help="More-clips mode: OPTIONAL cap on how many new moments to request. Default: the AI decides (like the normal pipeline).")
 
     parser.add_argument('--analyze-start', type=int, default=None, help="Analysis-only mode: first frame of the window to reframe (requires -i, --analyze-end, --analysis-out).")
     parser.add_argument('--analyze-end', type=int, default=None, help="Analysis-only mode: end frame (exclusive) of the window.")
@@ -3498,28 +3114,12 @@ if __name__ == '__main__':
         # Lets the dashboard show the translate checklist (no clip steps).
         print("📍 OPENSHORTS_MODE:translate", flush=True)
     
-    def _ensure_dir(path: str) -> str:
-        """Create directory if missing and return the same path."""
-        if path:
-            os.makedirs(path, exist_ok=True)
-        return path
-    
+    output_dir = args.output or os.path.dirname(args.input or '') or '.'
+    os.makedirs(output_dir, exist_ok=True)
+
     # 1. Get Input Video
     report_stage("download", "start")
     if args.url:
-        # For multi-clip runs, treat --output as an OUTPUT DIRECTORY (create it if needed).
-        # For whole-video runs (--skip-analysis), --output can be a file path.
-        if args.output and not args.skip_analysis:
-            output_dir = _ensure_dir(args.output)
-        else:
-            # If output is a directory, use it; if it's a filename, use its directory; else default "."
-            if args.output and os.path.isdir(args.output):
-                output_dir = args.output
-            elif args.output and not os.path.isdir(args.output):
-                output_dir = os.path.dirname(args.output) or "."
-            else:
-                output_dir = "."
-        
         try:
             input_video, video_title = download_youtube_video(args.url, output_dir)
         except Exception as error:
@@ -3538,18 +3138,6 @@ if __name__ == '__main__':
         # unsanitized '?' would truncate the path and 404. The YouTube branch
         # already sanitizes (download_youtube_video); mirror it here.
         video_title = sanitize_filename(args.video_title or os.path.splitext(os.path.basename(input_video))[0])
-        
-        if args.output and not args.skip_analysis:
-            # For multi-clip runs, treat --output as an OUTPUT DIRECTORY (create it if needed).
-            output_dir = _ensure_dir(args.output)
-        else:
-            # If output is a directory, use it; if it's a filename, use its directory; else default to input dir.
-            if args.output and os.path.isdir(args.output):
-                output_dir = args.output
-            elif args.output and not os.path.isdir(args.output):
-                output_dir = os.path.dirname(args.output) or os.path.dirname(input_video)
-            else:
-                output_dir = os.path.dirname(input_video)
 
     if not os.path.exists(input_video):
         print(f"❌ Input file not found: {input_video}")
@@ -3588,7 +3176,7 @@ if __name__ == '__main__':
         except Exception as exc:
             report_failure(
                 'transcribe',
-                getattr(exc, 'failure_code', 'transcription_error'),
+                'disk_full' if isinstance(exc, OSError) and exc.errno == errno.ENOSPC else getattr(exc, 'failure_code', 'transcription_error'),
                 transcription_provider,
                 transcription_model,
             )
@@ -3617,16 +3205,7 @@ if __name__ == '__main__':
     if args.mode == 'translate':
         import translate as translate_mod
         report_stage("translate", "start")
-        try:
-            ai = llm.settings_from_env()
-        except ValueError as e:
-            report_failure('translate', 'provider_invalid_response', VIRAL_ANALYSIS_PROVIDER, VIRAL_ANALYSIS_MODEL)
-            print(f"❌ {e}")
-            sys.exit(2)
-        if not llm.has_credentials(ai):
-            report_failure('translate', 'provider_missing_credentials', ai.provider, ai.model)
-            print(f"❌ No API key for {ai.label}. Add it in Settings.")
-            sys.exit(2)
+        ai = translate_ai_or_exit()
         print(f"🌐 Translating into {args.target_language} with {ai.label} ({ai.model})...")
         try:
             translate_mod.run(
@@ -3645,7 +3224,7 @@ if __name__ == '__main__':
         # The editor plays and burns subtitles from original.mp4, so a
         # translation without it is not usable: fail with a clear reason and
         # keep the source + checkpoint so Retry can finish it.
-        if not retain_or_cleanup_original(input_video, output_dir, source_owned, args.keep_original, required=True):
+        if not retain_or_cleanup_original(input_video, output_dir, source_owned, required=True):
             report_failure('finalize', 'unknown')
             print("❌ Could not keep the video next to the translation. Check free disk space and try again.")
             sys.exit(2)
@@ -3669,29 +3248,12 @@ if __name__ == '__main__':
             report_failure(e.stage, e.code, e.provider, e.model)
             print(f"❌ Trailer assembly failed: {e}")
             sys.exit(2)
-        except ClipAnalysisError as e:
-            report_failure(
-                'analyze',
-                getattr(e, 'code', 'provider_invalid_response'),
-                getattr(e, 'provider', None) or TRAILER_PROVIDER,
-                getattr(e, 'model', None) or TRAILER_MODEL,
-            )
-            print(f"❌ Trailer assembly failed: {e}")
-            print("🛑 Stopping job. Not converting the whole video as a fallback.")
-            sys.exit(2)
         except Exception as e:
-            report_failure(
-                'analyze',
-                classify_provider_error(e),
-                TRAILER_PROVIDER,
-                TRAILER_MODEL,
-            )
-            print(f"❌ Trailer assembly failed: {e}")
-            sys.exit(2)
+            fail_analysis(e, "Trailer assembly")
 
         # Retain the full original (or clean it up) for the editor's Extend feature.
         report_stage("finalize", "start")
-        retain_or_cleanup_original(input_video, output_dir, source_owned, args.keep_original)
+        retain_or_cleanup_original(input_video, output_dir, source_owned)
         clear_resume_checkpoint(output_dir)
 
         total_time = time.time() - script_start_time
@@ -3729,7 +3291,7 @@ if __name__ == '__main__':
         # 4. Model analysis
         moment_prompt = args.moment_prompt or ""
         if exclude_ranges:
-            moment_prompt = build_more_clips_prompt(exclude_ranges, args.num_clips, moment_prompt)
+            moment_prompt = build_more_clips_prompt(exclude_ranges, moment_prompt)
         if translate_clips:
             # The clips will be watched in the target language, so their
             # titles, hooks and descriptions should be too.
@@ -3744,26 +3306,8 @@ if __name__ == '__main__':
                 moment_prompt=moment_prompt,
                 debug_dir=output_dir,
             )
-        except ClipAnalysisError as e:
-            report_failure(
-                'analyze',
-                getattr(e, 'code', 'provider_invalid_response'),
-                getattr(e, 'provider', None) or VIRAL_ANALYSIS_PROVIDER,
-                getattr(e, 'model', None) or VIRAL_ANALYSIS_MODEL,
-            )
-            print(f"❌ Clip detection failed: {e}")
-            print("🛑 Stopping job. Not converting the whole video as a fallback.")
-            sys.exit(2)
         except Exception as e:
-            report_failure(
-                'analyze',
-                classify_provider_error(e),
-                VIRAL_ANALYSIS_PROVIDER,
-                VIRAL_ANALYSIS_MODEL,
-            )
-            print(f"❌ Clip detection failed: {e}")
-            print("🛑 Stopping job. Not converting the whole video as a fallback.")
-            sys.exit(2)
+            fail_analysis(e, "Clip detection")
 
     if not clips_data or 'shorts' not in clips_data:
         print("❌ Model response did not include any shorts.")
@@ -3794,17 +3338,6 @@ if __name__ == '__main__':
                     VIRAL_ANALYSIS_MODEL,
                 )
                 sys.exit(2)
-
-        # --num-clips is a hard cap, not a suggestion. The prompt asks for at
-        # most N, but we don't trust prompt obedience (same reason the overlap
-        # filter exists) — enforce it here so we never cut/reframe more clips
-        # than the caller asked for. Keep the strongest picks.
-        if args.num_clips and len(clips_data['shorts']) > args.num_clips:
-            over = len(clips_data['shorts'])
-            clips_data['shorts'].sort(
-                key=lambda s: s.get('virality_score') or 0, reverse=True)
-            clips_data['shorts'] = clips_data['shorts'][:args.num_clips]
-            print(f"✂️  Capped {over} returned moment(s) to the {args.num_clips} requested (kept the highest-scoring).")
 
         print(f"🔥 Found {len(clips_data['shorts'])} viral clips!")
         if not args.skip_analysis:
@@ -3845,39 +3378,18 @@ if __name__ == '__main__':
             EXTEND_PAD_SECONDS = 3.0
             pad_start = max(0.0, start - EXTEND_PAD_SECONDS)
             pad_end = min(duration, end + EXTEND_PAD_SECONDS)
-            padded_cut_command = [
-                'ffmpeg', '-y',
-                '-ss', str(pad_start),
-                '-to', str(pad_end),
-                '-i', input_video,
-                # Force even width/height — yuv420p (video_codec_args) needs it,
-                # and source videos (local uploads, some downloads) can be odd-sized.
-                '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
-                # Dense keyframes (every 0.5s @30fps) so the web editor's
-                # seeks decode fast — long GOPs cause a multi-second black
-                # flash on layout switch in the live preview.
-                *video_codec_args('intermediate', keyframe_interval=15),
-                '-c:a', 'aac',
-                clip_source_path
-            ]
-            padded_result = run_logged_command(padded_cut_command, f"Preparing editor source for clip {i+1}", clip_source_path)
+            padded_result = run_logged_command(
+                _cut_command(input_video, pad_start, pad_end, clip_source_path),
+                f"Preparing editor source for clip {i+1}", clip_source_path)
 
             # If the padded cut failed, retry with the exact [start, end] range
             # (no extend headroom, offset 0) so a valid _source.mp4 still
             # exists for both the bake and the framing coordinates.
             if padded_result.returncode != 0 or not os.path.exists(clip_source_path) or os.path.getsize(clip_source_path) == 0:
                 print(f"   ⚠️  Padded source cut failed for clip {i+1}; retrying with the exact clip range.")
-                exact_cut_command = [
-                    'ffmpeg', '-y',
-                    '-ss', str(start),
-                    '-to', str(end),
-                    '-i', input_video,
-                    '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
-                    *video_codec_args('intermediate', keyframe_interval=15),
-                    '-c:a', 'aac',
-                    clip_source_path
-                ]
-                exact_result = run_logged_command(exact_cut_command, f"Cutting clip {i+1} (exact range)", clip_source_path)
+                exact_result = run_logged_command(
+                    _cut_command(input_video, start, end, clip_source_path),
+                    f"Cutting clip {i+1} (exact range)", clip_source_path)
                 if exact_result.returncode != 0 or not os.path.exists(clip_source_path) or os.path.getsize(clip_source_path) == 0:
                     raise PipelineFailure(
                         'extract',
@@ -3888,26 +3400,8 @@ if __name__ == '__main__':
                     )
                 pad_start = start  # offset collapses to 0
 
-            framing_source_override = None
-            offset_frames = 0
-            bake_out = None
             src_cap = cv2.VideoCapture(clip_source_path)
-            if src_cap.isOpened():
-                padded_frames = int(src_cap.get(cv2.CAP_PROP_FRAME_COUNT))
-                src_fps = src_cap.get(cv2.CAP_PROP_FPS) or 30.0
-                src_cap.release()
-                offset_frames = int(round((start - pad_start) * src_fps))
-                clip_frames = int(round((end - start) * src_fps))
-                bake_out = min(padded_frames, offset_frames + clip_frames)
-                framing_source_override = {
-                    'file': os.path.basename(clip_source_path),
-                    'durationFrames': padded_frames,
-                    'offsetFrames': offset_frames,
-                }
-            else:
-                src_cap.release()
-
-            if framing_source_override is None:
+            if not src_cap.isOpened():
                 raise PipelineFailure(
                     'extract',
                     'source_unreadable',
@@ -3915,15 +3409,20 @@ if __name__ == '__main__':
                     provider='opencv',
                     model='opencv',
                 )
+            padded_frames = int(src_cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            src_fps = src_cap.get(cv2.CAP_PROP_FPS) or 30.0
+            src_cap.release()
+            offset_frames = int(round((start - pad_start) * src_fps))
+            clip_frames = int(round((end - start) * src_fps))
+            bake_out = min(padded_frames, offset_frames + clip_frames)
 
             # Process vertical: bake only the clip's window of the padded
             # source. Frame numbering is absolute in the padded file, so the
             # framing.json comes out in padded-source coordinates directly.
             try:
-                success = process_video_to_vertical(
+                process_video_to_vertical(
                     clip_source_path, clip_final_path,
                     framing_output_path=clip_framing_path,
-                    framing_source_override=framing_source_override,
                     aspect_ratio=args.aspect_ratio,
                     bake_in_frame=offset_frames,
                     bake_out_frame=bake_out,
@@ -3933,27 +3432,34 @@ if __name__ == '__main__':
             except Exception as e:
                 raise PipelineFailure(
                     'reframe',
-                    'reframe_error',
+                    'disk_full' if isinstance(e, OSError) and e.errno == errno.ENOSPC else 'reframe_error',
                     f"Reframe failed for clip {i+1}: {e}",
                     provider='opencv',
                     model='opencv',
                 ) from e
 
-            if success:
-                print(f"   ✅ Clip {i+1} ready: {clip_final_path}")
-            return bool(success)
+            print(f"   ✅ Clip {i+1} ready: {clip_final_path}")
+            return True
+
+        disk_full = threading.Event()
 
         def process_one_clip_safe(i, clip):
+            if disk_full.is_set():
+                return False
             # One clip crashing must not take down its siblings (serially it
             # aborted the rest of the job; in parallel we finish the survivors).
             try:
                 return process_one_clip(i, clip)
             except PipelineFailure as e:
+                if e.code == 'disk_full':
+                    disk_full.set()
                 report_failure(e.stage, e.code, e.provider, e.model)
                 print(f"   ❌ Clip {i+1} failed: {e}")
                 return False
             except Exception as e:
-                report_failure('extract', 'clip_processing_error', 'python', 'pipeline')
+                if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+                    disk_full.set()
+                report_failure('extract', 'disk_full' if disk_full.is_set() else 'clip_processing_error', 'python', 'pipeline')
                 print(f"   ❌ Clip {i+1} failed: {e}")
                 return False
 
@@ -4007,11 +3513,13 @@ if __name__ == '__main__':
         report_stage("extract", "start")
         if clip_workers > 1 and len(shorts) > 1:
             print(f"\n⚡ Processing {len(shorts)} clips with {clip_workers} parallel workers...")
-            from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=clip_workers) as pool:
                 results = list(pool.map(lambda ic: process_one_clip_safe(*ic), enumerate(shorts)))
         else:
             results = [process_one_clip_safe(i, c) for i, c in enumerate(shorts)]
+        if disk_full.is_set():
+            report_failure('extract', 'disk_full')
+            sys.exit(2)
         ok = sum(results)
         report_stage("extract", "done")
         print(f"\n📊 Clips ready: {ok}/{len(shorts)}")
@@ -4033,7 +3541,7 @@ if __name__ == '__main__':
 
     report_stage("finalize", "start")
     # Retain the full original (or clean it up) for the editor's Extend feature.
-    retain_or_cleanup_original(input_video, output_dir, source_owned, args.keep_original)
+    retain_or_cleanup_original(input_video, output_dir, source_owned)
     clear_resume_checkpoint(output_dir)
 
     total_time = time.time() - script_start_time

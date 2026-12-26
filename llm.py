@@ -11,13 +11,13 @@ Model lists come live from each provider, so new models show up without an app
 update. RECOMMENDED only orders/stars the list; a stale entry is harmless.
 """
 
+import errno
 import json
 import os
 import re
 from dataclasses import dataclass
 
 import httpx
-from google import genai
 
 import chatgpt_auth
 from gemini_models import DEFAULT_GEMINI_MODEL, GEMINI_MODELS, get_gemini_pricing
@@ -179,12 +179,25 @@ def settings_from_env():
     )
 
 
+def _gemini_client(api_key):
+    # Google's library takes about a second to load, so only load it once a
+    # Gemini call is really coming, not at every start.
+    from google import genai
+    return genai.Client(api_key=api_key)
+
+
 def make_client(settings):
     """A client with Gemini's .models.generate_content() shape."""
     kind = settings.kind
     if kind == "gemini":
-        return genai.Client(api_key=settings.api_key)
+        return _gemini_client(settings.api_key)
     return _CompatClient(kind, settings)
+
+
+def output_tokens(usage):
+    """Tokens billed at the output rate. Gemini reports the model's hidden
+    "thinking" separately from the visible answer, but bills both as output."""
+    return (usage.candidates_token_count or 0) + (getattr(usage, "thoughts_token_count", None) or 0)
 
 
 def estimate_cost(model, usage):
@@ -197,9 +210,12 @@ def estimate_cost(model, usage):
         return None, None, float(reported), "provider_reported"
     if getattr(usage, "provider", "gemini") != "gemini":
         return None, None, None, "unknown"
-    in_rate, out_rate = get_gemini_pricing(model)
+    rates = get_gemini_pricing(model)
+    if rates is None:
+        return None, None, None, "unknown"
+    in_rate, out_rate = rates
     input_cost = usage.prompt_token_count / 1_000_000 * in_rate
-    output_cost = usage.candidates_token_count / 1_000_000 * out_rate
+    output_cost = output_tokens(usage) / 1_000_000 * out_rate
     return input_cost, output_cost, input_cost + output_cost, "paid_standard"
 
 
@@ -385,16 +401,64 @@ def _responses_text(response):
 def _anthropic_headers(settings):
     # Anthropic-format gateways (Z.ai, MiniMax, Kimi...) take x-api-key; some
     # only read a Bearer token, so send both.
-    return {"x-api-key": settings.api_key, "Authorization": f"Bearer {settings.api_key}",
-            "anthropic-version": "2023-06-01"}
+    # An empty Bearer is invalid, so a local server without a key gets neither.
+    headers = {"anthropic-version": "2023-06-01"}
+    if settings.api_key:
+        headers.update({"x-api-key": settings.api_key, "Authorization": f"Bearer {settings.api_key}"})
+    return headers
 
 
 def _json_or_raise(resp, settings):
-    # The status code leads the message so main.py's retry/classify markers
+    # The status code leads the message so the retry/classify markers below
     # ("429", "503", ...) work the same as for Gemini errors.
     if resp.status_code >= 400:
         raise RuntimeError(f"{resp.status_code} {settings.label} error: {resp.text[:500]}")
     return resp.json()
+
+
+def is_retryable_provider_error(error):
+    error_text = str(error).lower()
+    retryable_markers = [
+        "503",
+        "529",
+        "overloaded",
+        "unavailable",
+        "high demand",
+        "429",
+        "resource_exhausted",
+        "rate limit",
+        "temporarily",
+        "timeout",
+        "timed out",
+    ]
+    return any(marker in error_text for marker in retryable_markers)
+
+
+def classify_provider_error(error):
+    """Map provider exceptions to stable, provider-neutral failure labels."""
+    if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+        return "disk_full"
+    error_text = str(error).lower()
+    if any(marker in error_text for marker in ("429", "rate limit", "resource_exhausted")):
+        return 'provider_rate_limited'
+    if any(marker in error_text for marker in ("timeout", "timed out")):
+        return 'provider_timeout'
+    return 'provider_request_error'
+
+
+def get_gemini_retry_delay(error, fallback_seconds):
+    """Use Gemini's suggested retry delay when the API includes one."""
+    error_text = str(error)
+    patterns = [
+        r"'retryDelay':\s*'(\d+(?:\.\d+)?)s'",
+        r'"retryDelay":\s*"(\d+(?:\.\d+)?)s"',
+        r"retry in (\d+(?:\.\d+)?)s",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, error_text, re.IGNORECASE)
+        if match:
+            return min(120, max(1, int(float(match.group(1))) + 1))
+    return fallback_seconds
 
 
 def _clean_json_text(text):
@@ -415,7 +479,7 @@ def list_models(settings):
     """[{id, label, recommended, free}] the key can use, recommended first."""
     kind = settings.kind
     if kind == "gemini":
-        client = genai.Client(api_key=settings.api_key)
+        client = _gemini_client(settings.api_key)
         found = []
         for m in client.models.list():
             actions = getattr(m, "supported_actions", None) or []

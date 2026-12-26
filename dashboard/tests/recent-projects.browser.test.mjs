@@ -24,7 +24,6 @@ async function openApp(initialProjects = projects, { fastPolling = false } = {})
   const context = await browser.newContext({
     storageState: { cookies: [], origins: [{ origin: base.origin, localStorage: [
       { name: key, value: JSON.stringify(initialProjects) },
-      { name: 'openshorts_projects_migrated_v1', value: '1' },
     ] }] },
   });
   const state = { status: {}, deletion: {}, calls: [], acceptDeletion: true };
@@ -43,8 +42,6 @@ async function openApp(initialProjects = projects, { fastPolling = false } = {})
     if (request.method() === 'DELETE' && url.pathname.startsWith('/api/jobs/')) {
       const id = decodeURIComponent(url.pathname.slice('/api/jobs/'.length));
       const reply = state.deletion[id] || { status: 404 };
-      if (reply.offline) return route.abort();
-      if (reply.invalid) return route.fulfill({ status: 200, body: 'invalid JSON' });
       return route.fulfill({ status: reply.status || 200, json: reply.body || {} });
     }
     return route.fulfill({ status: 200, json: {} });
@@ -118,8 +115,8 @@ test('unconfirmed deletions keep both cards, and confirmed deletions remove only
     assert.deepEqual(await stored(page), projects.slice(0, 2));
     state.acceptDeletion = true;
     const failures = [
-      { status: 404 }, { status: 500 }, { offline: true }, { invalid: true },
-      { body: { success: true, removed: false } },
+      // Every other failure reply is covered in src/lib/projectHistory.test.mjs.
+      { status: 500 }, { body: { success: true, removed: false } },
     ];
     for (const reply of failures) {
       state.deletion['clip-1'] = reply;

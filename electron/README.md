@@ -12,9 +12,8 @@ Uses your project's `.venv` Python and the `npm run dev` renderer, just like
 One-time setup:
 
 ```bash
-cd electron && npm install
-python3.11 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
-cd dashboard && npm run build
+scripts/dev-setup.sh
+(cd dashboard && npm run build)
 ```
 
 Run it:
@@ -114,8 +113,14 @@ list replaces the one in `electron-builder.js` rather than merging with it, so
 npx electron-builder --mac dmg zip --arm64
 ```
 
-`npm run package` still makes a plain `.app` (arm64, no installer) for quick
-local testing.
+To try a change in the packaged app, use the quick build. It makes only the
+`.app` (arm64): no upload to Apple, no DMG, no ZIP. Never release it.
+
+```bash
+cd electron && npm run package:test
+```
+
+`npm run package` makes the same `.app` but notarizes it, which waits on Apple.
 
 ## Windows
 
@@ -126,7 +131,7 @@ opencv) and Windows ffmpeg binaries. None of that can be assembled or
 smoke-tested from macOS, so it runs where it will actually be used.
 
 **To get a build:** Actions → **Desktop (Windows)** → *Run workflow*. It takes
-around 40–60 minutes and leaves a downloadable `openOpusClip-windows-x64`
+around 10 minutes and leaves a downloadable `openOpusClip-windows-x64`
 artifact containing the `.exe` and `latest.yml`. Nothing is published.
 
 **To ship one:** tick *publish* when running the workflow, or push a `v*` tag.
@@ -166,7 +171,7 @@ saying so on the download page.
 
 Removing it needs a code-signing certificate (an OV cert builds reputation over
 time; an EV cert clears SmartScreen immediately). With one in hand, set `CSC_LINK`
-and `CSC_PASSWORD` as repository secrets and pass them through to the packaging
+and `CSC_KEY_PASSWORD` as repository secrets and pass them through to the packaging
 step — electron-builder picks them up with no config change.
 
 ### Code signing and notarization
@@ -187,7 +192,7 @@ accident, so they're worth knowing:
 1. `signIgnore` in `electron-builder.js` stops `codesign` from running on data
    files inside the bundled runtime. The signing tool otherwise launches one
    `codesign` process per file — ~40,000 of them, each making a network call to
-   Apple's timestamp server — when only ~1,800 are actually executable code.
+   Apple's timestamp server — when only a few percent are executable code.
    The other files are still protected: the bundle seal hashes every one of
    them, and editing any file afterwards still fails verification.
 2. The stage build keeps the complete pip-resolved Python environment. This is
@@ -249,7 +254,8 @@ zip the updater installs from; prefer the automatic path above.
 node electron/scripts/notarize.js electron/dist/openOpusClip-<version>-<arch>.dmg
 ```
 
-Set `CSC_IDENTITY_AUTO_DISCOVERY=false` to deliberately build unsigned.
+Set `CSC_IDENTITY_AUTO_DISCOVERY=false OPENSHORTS_SKIP_NOTARIZE=1` to deliberately
+build unsigned.
 
 The app icon lives at `electron/build/icon.png`, `icon.icns` (macOS) and
 `icon.ico` (Windows). Regenerate all three after changing the logo with:

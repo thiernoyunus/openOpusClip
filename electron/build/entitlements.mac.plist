@@ -16,7 +16,7 @@
     <key>com.apple.security.cs.allow-dyld-environment-variables</key>
     <true/>
 
-    <!-- Outbound: YouTube downloads, Gemini/ElevenLabs APIs, S3 uploads.
+    <!-- Outbound: YouTube downloads, Gemini/ElevenLabs APIs.
          Inbound: the local backend (127.0.0.1:8000) and renderer (3100) that
          the app window itself connects to. -->
     <key>com.apple.security.network.client</key>

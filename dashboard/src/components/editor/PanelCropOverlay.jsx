@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Crop } from 'lucide-react';
 import { EDITOR_FPS } from './EditorCanvas';
 import { outputToSource, clipAtOutputFrame } from '@remotion-src/lib/edl';
-import { panelsForLayout } from '@remotion-src/compositions/ReframedVideo';
-import { autoPanelCrop, wholeFrameCrop } from './trackerMapping';
+import { panelsForLayout } from '@remotion-src/lib/reframe';
+import { autoPanelCrop, fillCrop } from './trackerMapping';
 import ManualCropModal from './ManualCropModal';
+import useEscape from './useEscape';
+import usePlayerFrame from './usePlayerFrame';
 
 const FULL_FRAME = { left: 0, top: 0, width: 1, height: 1 };
 
@@ -17,22 +19,13 @@ const FULL_FRAME = { left: 0, top: 0, width: 1, height: 1 };
  * Player, mutually exclusive with the Tracker overlay.
  */
 export default function PanelCropOverlay({ playerRef, framing, dispatch, sourceUrl }) {
-    const [outFrame, setOutFrame] = useState(0);
+    const outFrame = usePlayerFrame(playerRef);
     // Selection is tagged with the clip it belongs to, so it self-invalidates
     // when the playhead moves to another clip (no reset effect / no setState in
     // an effect). { clipId, index } | null.
     const [sel, setSel] = useState(null);
     const [modalOpen, setModalOpen] = useState(false);
     const containerRef = useRef(null);
-
-    useEffect(() => {
-        const p = playerRef.current;
-        if (!p) return;
-        setOutFrame(p.getCurrentFrame());
-        const onFrame = (e) => setOutFrame(e.detail.frame);
-        p.addEventListener('frameupdate', onFrame);
-        return () => p.removeEventListener('frameupdate', onFrame);
-    }, [playerRef]);
 
     // Active clip resolved from the OUTPUT playhead (unambiguous under
     // reorder/duplication). Non-9:16 outputs drop the layout machinery
@@ -53,17 +46,14 @@ export default function PanelCropOverlay({ playerRef, framing, dispatch, sourceU
 
     // Escape / click-away deselects (but not while the modal owns the screen).
     // setSel here runs inside event callbacks, not in the effect body.
+    const selecting = selected != null && !modalOpen;
+    useEscape(useCallback(() => setSel(null), []), selecting);
     useEffect(() => {
-        if (selected == null || modalOpen) return;
-        const onKey = (e) => { if (e.key === 'Escape') setSel(null); };
+        if (!selecting) return;
         const onDown = (e) => { if (!containerRef.current?.contains(e.target)) setSel(null); };
-        window.addEventListener('keydown', onKey);
         window.addEventListener('pointerdown', onDown);
-        return () => {
-            window.removeEventListener('keydown', onKey);
-            window.removeEventListener('pointerdown', onDown);
-        };
-    }, [selected, modalOpen]);
+        return () => window.removeEventListener('pointerdown', onDown);
+    }, [selecting]);
 
     if (!active) return null;
 
@@ -97,7 +87,6 @@ export default function PanelCropOverlay({ playerRef, framing, dispatch, sourceU
                 ref={containerRef}
                 onClick={handleClick}
                 className="absolute inset-0 z-10 cursor-pointer"
-                data-panel-crop-overlay
             >
                 {selPanel && (
                     <div
@@ -125,12 +114,11 @@ export default function PanelCropOverlay({ playerRef, framing, dispatch, sourceU
                 <ManualCropModal
                     sourceUrl={sourceUrl}
                     source={framing.source}
-                    segment={clip}
                     aspect={selAspect}
                     initialCrop={
                         currentCrop ||
                         (wholeFrame
-                            ? wholeFrameCrop(framing, clip, srcFrame)
+                            ? fillCrop(framing, clip, srcFrame)
                             : autoPanelCrop(framing, clip, selected, srcFrame))
                     }
                     previewSec={srcFrame / framing.source.fps}
@@ -141,7 +129,6 @@ export default function PanelCropOverlay({ playerRef, framing, dispatch, sourceU
                             : 'Choose how much of this speaker shows in the tile. Drag to move, use the corner to zoom.'
                     }
                     aspectLabel={wholeFrame ? '9:16' : 'Tile'}
-                    applyLabel="Apply crop"
                     onReset={currentCrop ? () => {
                         setCrop(null);
                         setModalOpen(false);

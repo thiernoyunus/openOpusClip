@@ -18,7 +18,6 @@ numpy==1.26.4
 google-genai==1.75.0
 python-dotenv==1.2.2
 mediapipe==0.10.21
-boto3==1.43.4
 
 # Auto-installs only on Apple Silicon for fast local transcription;
 # pip skips it on Docker/Linux/Intel (no mlx wheels there), so the build never breaks.
@@ -34,5 +33,5 @@ fastapi==0.136.1
 uvicorn==0.46.0
 python-multipart==0.0.31
 httpx==0.28.1
-Pillow==12.2.0
+Pillow==13.0.0
 keyring>=25.6,<26

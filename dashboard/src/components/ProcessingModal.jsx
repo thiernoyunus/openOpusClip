@@ -29,11 +29,9 @@ const RETRY_COPY = {
 };
 
 export default function ProcessingModal({
-  open,
   onClose,
   logs = [],
   status,
-  phase,
   duration,
   youtubeAuthRequired = false,
   canRetryYouTube = false,
@@ -70,32 +68,16 @@ export default function ProcessingModal({
   useEffect(() => {
     // Instant (not smooth): a smooth animation fires intermediate scroll events
     // that read as "not at bottom" and would unpin us mid-stream.
-    if (open && showDetails && pinnedRef.current) endRef.current?.scrollIntoView({ block: 'end' });
-  }, [logs, open, showDetails]);
+    if (showDetails && pinnedRef.current) endRef.current?.scrollIntoView({ block: 'end' });
+  }, [logs, showDetails]);
 
   useEffect(() => {
-    // Gate on `open`: TrailerPage keeps the modal mounted, so a job that fails
-    // after "Run in background" must not flip these while closed — that would
-    // undo the reset below and leak expanded details into the next run. When the
-    // user reopens a failed job, open flips true here and the log auto-opens then.
-    if (open && status === 'error' && !autoOpenedRef.current) {
+    if (status === 'error' && !autoOpenedRef.current) {
       pinToBottom(); // land on the error line, not wherever a prior mount left off
       setShowDetails(true);
       autoOpenedRef.current = true;
     }
-  }, [open, status]);
-
-  // Reset per-open so state never leaks between jobs. App.jsx unmounts the modal
-  // while closed, but TrailerPage keeps it mounted with open={showModal}, so
-  // without this a hidden-details / unpinned state would carry into the next run.
-  useEffect(() => {
-    if (!open) {
-      setShowDetails(false);
-      autoOpenedRef.current = false;
-      pinnedRef.current = true; // ref only — modal renders null while closed;
-      // `pinned` state re-syncs when the log is reopened (toggleDetails pins).
-    }
-  }, [open]);
+  }, [status]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -118,8 +100,6 @@ export default function ProcessingModal({
     endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   };
 
-  if (!open) return null;
-
   const done = status === 'complete';
   const failed = status === 'error';
   // Rows follow the backend's stage markers; steps a mode never runs (e.g.
@@ -131,19 +111,19 @@ export default function ProcessingModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-sm p-4" onClick={onClose}>
       <div
-        className="bg-surface border border-edge rounded-xl w-full max-w-xl shadow-2xl animate-[fadeIn_0.2s_ease-out]"
+        className="bg-surface border border-edge rounded-xl w-full max-w-xl max-h-[90vh] overflow-y-auto shadow-2xl animate-[fadeIn_0.2s_ease-out]"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between p-5 pb-3">
           <div className="min-w-0">
             <h2 className="text-base font-medium text-fg">
-              {done ? doneTitle : failed ? 'Processing failed' : 'Your video is processing'}
+              {done ? doneTitle : failed ? (friendlyFailure ? 'Not enough disk space' : 'Processing failed') : 'Your video is processing'}
             </h2>
             <p className="text-xs text-muted mt-1 truncate">
               {done
                 ? `${doneText}${duration ? ` — finished in ${duration}` : ''}.`
                 : failed
-                  ? 'Something went wrong — the technical details are below.'
+                  ? (friendlyFailure ? 'The video could not be saved.' : 'See technical details below for the error.')
                   : `You'll get a notification once it's done${duration ? ` — running ${duration}` : ''}.`}
             </p>
           </div>
@@ -153,6 +133,12 @@ export default function ProcessingModal({
         </div>
 
         <div className="px-5">
+          {friendlyFailure && (
+            <div className="mb-4 p-4 rounded-lg border border-amber-500/30 bg-amber-500/10" role="alert">
+              <p className="text-sm text-fg leading-relaxed">{friendlyFailure}</p>
+            </div>
+          )}
+
           {/* Friendly stage checklist — the primary, plain-language view. */}
           <ul className="bg-canvas border border-edge rounded-lg p-4 space-y-0.5">
             {stages.map(({ key, label, state }) => {
@@ -192,13 +178,6 @@ export default function ProcessingModal({
             })}
           </ul>
 
-          {friendlyFailure && (
-            <div className="mt-4 p-4 rounded-lg border border-amber-500/30 bg-amber-500/10" role="alert">
-              <p className="text-sm text-fg font-medium">Not enough disk space</p>
-              <p className="text-xs text-muted mt-1 leading-relaxed">{friendlyFailure}</p>
-            </div>
-          )}
-
           {failed && youtubeAuthRequired && (
             <div className="mt-4 p-4 rounded-lg border border-amber-500/30 bg-amber-500/10" role="alert">
               <div className="flex items-start gap-3">
@@ -231,7 +210,7 @@ export default function ProcessingModal({
                   <p className="text-sm text-fg font-medium">{RETRY_COPY[retryFrom]?.title || 'Try again'}</p>
                   <p className="text-xs text-muted mt-1 leading-relaxed">
                     {RETRY_COPY[retryFrom]?.body}{' '}
-                    If the AI step failed, you can change your API key or model in Settings first.
+                    {friendlyFailure ? 'Free up space before retrying.' : 'If the AI step failed, you can change your API key or model in Settings first.'}
                   </p>
                 </div>
               </div>
@@ -277,7 +256,7 @@ export default function ProcessingModal({
                     <span className="w-1.5 h-1.5 rounded-full bg-viral animate-pulse" />
                     {/* Use the monotonic active stage so this agrees with the
                         checklist above rather than the newest raw log line. */}
-                    {(activeStage ? activeStage.label : phase) || 'Processing'}…
+                    {activeStage?.label || 'Processing'}…
                   </div>
                 )}
                 <div ref={endRef} />

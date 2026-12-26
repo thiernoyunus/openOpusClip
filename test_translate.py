@@ -4,6 +4,11 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
+from types import SimpleNamespace
+
+import httpx
+import pytest
 
 import translate as tr
 
@@ -99,16 +104,36 @@ def test_srt_vtt_and_range():
 
 
 def test_burn_writes_video():
-    with tempfile.TemporaryDirectory() as d:
+    # A Windows user folder can hold any of these characters.
+    with tempfile.TemporaryDirectory(prefix="O'Brien, [a]; ") as d:
         src = os.path.join(d, "in.mp4")
-        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=640x360:d=3",
-                        "-f", "lavfi", "-i", "sine=d=3", "-shortest", "-pix_fmt", "yuv420p", src], check=True)
-        cues = [{"start": 0.2, "end": 2.5, "source": "بسم الله", "text": "In the name of Allah"}]
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=640x360:d=1",
+                        "-f", "lavfi", "-i", "sine=d=1", "-shortest", "-pix_fmt", "yuv420p", src], check=True)
+        cues = [{"start": 0.2, "end": 0.8, "source": "بسم الله", "text": "In the name of Allah"}]
         for aspect, show in (("original", False), ("9:16", True)):
             out = os.path.join(d, f"out_{aspect.replace(':', 'x')}.mp4")
-            tr.burn(src, cues, out, style="bbc", aspect=aspect, show_source=show, start=0.5, end=2.5)
+            tr.burn(src, cues, out, style="bbc", aspect=aspect, show_source=show, start=0.3, end=0.7)
             w, h = tr.probe_size(out)
             assert (w, h) == ((640, 360) if aspect == "original" else (1080, 1920))
+
+
+def test_burn_reshapes_an_odd_sized_video():
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "in.mp4")
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=426x240:r=10:d=0.5",
+                        "-vf", "format=yuv444p,crop=425:239:exact=1", src], check=True)
+        assert tr.probe_size(src) == (425, 239)
+        for aspect, size in tr.ASPECTS.items():
+            if not size:
+                continue
+            out = os.path.join(d, f"out_{aspect.replace(':', 'x')}.mp4")
+            tr.burn(src, [], out, aspect=aspect)
+            assert tr.probe_size(out) == size
+            sar = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                  "stream=sample_aspect_ratio", "-of", "csv=p=0", out],
+                                 capture_output=True, text=True, check=True).stdout.strip()
+            num, den = map(int, sar.split(":"))
+            assert abs(num / den - 1) < 0.001, aspect  # square pixels (bar rounding)
 
 
 def test_missing_translations_are_asked_again():
@@ -135,18 +160,165 @@ def test_missing_translations_are_asked_again():
 
 def test_translation_fails_when_lines_stay_missing():
     ev = [{"start": 0, "end": 1, "source": "a"}]
+    try:
+        tr.translate_events(ev, _FakeClient(lambda e: ""), "m", log=lambda *_: None)
+    except RuntimeError:
+        return
+    raise AssertionError("an empty reply must not pass as a translation")
+
+
+def _scripted(monkeypatch, *steps):
+    """A client that plays steps in order (an exception to raise, or how many
+    of the asked lines to answer; None = not JSON). Returns (client, calls, sleeps)."""
+    steps, calls, sleeps = list(steps), [], []
+    monkeypatch.setattr(tr.time, "sleep", sleeps.append)
 
     class Models:
         def generate_content(self, model, contents, config=None):
+            ids = [e["id"] for e in json.loads(contents.split("Events to translate (JSON):\n", 1)[1].split("\n\nReply", 1)[0])]
+            calls.append(ids)
+            step = steps.pop(0)
+            if isinstance(step, Exception):
+                raise step
+
             class R:
-                text = json.dumps({"events": []})
+                text = "not json" if step is None else json.dumps(
+                    {"events": [{"id": i, "text": f"T{i}"} for i in ids[:step]]})
             return R()
 
     class Client:
         models = Models()
 
-    try:
-        tr.translate_events(ev, Client(), "m", log=lambda *_: None)
-    except RuntimeError:
-        return
-    raise AssertionError("an empty reply must not pass as a translation")
+    return Client(), calls, sleeps
+
+
+def _events(n=2):
+    return [{"start": i, "end": i + 1, "source": "a"} for i in range(n)]
+
+
+def _translate(client, ev, **kw):
+    return tr.translate_events(ev, client, "m", log=lambda *_: None, **kw)
+
+
+def test_rate_limit_waits_as_told_then_asks_only_for_missing_lines(monkeypatch):
+    client, calls, sleeps = _scripted(monkeypatch, 1, RuntimeError("429 quota, retry in 20s"), 9)
+    ev = _translate(client, _events())
+    assert [e["text"] for e in ev] == ["T0", "T1"]
+    assert calls == [[0, 1], [1], [1]] and sleeps == [21]
+
+
+@pytest.mark.parametrize("error", [
+    RuntimeError("503 overloaded"), RuntimeError("502 ChatGPT stopped early"),
+    httpx.ReadTimeout("The read operation timed out"),
+])
+def test_temporary_errors_back_off_and_do_not_wait_after_the_last_try(monkeypatch, error):
+    client, calls, sleeps = _scripted(monkeypatch, error, error, error)
+    with pytest.raises(type(error)) as caught:
+        _translate(client, _events())
+    assert caught.value is error and len(calls) == 3 and sleeps == [5, 10]
+
+
+def test_bad_key_stops_at_once_with_the_original_error(monkeypatch):
+    error = RuntimeError("401 OpenAI error: invalid api key")
+    client, calls, sleeps = _scripted(monkeypatch, error)
+    with pytest.raises(RuntimeError) as caught:
+        _translate(client, _events())
+    assert caught.value is error and len(calls) == 1 and sleeps == []
+
+
+def test_bad_json_is_asked_again_without_waiting(monkeypatch):
+    client, calls, sleeps = _scripted(monkeypatch, None, 9)
+    _translate(client, _events())
+    assert len(calls) == 2 and sleeps == []
+
+
+def test_interactive_calls_never_wait_past_their_cap(monkeypatch):
+    cap = tr.INTERACTIVE_MAX_WAIT
+    # A long wait fails right away; short ones add up to at most the cap.
+    client, calls, sleeps = _scripted(monkeypatch, RuntimeError("429 retry in 20s"))
+    with pytest.raises(RuntimeError, match="429"):
+        _translate(client, _events(), max_wait=cap)
+    assert len(calls) == 1 and sleeps == []
+    client, calls, sleeps = _scripted(monkeypatch, *[RuntimeError("429 retry in 2s")] * 2)
+    with pytest.raises(RuntimeError, match="429"):
+        tr.translate_clip(_transcript([("a.", 0, 1)]), 0, 1, client, "m", log=lambda *_: None, max_wait=cap)
+    assert len(calls) == 2 and sum(sleeps) == 3 <= cap
+
+
+def test_app_calls_use_the_interactive_cap():
+    # Both places a person waits on (retranslate a line, extend a clip).
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py"), encoding="utf-8") as f:
+        assert f.read().count("max_wait=translate_mod.INTERACTIVE_MAX_WAIT") == 2
+
+
+class _BusyClient:
+    """Answers every event, or only one request at a time with refuse_parallel."""
+    def __init__(self, base_url=None, refuse_parallel=False):
+        self.lock, self.now, self.peak, self.prompts = threading.Lock(), 0, 0, []
+        self.models, self.settings = self, SimpleNamespace(base_url=base_url)
+        self.refuse_parallel = refuse_parallel
+
+    def generate_content(self, model, contents, config=None):
+        with self.lock:
+            self.now += 1
+            self.peak = max(self.peak, self.now)
+            busy = self.refuse_parallel and self.now > 1
+            self.prompts.append(contents)
+        threading.Event().wait(0.03)
+        with self.lock:
+            self.now -= 1
+        if busy:
+            raise RuntimeError("429 rate limit")
+        ids = [e["id"] for e in json.loads(contents.split("Events to translate (JSON):\n", 1)[1].split("\n\nReply", 1)[0])]
+        return SimpleNamespace(text=json.dumps({"events": [{"id": i, "text": f"T{i}"} for i in ids]}))
+
+
+def test_long_translation_runs_side_by_side_and_keeps_order():
+    client = _BusyClient()
+    ev = _translate(client, _events(1000))
+    assert [e["text"] for e in ev] == [f"T{i}" for i in range(1000)]
+    assert 1 < client.peak <= tr.PARALLEL_CALLS
+    # Every later batch is shown finished translations, so terms stay the same.
+    assert all('"translation": "T' in p for p in client.prompts[1:])
+
+
+def test_local_model_gets_one_request_at_a_time():
+    client = _BusyClient(base_url="http://localhost:11434/v1")
+    _translate(client, _events(300))
+    assert client.peak == 1
+
+
+def test_provider_that_refuses_parallel_requests_still_finishes(monkeypatch):
+    monkeypatch.setattr(tr.time, "sleep", lambda s: None)
+    ev = _translate(_BusyClient(refuse_parallel=True), _events(1000))
+    assert [e["text"] for e in ev] == [f"T{i}" for i in range(1000)]
+
+
+def test_a_lasting_failure_stops_the_queued_requests():
+    client, real = _BusyClient(), _BusyClient.generate_content
+
+    def fail_second_batch(model, contents, config=None):
+        if '"id": 60,' in contents:
+            raise RuntimeError("401 bad key")
+        return real(client, model, contents, config)
+
+    client.generate_content = fail_second_batch
+    with pytest.raises(RuntimeError, match="401"):
+        _translate(client, _events(3000))
+    assert len(client.prompts) < 20  # of 50
+
+
+def test_a_stop_ends_the_side_by_side_requests():
+    client, stop = _BusyClient(), threading.Event()
+
+    def log(message):
+        if "Translated 60/" in message:  # the first batch is in, the rest is about to start
+            stop.set()
+
+    with pytest.raises(tr.Stopped):
+        tr.translate_events(_events(3000), client, "m", log=log, stop=stop)
+    assert len(client.prompts) == 1
+
+
+if __name__ == "__main__":  # without this, `python test_translate.py` "passes" having run nothing
+    raise SystemExit(pytest.main([__file__]))

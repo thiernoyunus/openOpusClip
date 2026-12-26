@@ -69,9 +69,9 @@ interface Panel {
 
 /**
  * Panel grid per layout, as canvas fractions. Mirrors panelsForLayout() in
- * remotion/src/compositions/ReframedVideo.tsx — keep the two in step.
+ * remotion/src/compositions/ReframedVideo.tsx; the self-check compares the two.
  */
-const panelsForLayout = (layout: string | undefined): Panel[] => {
+export const panelsForLayout = (layout: string | undefined): Panel[] => {
   switch (layout) {
     case "split":
       return [
@@ -285,6 +285,22 @@ const runFfmpeg = async (args: string[]): Promise<void> => {
   await proc;
 };
 
+/** The file on disk behind one of our own /output/... URLs, or null. */
+export const localSourcePath = (sourceUrl: string, outputDir: string): string | null => {
+  const rel = sourceUrl.match(/\/output\/(.+)$/)?.[1];
+  if (!rel) return null;
+  const localPath = path.join(outputDir, decodeURIComponent(rel));
+  // /render takes sourceVideoUrl straight from the request and only rewrites
+  // URLs shaped like /videos/<id>/<file>; anything else passes through. A
+  // path with encoded ".." segments would otherwise let this read, and write
+  // a .proxy file next to, any file on disk.
+  if (!isInside(outputDir, localPath)) {
+    console.error(`[source-proxy] refusing path outside output dir: ${localPath}`);
+    return null;
+  }
+  return localPath;
+};
+
 /**
  * Returns a URL to use in place of `sourceUrl` — either a cached proxy or the
  * original, unchanged. Never throws: a proxy is an optimization, so any failure
@@ -308,17 +324,8 @@ export async function ensureSourceProxy(opts: {
     // Under a 15% linear margin the re-encode costs more than it saves.
     if (srcH <= needed.height * 1.15) return sourceUrl;
 
-    const rel = sourceUrl.match(/\/output\/(.+)$/)?.[1];
-    if (!rel) return sourceUrl;
-    const localPath = path.join(outputDir, decodeURIComponent(rel));
-    // /render takes sourceVideoUrl straight from the request and only rewrites
-    // URLs shaped like /videos/<id>/<file>; anything else passes through. A
-    // path with encoded ".." segments would otherwise let this read, and write
-    // a .proxy file next to, any file on disk.
-    if (!isInside(outputDir, localPath)) {
-      console.error(`[source-proxy] refusing path outside output dir: ${localPath}`);
-      return sourceUrl;
-    }
+    const localPath = localSourcePath(sourceUrl, outputDir);
+    if (!localPath) return sourceUrl;
     if (!fs.existsSync(localPath)) return sourceUrl;
 
     const w = even(needed.width);
@@ -355,29 +362,15 @@ export async function ensureSourceProxy(opts: {
         "copy",
       ];
       try {
-        try {
-          if (os.platform() !== "darwin") throw new Error("no videotoolbox");
-          await runFfmpeg([
-            ...common,
-            "-c:v",
-            "h264_videotoolbox",
-            "-b:v",
-            "12M",
-            tmpPath,
-          ]);
-        } catch {
-          // No hardware encoder (or it refused this input) — software is
-          // slower but always present in the bundled ffmpeg.
-          await runFfmpeg([
-            ...common,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "20",
-            tmpPath,
-          ]);
+        const encode = (...video: string[]) => runFfmpeg([...common, ...video, tmpPath]);
+        // Slower than the Mac's hardware encoder, but always present in the
+        // bundled ffmpeg and never refuses an input.
+        const encodeInSoftware = () =>
+          encode("-c:v", "libx264", "-preset", "veryfast", "-crf", "20");
+        if (os.platform() === "darwin") {
+          await encode("-c:v", "h264_videotoolbox", "-b:v", "12M").catch(encodeInSoftware);
+        } else {
+          await encodeInSoftware();
         }
         fs.renameSync(tmpPath, proxyPath);
       } finally {

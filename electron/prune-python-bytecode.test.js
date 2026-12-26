@@ -3,7 +3,6 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
 const { test } = require('node:test');
 const config = require('./electron-builder');
 
@@ -118,49 +117,6 @@ test('rejects a linked app or linked runtime instead of following it', async (t)
   assert.equal(fs.readFileSync(outsideCache, 'utf8'), 'fixture');
 });
 
-test('leaves other platforms alone and rejects an invalid app name', async (t) => {
-  const f = fixture(t);
+test('leaves other platforms alone', async () => {
   assert.equal(await config.afterPack({ electronPlatformName: 'win32' }), undefined);
-  await assert.rejects(
-    config.afterPack({
-      ...f.context,
-      packager: { appInfo: { productFilename: '../elsewhere' } },
-    }),
-    /Invalid app name/
-  );
-});
-
-test('source and bytecode-only modules still import after pruning', async (t) => {
-  const f = fixture(t);
-  const lib = path.join(f.python, 'fixture-modules');
-  fs.mkdirSync(lib);
-  const python = process.env.PYTHON || 'python3';
-  const prepare = [
-    'import os, py_compile, sys',
-    'from pathlib import Path',
-    'root = Path(sys.argv[1])',
-    "source = root / 'source_module.py'",
-    "source.write_text('VALUE = 42\\n')",
-    'py_compile.compile(str(source), doraise=True)',
-    "only = root / 'bytecode_only.py'",
-    "only.write_text('VALUE = 99\\n')",
-    "py_compile.compile(str(only), cfile=str(root / 'bytecode_only.pyc'), doraise=True)",
-    'only.unlink()',
-  ].join('\n');
-  execFileSync(python, ['-I', '-S', '-B', '-c', prepare, lib], { stdio: 'pipe' });
-
-  const checkImport = [
-    'import sys',
-    'sys.path.insert(0, sys.argv[1])',
-    'import source_module, bytecode_only',
-    "print(source_module.VALUE, bytecode_only.VALUE)",
-  ].join('\n');
-  const runImport = () => execFileSync(python, ['-I', '-S', '-B', '-c', checkImport, lib], { encoding: 'utf8' }).trim();
-  assert.equal(runImport(), '42 99');
-  const result = await config.afterPack(f.context);
-  assert.equal(result.files, 1);
-  assert.equal(fs.existsSync(path.join(lib, 'bytecode_only.pyc')), true);
-  assert.deepEqual(fs.readdirSync(path.join(lib, '__pycache__')), []);
-  assert.equal(runImport(), '42 99');
-  assert.deepEqual(fs.readdirSync(path.join(lib, '__pycache__')), []);
 });

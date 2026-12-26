@@ -26,7 +26,25 @@ on:
       - 'v*'
 
 jobs:
+  # The shell's own tests take seconds and are written for Mac and Linux, so
+  # they run here and stop the long Windows build from starting when they fail.
+  shell-tests:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+        working-directory: electron
+      - run: npm test
+        working-directory: electron
+
   build:
+    needs: shell-tests
     # Tag builds publish the installer, blockmap, and updater metadata to the
     # GitHub release. The default token is read-only without this permission.
     permissions:
@@ -66,21 +84,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: |
-            dashboard/package-lock.json
-            render-service/package-lock.json
-            remotion/package-lock.json
-            electron/package-lock.json
-
-      - name: Cache pinned downloads
-        # Python, ffmpeg and Node are pinned by version AND checksum, so the
-        # key can be the versions themselves - a changed pin misses the cache
-        # and re-downloads, which is exactly what should happen.
-        uses: actions/cache@v4
-        with:
-          path: .desktop-build-cache
-          key: desktop-stage-downloads-${{ hashFiles('scripts/desktop/build-stage.ps1') }}
+          # No npm or download caches here, on purpose. GitHub only lets a run
+          # read caches saved by its own branch/tag or by main, and releases
+          # build on a new tag every time, so nothing ever hit. Saving them
+          # still cost up to a minute per run.
 
       - name: Check helper self-tests
         run: pwsh -File scripts/desktop/test-build-stage-helpers.ps1
@@ -101,12 +108,18 @@ jobs:
 
       - name: Check desktop shell self-tests
         working-directory: electron
-        run: npm run test:telemetry
+        run: node telemetry.selfcheck.js
 
       - name: Package the installer
         working-directory: electron
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 7-Zip level. electron-builder defaults to 9, which spent about six
+          # minutes squeezing this payload; level 3 takes about a third of that
+          # for an installer roughly 11% bigger. Keep it the same from release
+          # to release: changing it makes the next in-app update download the
+          # whole installer instead of only the changed parts.
+          ELECTRON_BUILDER_COMPRESSION_LEVEL: '3'
         run: |
           $publish = if ('${{ inputs.publish }}' -eq 'true' -or '${{ github.ref_type }}' -eq 'tag') { 'always' } else { 'never' }
           Write-Host "publish mode: $publish"
@@ -148,6 +161,8 @@ jobs:
             electron/dist/latest.yml
           if-no-files-found: error
           retention-days: 14
+          # The installer is already compressed; zipping it again saves nothing.
+          compression-level: 0
 
       - name: Finalize detailed release notes
         if: startsWith(github.ref, 'refs/tags/v')

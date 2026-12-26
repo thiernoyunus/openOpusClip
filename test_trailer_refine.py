@@ -1,14 +1,23 @@
 """Self-checks for trailer moment refinement (script-first DOAC trailers).
 
-Run: .venv/bin/python test_trailer_refine.py
+Run: .venv/bin/python -m pytest test_trailer_refine.py
 Covers the guards that keep trailers watchable — no sub-second cuts, no words
 sliced mid-utterance, padding only into silence.
 """
+import json
+import os
+import subprocess
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import cv2
+
+import main
+from ffmpeg_utils import concat_command, write_concat_list
 from main import (
     _refine_trailer_moments,
     _build_sentence_transcript,
     _verbatim_align_moments,
-    _deterministic_best_trailer,
 )
 
 
@@ -60,19 +69,19 @@ def test_final_gets_lower_floor_than_nonfinal():
     # Same clause NOT last (add a trailing beat) -> the 1.4s one is now dropped.
     m2 = m + [{'start': 0.0, 'end': 2.6, 'accent_word': 'simple', 'emotion': 'payoff'}]
     out2 = _refine_trailer_moments(m2, words, duration=7.0)
-    starts2 = [round(o['start'], 1) for o in out2]
-    assert 5.0 not in starts2 and 4.9 not in starts2  # the mid 1.4s beat dropped
+    assert len(out2) == 1  # the mid 1.4s beat dropped, the repeated beat merged
 
 
 def test_pad_never_eats_adjacent_word():
     words = words_from([
-        ("one", 1.0, 1.4), ("two", 1.42, 1.9),   # back-to-back, no gap
+        ("one", 1.0, 1.4), ("two", 1.42, 2.45),  # 0.05s before the cut
         ("three", 2.5, 3.0), ("four", 3.02, 3.6), ("five", 3.62, 4.6),
+        ("six", 4.65, 5.0),
     ])
     m = [{'start': 2.5, 'end': 4.6, 'accent_word': 'five', 'emotion': 'neutral'}]
     out = _refine_trailer_moments(m, words, duration=10.0)
-    # left pad must not cross into "two" (ends 1.9) -> start >= 1.9
-    assert out[0]['start'] >= 1.9
+    # The pad is longer than either gap, so it stops at the neighbouring word.
+    assert (out[0]['start'], out[0]['end']) == (2.45, 4.65)
 
 
 def test_sentence_grouping_splits_on_punct_and_pause():
@@ -123,10 +132,6 @@ def test_verbatim_leaves_good_moment_untouched():
     assert out[0]['start'] == 0.0 and out[0]['end'] == 1.5  # verbatim -> unchanged
 
 
-def _cand(script, last_text):
-    return {'script': script, 'moments_ordered': [{'text': last_text}]}
-
-
 def test_sentence_grouping_skips_words_with_missing_timestamps():
     # Bad ASR output can yield words with start/end=None; must not crash and
     # must not corrupt sentence boundaries around the gap.
@@ -141,20 +146,59 @@ def test_sentence_grouping_skips_words_with_missing_timestamps():
     assert sents[0]['text'] == 'This is one.'
 
 
-def test_deterministic_pick_prefers_clean_and_cliffhanger():
-    # cand0: filler-heavy + resolved ending; cand1: clean + open-question ending.
-    cand0 = _cand("Okay yeah exactly uh the money doubles. Sunken cost fallacy.",
-                  "Sunken cost fallacy.")
-    cand1 = _cand("They plotted to turn us against each other. So where do you even start",
-                  "So where do you even start")
-    assert _deterministic_best_trailer([cand0, cand1]) == 1
-    # order-independent
-    assert _deterministic_best_trailer([cand1, cand0]) == 0
+def test_short_moment_grows_to_a_sentence_end():
+    words = words_from([
+        ("I", 0.0, 0.2), ("lost", 0.25, 0.6), ("it.", 0.65, 1.2),
+        ("Really.", 1.3, 1.7),  # a sentence end, but still under the 2s floor
+        ("Then", 1.8, 2.0), ("they", 2.05, 2.3), ("called", 2.35, 2.8), ("me.", 2.85, 3.2),
+        ("What", 5.0, 5.3), ("now?", 5.4, 7.2),
+    ])
+    out = _refine_trailer_moments(
+        [{'start': 0.0, 'end': 1.2}, {'start': 5.0, 'end': 7.2}], words, duration=8.0)
+    assert len(out) == 2
+    assert 3.2 <= out[0]['end'] <= 3.35  # "...called me.", not "...Then they"
 
 
-if __name__ == '__main__':
-    for name, fn in sorted(globals().items()):
-        if name.startswith('test_') and callable(fn):
-            fn()
-            print(f"ok  {name}")
-    print("all trailer-refine self-checks passed")
+def test_sentences_split_at_arabic_and_cjk_marks():
+    for mark in ('؟', '۔', '。', '？', '！'):
+        words = words_from([(f"one{mark}", 0.0, 0.5), ("two", 0.6, 1.0)])
+        sents = _build_sentence_transcript({'segments': [{'words': words}]})
+        assert len(sents) == 2, mark
+
+
+def test_unusable_trailer_reply_is_asked_again_and_the_cost_kept():
+    words = [{'word': f"word{i}.", 'start': i * 3.0, 'end': i * 3.0 + 2.8} for i in range(6)]
+    # The last end is past the 18s video: cut off there instead of failing.
+    moments = [{'start': i * 3.0, 'end': i * 3.0 + 2.8 + i * 0.3, 'text': f"word{i}."} for i in range(6)]
+    replies = iter(['{"moments_ordered": [', '{"moments_ordered": []}',
+                    json.dumps({'script': 's', 'moments_ordered': moments})])
+
+    class FakeModels:
+        def generate_content(self, **_kwargs):
+            return SimpleNamespace(text=next(replies), usage_metadata=SimpleNamespace(
+                prompt_token_count=10, candidates_token_count=5, thoughts_token_count=0))
+
+    ai = SimpleNamespace(provider='gemini', model=main.DEFAULT_GEMINI_MODEL, label='Gemini')
+    with patch.object(main, '_open_ai', return_value=(ai, SimpleNamespace(models=FakeModels()))):
+        out = main.get_trailer_moments({'segments': [{'words': words}]}, 18.0)
+    assert len(out['moments_ordered']) == 6
+    assert out['moments_ordered'][-1]['end'] <= 18.0
+    assert out['cost_analysis']['input_tokens'] == 10
+    assert out['cost_analysis']['attempts_used'] == 3
+
+
+def test_odd_sized_segments_join_in_a_folder_with_an_apostrophe(tmp_path):
+    folder = tmp_path / "O'Brien é"
+    folder.mkdir()
+    source = str(folder / "in.mkv")
+    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=s=321x181:d=2:r=10',
+                    '-c:v', 'ffv1', '-pix_fmt', 'yuv444p', source], check=True)
+    parts = [str(folder / f"seg_{k}.mp4") for k in range(2)]
+    for k, part in enumerate(parts):
+        subprocess.run(main._cut_command(source, k, k + 1, part), check=True, capture_output=True)
+    listing, joined = str(folder / "list.txt"), str(folder / "out.mp4")
+    write_concat_list(listing, parts)
+    subprocess.run(concat_command(listing, joined), check=True, capture_output=True)
+    cap = cv2.VideoCapture(joined)
+    assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == 20
+    assert os.path.getsize(joined) > 0
