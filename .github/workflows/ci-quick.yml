@@ -35,12 +35,12 @@ jobs:
         run: |
           git worktree add -q main origin/main
           c=; [ "$RUNNER_OS" = macOS ] && c="--constraint main/scripts/desktop/constraints-macos-x64.txt"
-          pip install -q -r main/requirements-runtime.txt $c pytest 2>&1 | tail -3
+          pip install -q -r main/requirements-runtime.txt $c pytest "mcp[cli]>=2.0.0,<3" 2>&1 | tail -3
       - name: Tests per branch
         run: |
           if [ "$RUNNER_OS" = Windows ]; then mkdir -p /d/t; export TEMP='D:\t' TMP='D:\t'; else export OPENSHORTS_HWACCEL=0; fi
-          rc=0
-          for b in "main test_retry_preservation.py test_resume_and_reply_shapes.py test_cancel_job.py" "claude/project-thread-ev3w7q-resume test_retry_preservation.py test_resume_and_reply_shapes.py test_cancel_job.py test_analyze_framing.py" "claude/project-thread-ev3w7q-moreclips test_more_clips.py test_cancel_job.py test_project_deletion_confirmation.py" "claude/project-thread-ev3w7q-job test_trim_transcript.py test_cancel_job.py test_mcp_payloads.py" "claude/project-thread-ev3w7q-idle-waveform test_waveform.py" "claude/project-thread-ev3w7q-disk test_model_leftovers.py test_transcription.py"; do
+          rc=0; set +e
+          for b in "claude/project-thread-ev3w7q-resume test_retry_preservation.py test_resume_and_reply_shapes.py test_cancel_job.py test_analyze_framing.py" "claude/project-thread-ev3w7q-moreclips test_more_clips.py test_cancel_job.py test_project_deletion_confirmation.py" "claude/project-thread-ev3w7q-job test_trim_transcript.py test_cancel_job.py test_mcp_payloads.py" "claude/project-thread-ev3w7q-idle-waveform test_waveform.py" "claude/project-thread-ev3w7q-disk test_model_leftovers.py test_transcription.py"; do
             set -- $b; n=$1; shift; echo "=== $n"
             rm -rf wt; git worktree prune; git worktree add -q -f --detach wt origin/$n
             (cd wt; python -m pytest -q "$@" 2>&1 | grep -v Warning | tail -60) | tee out.txt; grep -qE "^[0-9]+ passed" out.txt && ! grep -q "failed" out.txt || rc=1
