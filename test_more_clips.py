@@ -45,8 +45,14 @@ def project(tmp_path, monkeypatch):
 
 def run(script):
     real = subprocess.Popen
-    with patch.object(app.subprocess, "Popen", lambda cmd, **kw: real(
-            [sys.executable, "-u", "-c", FAKE + script, cmd[cmd.index("-o") + 1]], **kw)):
+
+    def popen(cmd, *args, **kw):
+        # Only main.py is faked: stopping a run on Windows starts taskkill, for real.
+        if "-o" in cmd:
+            cmd = [sys.executable, "-u", "-c", FAKE + script, cmd[cmd.index("-o") + 1]]
+        return real(cmd, *args, **kw)
+
+    with patch.object(app.subprocess, "Popen", popen):
         app._more_clips_worker("job", app.llm.LLMSettings())
     return app.jobs["job"]["logs"][-1]
 
