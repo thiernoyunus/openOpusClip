@@ -566,46 +566,46 @@ const FontLoader: React.FC = () => {
   return <style>{captionFontFaces}</style>;
 };
 
-type Block = ReturnType<typeof groupCaptionsIntoBlocks>[number];
-
-// A grouped block can straddle a clip boundary (a manual split or trailer cut
-// mid-phrase), and its words may then carry DIFFERENT per-clip placements.
-// Split each block into runs of same-placement words so every run renders in
-// its own clip's position instead of all using the first word's.
-const splitByPlacement = (block: Block): Block[] => {
-  const out: Block[] = [];
-  let run: Block["words"] = [];
-  const flush = () => {
-    if (run.length) out.push({ words: run, startMs: run[0].startMs, endMs: run[run.length - 1].endMs, text: run.map((w) => w.text).join(" ") });
-  };
-  let key: string | null = null;
-  for (const w of block.words) {
-    const k = JSON.stringify(w.placement ?? null);
-    if (run.length && k !== key) { flush(); run = []; }
-    run.push(w);
-    key = k;
-  }
-  flush();
-  return out;
-};
-
-/** Every caption block with its place on the timeline, in output frames. */
-const placeBlocks = (
-  captions: SubtitleConfig["captions"],
-  style: SubtitleStyle,
-  fps: number
-) => {
-  const template = getCaptionTemplate(resolveTemplateId(style));
+export const Subtitles: React.FC<SubtitlesProps> = ({ config }) => {
+  const { fps } = useVideoConfig();
+  const isNear = useNearPlayhead();
+  const template = getCaptionTemplate(resolveTemplateId(config.style));
   // A user "Display words" override wins over the template grouping; bump
   // maxChars alongside it so the word count actually drives the block size.
-  const grouping = style.maxWords
+  const grouping = config.style.maxWords
     ? {
         ...template.grouping,
-        maxWords: style.maxWords,
-        maxChars: style.maxWords * 14,
+        maxWords: config.style.maxWords,
+        maxChars: config.style.maxWords * 14,
       }
     : template.grouping;
-  const blocks = groupCaptionsIntoBlocks(captions, grouping).flatMap(splitByPlacement);
+  // A grouped block can straddle a clip boundary (a manual split or trailer cut
+  // mid-phrase), and its words may then carry DIFFERENT per-clip placements.
+  // Split each block into runs of same-placement words so every run renders in
+  // its own clip's position instead of all using the first word's.
+  type Block = ReturnType<typeof groupCaptionsIntoBlocks>[number];
+  const splitByPlacement = (block: Block): Block[] => {
+    const out: Block[] = [];
+    let run: Block["words"] = [];
+    const flush = () => {
+      if (run.length) out.push({ words: run, startMs: run[0].startMs, endMs: run[run.length - 1].endMs, text: run.map((w) => w.text).join(" ") });
+    };
+    let key: string | null = null;
+    for (const w of block.words) {
+      const k = JSON.stringify(w.placement ?? null);
+      if (run.length && k !== key) { flush(); run = []; }
+      run.push(w);
+      key = k;
+    }
+    flush();
+    return out;
+  };
+  // Goes through every word: once per edit, not once per frame. Everything it
+  // uses comes from these two.
+  const blocks = useMemo(
+    () => groupCaptionsIntoBlocks(config.captions, grouping).flatMap(splitByPlacement),
+    [config.captions, config.style]
+  );
   // A phrase emoji (emojiSpan) stays up for every block its phrase touches.
   // Each block remounts, so remember when the phrase's current run started:
   // blocks after the first continue the emoji's motion instead of replaying
@@ -620,37 +620,23 @@ const placeBlocks = (
     spanStarts.push(here);
   });
 
-  return blocks.map((block, i) => {
-    const nextStartMs = blocks[i + 1]?.startMs ?? Infinity;
-    const effectiveEndMs = Math.min(nextStartMs, block.endMs + TAIL_MS);
-    return {
-      key: i,
-      block,
-      spanStarts: spanStarts[i],
-      startFrame: Math.round((block.startMs / 1000) * fps),
-      durationFrames: Math.max(
-        1,
-        Math.round(((effectiveEndMs - block.startMs) / 1000) * fps)
-      ),
-    };
-  });
-};
-
-export const Subtitles: React.FC<SubtitlesProps> = ({ config }) => {
-  const { fps } = useVideoConfig();
-  const { captions, style } = config;
-  // Grouping walks every word; memoize so it doesn't re-run every frame.
-  const placed = useMemo(() => placeBlocks(captions, style, fps), [captions, style, fps]);
-  const isNear = useNearPlayhead();
-
   return (
     <AbsoluteFill>
       <FontLoader />
-      {placed
-        .filter((p) => isNear(p.startFrame, p.durationFrames))
-        .map(({ key, block, spanStarts, startFrame, durationFrames }) => (
+      {blocks.map((block, i) => {
+        const startFrame = Math.round((block.startMs / 1000) * fps);
+        const nextStartMs = blocks[i + 1]?.startMs ?? Infinity;
+        const effectiveEndMs = Math.min(nextStartMs, block.endMs + TAIL_MS);
+        const durationFrames = Math.max(
+          1,
+          Math.round(((effectiveEndMs - block.startMs) / 1000) * fps)
+        );
+
+        if (!isNear(startFrame, durationFrames)) return null;
+
+        return (
           <Sequence
-            key={key}
+            key={i}
             from={startFrame}
             durationInFrames={durationFrames}
             layout="none"
@@ -659,10 +645,11 @@ export const Subtitles: React.FC<SubtitlesProps> = ({ config }) => {
               block={block}
               config={config}
               durationFrames={durationFrames}
-              spanStarts={spanStarts}
+              spanStarts={spanStarts[i]}
             />
           </Sequence>
-        ))}
+        );
+      })}
     </AbsoluteFill>
   );
 };

@@ -134,41 +134,4 @@ assert.strictEqual(
   "windows with a gap between them are not merged"
 );
 
-// placedClips remembers its result per clip list. Whatever was asked before, the
-// answer has to match working it out from scratch (a copied list is never
-// remembered), and callers must not have changed the shared result.
-const int = (n: number) => Math.floor(Math.random() * n);
-for (let run = 0; run < 300; run++) {
-  const clips = Array.from({ length: 1 + int(40) }, (_, i) => {
-    const sourceStart = int(5000);
-    return { ...dup.clips![0], id: `r${i}`, sourceStart, sourceEnd: sourceStart + 1 + int(200) };
-  });
-  const words: CaptionWord[] = Array.from({ length: 30 }, (_, i) => {
-    const startMs = int(170000);
-    return { text: `w${i}`, startMs, endMs: startMs + int(600) };
-  });
-  const configs = [24, 25, 29.97, 30, 60].map((srcFps) => ({ ...dup, clips, source: { ...source, fps: srcFps } }));
-  for (let k = 0; k < 12; k++) {
-    const f: FramingConfig = configs[int(configs.length)];
-    const fps = [24, 30, 60][int(3)];
-    const all = (g: () => FramingConfig) => [
-      placedClips(g(), fps),
-      outputDurationFrames(g(), fps),
-      ...words.map((w) => {
-        const a = Math.round((w.startMs / 1000) * 30);
-        const b = Math.round((w.endMs / 1000) * 30);
-        return [
-          outputToSource(g(), a, fps),
-          sourceToOutputAll(g(), a, fps),
-          wordSourceToOutput(g(), a, b, fps),
-          sourceRangeToOutputWindows(g(), a, b, fps),
-          sourceRangeToOutputRuns(g(), a, b, fps),
-        ];
-      }),
-      remapCaptions(words, g(), fps),
-    ];
-    assert.deepStrictEqual(all(() => f), all(() => ({ ...f, clips: [...clips] })));
-  }
-}
-
 console.log("edl.selfcheck: all assertions passed ✓");

@@ -1,7 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { Scissors, Smile, Wand2, X, Plus, Loader2, Pencil, EyeOff, Eye, RotateCcw, ChevronDown, ChevronUp } from 'lucide-react';
 import { EDITOR_FPS } from './EditorCanvas';
-import { wordSourceToOutput, sourceToOutputAll } from '@remotion-src/lib/edl';
+import { wordSourceToOutput, sourceToOutputAll } from './wordLookup';
 import { detectFillerCuts, detectPauseCuts, visibleTranscriptPauses, findFillers, summarizeFillers, SURE_FILLERS } from './speechCleanup';
 
 const PAUSE_MIN_OPTIONS = [200, 300, 500, 1000];
