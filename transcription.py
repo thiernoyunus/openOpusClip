@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 import json
 import re
@@ -10,6 +11,7 @@ import socket as _socket
 import subprocess
 import sys
 import uuid
+import zlib
 from functools import lru_cache
 
 
@@ -1461,7 +1463,16 @@ def _finish_word_times(video_path, result, exact_times):
         rough, audio = None, None
     gaps = _recover_silence_gaps(video_path, result, audio)
     if rough:
-        result["rough_times"] = {**rough, "gaps": gaps}
+        result["rough_times"] = _pack({**rough, "gaps": gaps})
+
+
+def _pack(facts):
+    """As short text, so it adds a few percent to a project file, not a third."""
+    return base64.b64encode(zlib.compress(json.dumps(facts).encode(), 9)).decode()
+
+
+def _unpack(text):
+    return json.loads(zlib.decompress(base64.b64decode(text)))
 
 
 # (video path, 16 kHz samples) of the recording just transcribed, until its
@@ -1489,15 +1500,17 @@ def refine_word_times(video_path, transcript, ranges):
     Best-effort: on failure words keep the transcriber's times."""
     global _rough_audio
     kept, _rough_audio = _rough_audio, None
-    rough = transcript.get("rough_times")
     words = _timed_words(transcript)
-    if not rough or not ranges or len(rough["times"]) != 2 * len(words):
+    if not transcript.get("rough_times") or not ranges:
         return
     import numpy as np
     import word_align
 
     try:
+        rough = _unpack(transcript["rough_times"])
         times = rough["times"]
+        if len(times) != 2 * len(words):
+            return
         raw = [{"word": w.get("word", ""), "start": s, "end": e}
                for w, s, e in zip(words, times[::2], times[1::2])]
         groups = []  # neighbouring windows go together, so audio is read once
@@ -1536,35 +1549,54 @@ def refine_word_times(video_path, transcript, ranges):
         word_align.unload()  # 380 MB: what follows is video work
 
 
+# The AI is asked to start a clip 0.2-0.4 s before a word and end it 0.2-0.4 s
+# after one; this is that range with some slack.
+LEAD_S = (0.05, 0.55)
+SENTENCE_END = (".", "?", "!", "\u2026")
+
+
 def refine_ranges(video_path, transcript, ranges):
-    """refine_word_times(), then the ranges moved along with their words: a
-    time on a word's edge stays on that edge, a time in a pause stays in that
-    pause. Ranges come back unchanged when the transcript was already exact."""
+    """refine_word_times(), then the ranges moved so they are what the same
+    choice would have been with exact times from the start. A time keeps its
+    distance to the word it was chosen for; one near no word stays in its place
+    between its neighbours. Ranges come back unchanged when the transcript was
+    already exact."""
     if not transcript.get("rough_times"):
         return ranges
     import numpy as np
 
-    def edges():
-        flat = [x for w in _timed_words(transcript) for x in (w["start"], w["end"])]
-        return np.maximum.accumulate([0.0, *flat])
-
-    before = edges()
+    words = _timed_words(transcript)
+    before = [(w["start"], w["end"]) for w in words]
     refine_word_times(video_path, transcript, ranges)
-    after = edges()
+    after = [(w["start"], w["end"]) for w in words]
+    ends_sentence = [str(w.get("word", "")).rstrip(" \"'\u201d\u2019)").endswith(SENTENCE_END) for w in words]
 
-    def follow(t, before, after):
-        near = before[np.argmin(np.abs(before - t))]
-        if abs(near - t) < 0.006:  # the AI is shown times rounded to 0.01 s
-            t = near
-        return float(np.interp(t, before, after))
+    def follow(t, side):
+        sign = -1 if side else 1  # a start comes before its word, an end after it
+        best = None
+        for i, times in enumerate(before):
+            # The AI is shown times rounded to 0.01 s.
+            lead = round(sign * (round(times[side], 2) - round(t, 2)), 2)
+            if lead and not LEAD_S[0] <= lead <= LEAD_S[1]:
+                continue
+            boundary = i == len(words) - 1 or ends_sentence[i] if side else i == 0 or ends_sentence[i - 1]
+            # Clips are chosen as whole sentences, then on a word, then with an
+            # even lead such as 0.3. Where words touch, a start takes the later.
+            rank = (not boundary, lead != 0, round(lead * 100) % 10 != 0, abs(lead - 0.3), -sign * i)
+            if best is None or rank < best[0]:
+                best = (rank, i)
+        if best:
+            i = best[1]
+            return t + round(after[i][side], 2) - round(before[i][side], 2)
+        old, new = (np.maximum.accumulate([0.0, *(x for w in times for x in w)]) for times in (before, after))
+        if t > old[-1]:  # past the last word nothing moves
+            return t
+        # Read backwards, an end follows the earlier of two words that touch.
+        return -np.interp(-t, -old[::-1], -new[::-1]) if side else np.interp(t, old, new)
 
     moved = []
     for start, end in ranges:
-        # Where two words touch, a start follows the later word and (read
-        # backwards) an end the earlier one.
-        # Past the last word nothing moves.
-        s = round(start if start > before[-1] else follow(start, before, after), 3)
-        e = round(end if end > before[-1] else -follow(-end, -before[::-1], -after[::-1]), 3)
+        s, e = max(0.0, round(float(follow(start, 0)), 3)), round(float(follow(end, 1)), 3)
         moved.append((s, e) if e > s else (start, end))
     return moved
 

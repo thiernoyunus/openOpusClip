@@ -105,7 +105,26 @@ def test_clip_edges_stay_on_their_words_and_in_their_pauses(video, monkeypatch):
     clips = [{"start": 2.0, "end": 5.0}, {"start": 1.0, "end": 2.0},
              {"start": 3.504, "end": 9.0}, {"start": None, "end": 5}]
     main.refine_chosen_clips(video, t, clips)
-    assert [(c["start"], c["end"]) for c in clips] == [(2.2, 5.0), (1.1, 1.8), (3.606, 9.0), (None, 5)]
+    assert [(c["start"], c["end"]) for c in clips] == [(2.2, 5.0), (1.1, 1.8), (3.804, 9.0), (None, 5)]
+
+
+def test_whole_sentences_are_cut_where_exact_times_would_have_cut_them(monkeypatch):
+    rng = np.random.default_rng(1)
+    rough = [{"word": "a." if i % 7 == 6 else "a", "start": round(i * 0.3, 2), "end": round(i * 0.3 + 0.3, 2)}
+             for i in range(700)]
+    exact = [{**w, "start": round(w["start"] + rng.uniform(0, 0.14), 3),
+              "end": round(w["end"] - rng.uniform(0, 0.14), 3)} for w in rough]
+
+    def refine(_video, transcript, _ranges):
+        for w, x in zip(transcript["segments"][0]["words"], exact):
+            w.update(x)
+    monkeypatch.setattr(tr, "refine_word_times", refine)
+    for lead in (0, 0.2, 0.25, 0.3, 0.37, 0.4):
+        def chosen(words):
+            return [(round(round(words[i]["start"], 2) - lead, 3), round(round(words[i + 69]["end"], 2) + lead, 3))
+                    for i in range(7, 630, 7)]
+        t = {"segments": [{"words": copy.deepcopy(rough)}], "rough_times": True}
+        assert tr.refine_ranges("", t, chosen(rough)) == chosen(exact)
 
 
 def test_copy_carries_only_the_new_ranges(video):

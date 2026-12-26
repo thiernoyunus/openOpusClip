@@ -2365,10 +2365,14 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
         if json_files:
             with open(json_files[0]) as f:
                 refined = json.load(f).get("transcript") or {}
-            # Only the clips' own words have exact times so far.
-            [(start_sec, end_sec)] = transcription.refine_ranges(original_path, refined, [(start_sec, end_sec)])
+        # Only the clips' own words have exact times so far: work out the added
+        # ones for the captions while the video below is being cut.
+        refining = threading.Thread(target=transcription.refine_word_times, daemon=True,
+                                    args=(original_path, refined, [(start_sec, end_sec)]))
+        refining.start()
         translation = _clip_translation(output_dir, clip_index)
         if translation and ai is not None:
+            refining.join()
             try:
                 cues = translate_mod.translate_clip(
                     refined, start_sec, end_sec, llm.make_client(ai), ai.model,
@@ -2438,6 +2442,7 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
         json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
         origin, src_fps = _clip_caption_origin(output_dir, clip_index)
         words = []
+        refining.join()
         if json_files:
             with open(json_files[0]) as f:
                 data = json.load(f)
