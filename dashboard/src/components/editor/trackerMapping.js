@@ -4,147 +4,123 @@ import {
     cropForFace,
     centerCrop,
     panelsForLayout,
-} from '@remotion-src/compositions/ReframedVideo';
-
-/** Output canvas dimensions for a clip (defaults to 9:16 for older clips). */
-function canvasDims(framing) {
-    return { w: framing.outputWidth ?? 1080, h: framing.outputHeight ?? 1920 };
-}
+} from '@remotion-src/lib/reframe';
 
 /**
- * Geometry shared by the Tracker overlay: maps points between canvas space
- * (0..1 over the output composition) and source space (0..1 over the 16:9
- * original), through whatever layout the active clip uses. The `clip` argument
- * is a TimelineClip (or anything carrying layout/manualCrop/cameraKeyframes/
- * trackedFaceIds) — the active clip is resolved from the output playhead with
+ * Geometry shared by the Tracker and crop overlays: maps points between canvas
+ * space (0..1 over the output composition) and source space (0..1 over the
+ * original video), through whatever the active clip shows. The `clip` argument
+ * is the active TimelineClip, resolved from the output playhead with
  * clipAtOutputFrame (edl.ts), so duplication/reorder stay unambiguous.
- *
- * Every crop the composition renders is constructed with the exact pixel
- * aspect of its panel (cropForFace/centerCrop/cameraman keyframes/manual
- * crops are all aspect-locked), so the mapping is linear — no cover-scale
- * letterboxing to account for.
  */
 
-/** Normalized panel rects + their pixel aspect for a layout. */
-function panelGeometry(layout, framing) {
-    const { w, h } = canvasDims(framing);
-    return panelsForLayout(layout, 1, 1).map((p) => ({
-        ...p,
-        aspectPx: (p.width * w) / (p.height * h),
-    }));
-}
+const FULL = { x: 0, y: 0, w: 1, h: 1 };
+const FULL_CANVAS = { left: 0, top: 0, width: 1, height: 1 };
 
-/** Source frame bounds of a clip (v3) or segment (v2) — the zoom-lock window. */
-function faceRange(segment) {
-    const from = segment.sourceStart ?? segment.startFrame;
-    const to = segment.sourceEnd ?? segment.endFrame;
-    return typeof from === 'number' && typeof to === 'number' ? { from, to } : undefined;
-}
+const outAspect = (framing) => framing.outputWidth / framing.outputHeight;
+/** Pixel aspect of a normalized canvas rect. */
+const rectAspect = (framing, r) => (r.width / r.height) * outAspect(framing);
 
-function cropForPanel(framing, segment, panelIdx, panel, srcFrame) {
+/** Crop following a panel's tracked face, or a center crop when there is none. */
+function trackedCrop(framing, clip, panelIdx, aspect, srcFrame) {
     const { width: srcW, height: srcH } = framing.source;
-    const trackId = segment.trackedFaceIds?.[panelIdx];
+    const trackId = clip.trackedFaceIds?.[panelIdx];
     const track = framing.faceTracks.find((t) => t.id === trackId);
-    // Same window the renderer uses, or the editor preview would show a
-    // different zoom than the export.
-    const face = smoothedFaceRect(track, srcFrame, faceRange(segment));
-    return face
-        ? cropForFace(face, panel.aspectPx, srcW, srcH)
-        : centerCrop(panel.aspectPx, srcW, srcH);
+    // Same window the renderer uses, or the zoom here would differ from the export.
+    const face = smoothedFaceRect(track, srcFrame, { from: clip.sourceStart, to: clip.sourceEnd });
+    return face ? cropForFace(face, aspect, srcW, srcH) : centerCrop(aspect, srcW, srcH);
 }
 
-function fillCrop(framing, segment, srcFrame) {
+/** The camera crop of a full-canvas clip without a manual crop. */
+export function fillCrop(framing, clip, srcFrame) {
     return (
-        segment.manualCrop ||
-        interpolateCrop(segment.cameraKeyframes, srcFrame) ||
-        centerCrop(canvasDims(framing).w / canvasDims(framing).h, framing.source.width, framing.source.height)
+        interpolateCrop(clip.cameraKeyframes, srcFrame) ||
+        centerCrop(outAspect(framing), framing.source.width, framing.source.height)
     );
 }
 
-/** Vertical extent of the sharp foreground in a fit layout (canvas units). */
-function fitForeground(framing) {
-    const { width: srcW, height: srcH } = framing.source;
-    const { w, h } = canvasDims(framing);
-    const fgH = (w * (srcH / srcW)) / h;
-    return { top: (1 - fgH) / 2, height: fgH };
+/** The part of `crop` left showing once it is scaled to cover a rect of `aspect`. */
+function coverCrop(framing, crop, aspect) {
+    const cropAspect = (crop.w * framing.source.width) / (crop.h * framing.source.height);
+    if (cropAspect > aspect) {
+        const w = (crop.w * aspect) / cropAspect;
+        return { ...crop, x: crop.x + (crop.w - w) / 2, w };
+    }
+    const h = (crop.h * cropAspect) / aspect;
+    return { ...crop, y: crop.y + (crop.h - h) / 2, h };
 }
+
+/** Largest rect of the source's shape centered inside `rect`. */
+function containRect(framing, rect) {
+    const ratio = framing.source.width / framing.source.height / rectAspect(framing, rect);
+    const width = rect.width * Math.min(1, ratio);
+    const height = rect.height * Math.min(1, 1 / ratio);
+    return {
+        left: rect.left + (rect.width - width) / 2,
+        top: rect.top + (rect.height - height) / 2,
+        width,
+        height,
+    };
+}
+
+/**
+ * What the canvas shows at a source frame: canvas rects, each with the source
+ * crop drawn in it and the panel a click there assigns. Follows RangeContent
+ * in ReframedVideo.tsx branch by branch; keep the two in step.
+ */
+export function visibleTiles(framing, clip, srcFrame) {
+    const aspect = outAspect(framing);
+    const fullCanvas = (crop) => [{ rect: FULL_CANVAS, crop: coverCrop(framing, crop, aspect), panelIdx: 0 }];
+
+    if (clip.manualCrop) return fullCanvas(clip.manualCrop);
+    if (Math.abs(aspect - 9 / 16) >= 0.01) {
+        const srcAspect = framing.source.width / framing.source.height;
+        return fullCanvas(aspect >= srcAspect - 1e-3 ? FULL : trackedCrop(framing, clip, 0, aspect, srcFrame));
+    }
+    if (clip.layout === 'fit') return [{ rect: containRect(framing, FULL_CANVAS), crop: FULL, panelIdx: 0 }];
+    if (clip.layout === 'fill') return fullCanvas(fillCrop(framing, clip, srcFrame));
+
+    const panels = panelsForLayout(clip.layout, 1, 1);
+    const facePanel = panels.findIndex((p) => !p.content);
+    return panels.map((panel, i) => {
+        // Screen/gameplay panels follow nobody, so a person clicked there goes
+        // to the speaker panel.
+        const panelIdx = panel.content ? facePanel : i;
+        const pinned = clip.panelCrops?.[i];
+        if (panel.content && !pinned) return { rect: containRect(framing, panel), crop: FULL, panelIdx };
+        const panelAspect = rectAspect(framing, panel);
+        const crop = pinned || trackedCrop(framing, clip, i, panelAspect, srcFrame);
+        return { rect: panel, crop: coverCrop(framing, crop, panelAspect), panelIdx };
+    });
+}
+
+const within = (v) => v >= 0 && v <= 1;
 
 /**
  * Canvas point (0..1) → { src: {x, y} in source space, panelIdx }.
  * Returns null when the point doesn't hit visible source content.
  */
-export function canvasToSource(framing, segment, srcFrame, pt) {
-    const layout = segment.manualCrop ? 'fill' : segment.layout;
-
-    if (layout === 'fill') {
-        const crop = fillCrop(framing, segment, srcFrame);
-        return {
-            panelIdx: 0,
-            src: { x: crop.x + pt.x * crop.w, y: crop.y + pt.y * crop.h },
-        };
-    }
-
-    if (layout === 'fit') {
-        const fg = fitForeground(framing);
-        const sy = (pt.y - fg.top) / fg.height;
-        if (sy < 0 || sy > 1) return null;
-        return { panelIdx: 0, src: { x: pt.x, y: sy } };
-    }
-
-    const panels = panelGeometry(layout, framing);
-    for (let i = 0; i < panels.length; i++) {
-        const p = panels[i];
-        if (pt.x < p.left || pt.x > p.left + p.width) continue;
-        if (pt.y < p.top || pt.y > p.top + p.height) continue;
-        const lx = (pt.x - p.left) / p.width;
-        const ly = (pt.y - p.top) / p.height;
-        const crop = cropForPanel(framing, segment, i, p, srcFrame);
-        return {
-            panelIdx: i,
-            src: { x: crop.x + lx * crop.w, y: crop.y + ly * crop.h },
-        };
-    }
-    return null;
-}
-
-/** Source point (0..1) → canvas point (0..1), or null if not visible. */
-export function sourceToCanvas(framing, segment, srcFrame, src) {
-    const layout = segment.manualCrop ? 'fill' : segment.layout;
-
-    const within = (v) => v >= 0 && v <= 1;
-
-    if (layout === 'fill') {
-        const crop = fillCrop(framing, segment, srcFrame);
-        const x = (src.x - crop.x) / crop.w;
-        const y = (src.y - crop.y) / crop.h;
-        return within(x) && within(y) ? { x, y } : null;
-    }
-
-    if (layout === 'fit') {
-        const fg = fitForeground(framing);
-        return { x: src.x, y: fg.top + src.y * fg.height };
-    }
-
-    const panels = panelGeometry(layout, framing);
-    for (let i = 0; i < panels.length; i++) {
-        const p = panels[i];
-        const crop = cropForPanel(framing, segment, i, p, srcFrame);
-        const lx = (src.x - crop.x) / crop.w;
-        const ly = (src.y - crop.y) / crop.h;
+export function canvasToSource(framing, clip, srcFrame, pt) {
+    for (const { rect, crop, panelIdx } of visibleTiles(framing, clip, srcFrame)) {
+        const lx = (pt.x - rect.left) / rect.width;
+        const ly = (pt.y - rect.top) / rect.height;
         if (within(lx) && within(ly)) {
-            return { x: p.left + lx * p.width, y: p.top + ly * p.height };
+            return { panelIdx, src: { x: crop.x + lx * crop.w, y: crop.y + ly * crop.h } };
         }
     }
     return null;
 }
 
-/**
- * The crop currently filling the whole canvas for a single-tile clip: the
- * manual crop if set, else the tracked camera, else a centered crop. The
- * starting rect for the crop modal on fill/fit clips.
- */
-export function wholeFrameCrop(framing, clip, srcFrame) {
-    return fillCrop(framing, clip, srcFrame);
+/** Source point (0..1) → canvas point (0..1), or null if not visible. */
+export function sourceToCanvas(framing, clip, srcFrame, src) {
+    for (const { rect, crop } of visibleTiles(framing, clip, srcFrame)) {
+        const lx = (src.x - crop.x) / crop.w;
+        const ly = (src.y - crop.y) / crop.h;
+        if (within(lx) && within(ly)) {
+            return { x: rect.left + lx * rect.width, y: rect.top + ly * rect.height };
+        }
+    }
+    return null;
 }
 
 /**
@@ -153,11 +129,8 @@ export function wholeFrameCrop(framing, clip, srcFrame) {
  * crop modal when the tile has no manual crop yet.
  */
 export function autoPanelCrop(framing, clip, panelIdx, srcFrame) {
-    const panels = panelGeometry(clip.layout, framing);
-    const panel = panels[panelIdx];
-    const { width: srcW, height: srcH } = framing.source;
-    if (!panel) return centerCrop(srcW / srcH, srcW, srcH);
-    return cropForPanel(framing, clip, panelIdx, panel, srcFrame);
+    const panel = panelsForLayout(clip.layout, 1, 1)[panelIdx];
+    return trackedCrop(framing, clip, panelIdx, rectAspect(framing, panel), srcFrame);
 }
 
 /**
@@ -172,7 +145,6 @@ export function facesAtSourceFrame(framing, srcFrame) {
             return {
                 id: t.id,
                 center: { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2 },
-                rect,
             };
         })
         .filter(Boolean);

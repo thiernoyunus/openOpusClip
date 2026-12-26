@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { placedClips } from '@remotion-src/lib/edl';
+import usePlayerFrame from './usePlayerFrame';
 
 /**
  * Opus-style "drag captions to reposition" layer. Sits absolutely over the
@@ -8,8 +9,8 @@ import { placedClips } from '@remotion-src/lib/edl';
  * normalized center (x, y) on the subtitle config, overriding the
  * top/middle/bottom preset.
  *
- * Movement is live: each pointermove dispatches a *transient* SET_SUBTITLES
- * (no undo-history entry) via rAF, so the real Remotion caption follows the
+ * Movement is live: each pointermove dispatches a *transient* placement
+ * update (no undo-history entry) via rAF, so the real Remotion caption follows the
  * cursor 1:1 and feels smooth. Pointer release commits one history entry.
  *
  * The center is clamped to a reel-safe zone (the centred rect TikTok / Reels /
@@ -32,7 +33,8 @@ const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
 // measured clear area instead (socialPreviewLayout.platformSafeZone).
 const DEFAULT_SAFE = { left: 0.06, right: 0.8, top: 0.12, bottom: 0.8 };
 
-// The selection box drawn around the caption block, as a fraction of frame.
+// The selection box drawn around the caption block, as a fraction of frame. A
+// caption with its own width (maxWidthPct, set by smart placement) uses that.
 const BOX_W = 0.62;
 const BOX_H = 0.14;
 
@@ -47,8 +49,8 @@ const PRESET_CENTER = {
 // The safe zone is a *guide*, not a cage — you can place captions outside it
 // on purpose. We only clamp the box center to the frame so it can't be dragged
 // fully off-screen.
-const clampToFrame = ({ x, y }) => ({
-    x: clamp(x, BOX_W / 2, 1 - BOX_W / 2),
+const clampToFrame = ({ x, y }, boxW) => ({
+    x: clamp(x, boxW / 2, 1 - boxW / 2),
     y: clamp(y, BOX_H / 2, 1 - BOX_H / 2),
 });
 
@@ -60,10 +62,9 @@ export default function CaptionDragOverlay({ subtitles, dispatch, framing, playe
     // Latest subtitles, read inside the rAF/commit callbacks so they never act
     // on a stale closure if a re-render lands between scheduling and firing.
     const subtitlesRef = useRef(subtitles);
-    // Pre-drag snapshots, captured on pointerdown so the drag is undoable even
+    // Pre-drag framing, captured on pointerdown so the drag is undoable even
     // though the live (transient) updates don't push history themselves.
-    const originalRef = useRef(null); // pre-drag subtitles (global scope undo)
-    const originalFramingRef = useRef(null); // pre-drag framing (clip scope undo)
+    const originalFramingRef = useRef(null);
     // The drag's scope + target clip, frozen at pointerdown so a frame tick
     // mid-drag can't retarget it.
     const dragScopeRef = useRef('all');
@@ -81,16 +82,8 @@ export default function CaptionDragOverlay({ subtitles, dispatch, framing, playe
     const [dragPos, setDragPos] = useState(null);
 
     // Track the playhead (output frame) so we know which clip is on screen — the
-    // target when scope === 'clip'. Mirrors TrackerOverlay's frame subscription.
-    const [outFrame, setOutFrame] = useState(0);
-    useEffect(() => {
-        const p = playerRef?.current;
-        if (!p) return;
-        setOutFrame(p.getCurrentFrame());
-        const onFrame = (e) => setOutFrame(e.detail.frame);
-        p.addEventListener('frameupdate', onFrame);
-        return () => p.removeEventListener('frameupdate', onFrame);
-    }, [playerRef]);
+    // target when scope === 'clip'.
+    const outFrame = usePlayerFrame(playerRef);
 
     const placed = useMemo(() => (framing ? placedClips(framing, fps) : []), [framing, fps]);
     const currentClip = useMemo(
@@ -117,6 +110,7 @@ export default function CaptionDragOverlay({ subtitles, dispatch, framing, playe
         typeof seat.x === 'number' && typeof seat.y === 'number'
             ? { x: seat.x, y: seat.y }
             : PRESET_CENTER[seat.position] ?? PRESET_CENTER.bottom;
+    const boxW = seat.maxWidthPct ?? BOX_W;
 
     const pos = dragPos ?? committed;
     const dragging = dragPos !== null;
@@ -165,7 +159,6 @@ export default function CaptionDragOverlay({ subtitles, dispatch, framing, playe
         const rect = layerRef.current?.getBoundingClientRect();
         if (!rect || rect.width === 0 || rect.height === 0) return;
         e.currentTarget.setPointerCapture?.(e.pointerId);
-        originalRef.current = subtitles;
         originalFramingRef.current = framing;
         // Freeze the scope + target clip for the whole drag.
         dragScopeRef.current = clipMode ? 'clip' : 'all';
@@ -186,7 +179,7 @@ export default function CaptionDragOverlay({ subtitles, dispatch, framing, playe
         const pt = clampToFrame({
             x: (e.clientX - rect.left) / rect.width + grabOffset.current.dx,
             y: (e.clientY - rect.top) / rect.height + grabOffset.current.dy,
-        });
+        }, boxW);
         movedRef.current = true;
         setDragPos(pt);
         pushTransient(pt);
@@ -257,7 +250,7 @@ export default function CaptionDragOverlay({ subtitles, dispatch, framing, playe
                 style={{
                     left: `${pos.x * 100}%`,
                     top: `${pos.y * 100}%`,
-                    width: `${BOX_W * 100}%`,
+                    width: `${boxW * 100}%`,
                     height: `${BOX_H * 100}%`,
                 }}
             >

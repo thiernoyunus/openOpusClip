@@ -1,49 +1,62 @@
-"""Self-checks for per-account social posting options (Zernio).
+"""Checks for posting a clip and rescheduling a post (Zernio).
 
-Run: .venv/bin/python test_social_options.py
-Covers the trust boundary on YouTube visibility (it arrives straight off the
-wire) and the Instagram Reel cover offset.
+Run: .venv/bin/python -m pytest test_social_options.py
 """
+import asyncio
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, patch
+
+import pytest
 from fastapi import HTTPException
+from pydantic import ValidationError
 
-from app import _youtube_visibility, _instagram_thumb_offset
-
-
-def test_visibility_defaults_to_public():
-    # Missing/empty must behave exactly like it did before the option existed.
-    assert _youtube_visibility(None) == "public"
-    assert _youtube_visibility("") == "public"
+import app
 
 
-def test_visibility_accepts_the_three_documented_values():
-    for v in ("public", "private", "unlisted"):
-        assert _youtube_visibility(v) == v
+def _posted(tmp_path, accounts=(("youtube", {}),), **fields):
+    """The payload Zernio gets for a clip whose own caption is "AI caption"."""
+    (tmp_path / "job").mkdir()
+    (tmp_path / "job" / "a.mp4").write_bytes(b"video")
+    clip = {"video_url": "/videos/job/a.mp4", "title": "AI title", "video_description_for_instagram": "AI caption"}
+    zernio = AsyncMock(return_value={})
+    req = app.SocialPostRequest(job_id="job", clip_index=0, api_key="k", accounts=[
+        {"accountId": "a", "platform": platform, **options} for platform, options in accounts], **fields)
+    with patch.object(app, "OUTPUT_DIR", str(tmp_path)), \
+            patch.dict(app.jobs, {"job": {"result": {"clips": [clip]}}}), \
+            patch.object(app, "_zernio_upload_media", return_value="https://media"), \
+            patch.object(app, "_zernio_request", zernio):
+        asyncio.run(app.post_to_socials(req))
+    return zernio.call_args.kwargs["json_body"]
 
 
-def test_visibility_rejects_anything_else():
-    for bad in ("PUBLIC", "hidden", "unlisted ", "public;private", "0", "true"):
-        try:
-            _youtube_visibility(bad)
-        except HTTPException as e:
-            assert e.status_code == 400
-        else:
-            raise AssertionError(f"visibility {bad!r} should have been rejected")
+def test_a_cleared_caption_stays_empty(tmp_path):
+    assert not _posted(tmp_path, description="").get("content")
 
 
-def test_thumb_offset_defaults_to_first_frame():
-    assert _instagram_thumb_offset(None) == 0
-    assert _instagram_thumb_offset("not a number") == 0
-    assert _instagram_thumb_offset(-500) == 0  # clamped, never negative
+def test_a_missing_caption_uses_the_clips_own(tmp_path):
+    assert _posted(tmp_path)["content"] == "AI caption"
 
 
-def test_thumb_offset_passes_through_milliseconds():
-    assert _instagram_thumb_offset(2500) == 2500
-    assert _instagram_thumb_offset(2500.9) == 2500  # truncated to a whole ms
+def test_account_options(tmp_path):
+    platforms = _posted(tmp_path, accounts=[
+        ("youtube", {}), ("youtube", {"visibility": "unlisted"}),
+        ("instagram", {"thumbOffset": 2500}), ("instagram", {"thumbOffset": -5})])["platforms"]
+    assert [p.get("platformSpecificData") for p in platforms] == [
+        {"title": "AI title", "visibility": "public"}, {"title": "AI title", "visibility": "unlisted"},
+        {"thumbOffset": 2500}, None]
 
 
-if __name__ == '__main__':
-    for name, fn in sorted(globals().items()):
-        if name.startswith('test_') and callable(fn):
-            fn()
-            print(f"ok  {name}")
-    print("all social-options self-checks passed")
+def test_unknown_visibility_is_refused():
+    with pytest.raises(ValidationError):
+        app.SocialAccountTarget(accountId="a", platform="youtube", visibility="hidden")
+
+
+def test_reschedule_counts_the_week_from_the_upload():
+    now = datetime.now(timezone.utc)
+    zernio = AsyncMock(return_value={"post": {"createdAt": (now - timedelta(days=5)).isoformat()}})
+    with patch.object(app, "_zernio_request", zernio):
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(app.update_social_post("p", {"scheduledFor": (now + timedelta(days=4)).isoformat()}, "k"))
+        assert error.value.status_code == 400
+        asyncio.run(app.update_social_post("p", {"scheduledFor": (now + timedelta(days=1)).isoformat()}, "k"))
+    assert zernio.call_args.args[0] == "PUT"

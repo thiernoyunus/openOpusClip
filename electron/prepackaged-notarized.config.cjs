@@ -1,6 +1,6 @@
 const { execFileSync } = require('node:child_process');
 const path = require('node:path');
-const { validateMacUpdateConfig } = require('./scripts/mac-update-config');
+const { updateFeed, validateMacUpdateConfig } = require('./scripts/mac-update-config');
 
 // The normal config reads signing credentials and relies on afterSign, which
 // does not run for a prepackaged app. Keep this configuration independent.
@@ -26,7 +26,7 @@ module.exports = {
       { x: 410, y: 220, type: 'link', path: '/Applications' },
     ],
   },
-  publish: { provider: 'github', owner: 'thiernoyunus', repo: 'openOpusClip' },
+  publish: updateFeed,
 
   // Unlike afterSign, this runs for the actual prepackaged app. A failed or
   // missing check stops the build even if a local skip variable is set.

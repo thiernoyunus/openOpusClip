@@ -102,8 +102,9 @@ function openSignInWindow(dataDir) {
       }
     });
 
-    win.loadURL('https://www.youtube.com/').catch(() => {
-      if (settled) return;
+    win.loadURL('https://www.youtube.com/').catch((error) => {
+      // Clicking a link before the page has finished loading replaces that load.
+      if (settled || error.code === 'ERR_ABORTED') return;
       settled = true;
       if (!win.isDestroyed()) win.destroy();
       reject(new Error('Could not open YouTube sign-in. Check your internet connection and try again.'));

@@ -49,7 +49,6 @@ export function useFilmstrip(sourceUrl, count = 14) {
         };
 
         video.addEventListener('loadedmetadata', capture, { once: true });
-        video.addEventListener('error', () => {}, { once: true });
 
         return () => {
             cancelled = true;
@@ -78,15 +77,7 @@ export function useWaveform(sourceUrl, buckets = 240) {
             .then((buf) => ctx.decodeAudioData(buf))
             .then((audio) => {
                 if (cancelled) return;
-                if (audio.numberOfChannels === 0) {
-                    setPeaks([]);
-                    return;
-                }
                 const wave = audio.getChannelData(0);
-                if (!wave || wave.length === 0) {
-                    setPeaks([]);
-                    return;
-                }
                 const per = Math.max(1, Math.floor(wave.length / buckets));
                 const out = new Array(buckets).fill(0);
                 for (let b = 0; b < buckets; b++) {

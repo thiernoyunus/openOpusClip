@@ -5,12 +5,12 @@
 set -u
 
 for port in 8000 3100 5175; do
-  pids="$(lsof -ti "tcp:$port" 2>/dev/null || true)"
+  pids="$(lsof -ti "tcp:$port" -sTCP:LISTEN 2>/dev/null || true)"
   if [ -n "$pids" ]; then
     echo "Freeing port $port (PID $pids)"
     kill $pids 2>/dev/null || true
     sleep 0.3
-    pids="$(lsof -ti "tcp:$port" 2>/dev/null || true)"
+    pids="$(lsof -ti "tcp:$port" -sTCP:LISTEN 2>/dev/null || true)"
     [ -n "$pids" ] && kill -9 $pids 2>/dev/null || true
   else
     echo "Port $port already free"

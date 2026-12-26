@@ -33,8 +33,3 @@ def test_persisted_youtube_failure_keeps_recovery_category():
         app.OUTPUT_DIR = original_output_dir
         app.jobs.clear()
         app.jobs.update(original_jobs)
-
-
-if __name__ == "__main__":
-    test_persisted_youtube_failure_keeps_recovery_category()
-    print("youtube recovery self-check passed")

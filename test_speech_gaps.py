@@ -1,6 +1,6 @@
 """Self-checks for the voice-based silence pass (transcription.detect_speech_gaps).
 
-Run: .venv/bin/python test_speech_gaps.py
+Run: .venv/bin/python -m pytest test_speech_gaps.py
 
 The Silero model and audio decoding are stubbed so this runs without a real
 audio file; it checks how speech spans turn into silence gaps.
@@ -92,6 +92,12 @@ def test_touching_whisper_words_still_get_their_pause():
     assert _gap([("a", 0.0, 1.3), ("b", 1.3, 2.0)], [(1.0, 1.6)]) == (1.0, 1.6)
 
 
+def test_touching_words_keep_their_first_and_last_half():
+    # The silence starts deep inside a long padded word: only its second half
+    # may become the gap.
+    assert _gap([("a", 0.0, 2.0), ("b", 2.0, 3.0)], [(0.2, 1.6)]) == (1.0, 1.6)
+
+
 def test_filler_is_not_grown_over_speech():
     # "um" then untranscribed speech until 1.1. Growing "um" would make
     # "remove fillers" delete that speech, so "hello" covers it instead.
@@ -170,10 +176,3 @@ def test_level_pauses_apply_when_silero_finds_none():
         transcription.detect_speech_gaps = orig
     w = result["segments"][0]["words"]
     assert (w[0]["end"], w[1]["start"]) == (1.2, 1.5), w
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print(f"✓ {name}")

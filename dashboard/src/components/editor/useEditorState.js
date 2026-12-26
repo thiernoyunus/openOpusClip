@@ -1,10 +1,14 @@
 import { useReducer } from 'react';
-import { cropForFace, smoothedFaceRect, panelsForLayout } from '@remotion-src/compositions/ReframedVideo';
+import { cropForFace, panelsForLayout, smoothedFaceRect } from '@remotion-src/lib/reframe';
 import { framingToClips, outputDurationFrames } from '@remotion-src/lib/edl';
-import { restoreRangeToClips } from './clipRestore';
+import { readJson, writeJson } from '../../lib/storage';
+import { MIN_CLIP_LEN, cutRangeFromClips, restoreRangeToClips } from './clipRestore';
+import { tracksInClip } from './clipTracks';
+import { facesForPanels } from './panelFaces';
+import { applyEnhancements } from './phraseEdit';
 
 const HISTORY_LIMIT = 50;
-const MIN_CLIP_LEN = 2; // frames — keeps every clip seekable / non-degenerate
+const COALESCE_MS = 500;
 // Mirrors EditorCanvas.EDITOR_FPS (not imported here to avoid a circular
 // import: EditorCanvas -> TrackerOverlay -> useEditorState). Only used for the
 // one-time legacy music -> audio[] migration below, where an output-frame
@@ -21,20 +25,41 @@ const newClipId = () => `clip-${Date.now().toString(36)}-${(_clipSeq++).toString
 const panelCount = (layout) => panelsForLayout(layout, 1, 1).length;
 
 /**
- * Editor state: the framing config being edited (docs/video-editor-plan.md §2),
+ * Editor state: the framing config being edited (schema: remotion/src/lib/types.ts),
  * the selected segment ids, a dirty flag for unsaved changes, and an
  * undo/redo history of framing snapshots (framing is immutable, so snapshots
  * are cheap references).
  */
 export const editorReducer = (state, action) => {
-    // Mutating actions snapshot the current framing for undo
-    const withHistory = (framing) => ({
-        ...state,
-        framing,
-        dirty: true,
-        past: [...state.past.slice(-HISTORY_LIMIT + 1), state.framing],
-        future: [],
-    });
+    // Mutating actions snapshot the current framing for undo. A run of actions
+    // with the same `coalesce` key (a slider drag, typing) shares the snapshot
+    // taken before the first one, so it undoes in one step. Comparing `past`
+    // ends the run as soon as anything else touches the history.
+    const withHistory = (framing) => {
+        const now = Date.now();
+        const last = state.lastCoalesced;
+        const joins = !!action.coalesce && last?.key === action.coalesce &&
+            last.past === state.past && now - last.at < COALESCE_MS;
+        const past = joins ? state.past : [...state.past.slice(-HISTORY_LIMIT + 1), state.framing];
+        return {
+            ...state,
+            framing,
+            dirty: true,
+            past,
+            future: [],
+            lastCoalesced: { key: action.coalesce, at: now, past },
+        };
+    };
+
+    // A caption drag is one undo step: its live moves (`transient`) skip history,
+    // and the release passes the pre-drag framing (`original`) as the snapshot,
+    // because the live moves already changed the current one.
+    const commitDrag = (framing) => {
+        if (action.transient) return { ...state, framing, dirty: true };
+        const next = withHistory(framing);
+        if (action.original === undefined) return next;
+        return { ...next, past: [...state.past.slice(-HISTORY_LIMIT + 1), action.original] };
+    };
 
     switch (action.type) {
         case 'LOAD':
@@ -61,11 +86,14 @@ export const editorReducer = (state, action) => {
             // the global layout menu. Switching layout clears any manual crop
             // because it belongs to the previous framing decision.
             const targetIds = new Set(action.clipIds || state.selectedIds);
-            const clips = state.framing.clips.map((c) =>
-                action.global || targetIds.has(c.id)
-                    ? { ...c, layout: action.layout, manualCrop: null, panelCrops: null }
-                    : c
-            );
+            const panels = panelsForLayout(action.layout, 1, 1);
+            const clips = state.framing.clips.map((c) => {
+                if (!action.global && !targetIds.has(c.id)) return c;
+                const trackedFaceIds = c.layout === action.layout
+                    ? c.trackedFaceIds
+                    : facesForPanels(panels, c.trackedFaceIds ?? [], tracksInClip(state.framing, c).map((t) => t.id));
+                return { ...c, layout: action.layout, trackedFaceIds, manualCrop: null, panelCrops: null };
+            });
             return withHistory({ ...state.framing, clips });
         }
         case 'SET_ASPECT': {
@@ -79,22 +107,6 @@ export const editorReducer = (state, action) => {
                 outputWidth,
                 outputHeight,
             });
-        }
-        case 'SET_TRACKED_FACES': {
-            const clips = state.framing.clips.map((c) =>
-                c.id === action.clipId
-                    ? {
-                          ...c,
-                          trackedFaceIds: action.faceIds,
-                          // For fill layouts the composition follows cameraKeyframes,
-                          // so changing the tracked person supplies regenerated ones
-                          ...(action.cameraKeyframes
-                              ? { cameraKeyframes: action.cameraKeyframes }
-                              : {}),
-                      }
-                    : c
-            );
-            return withHistory({ ...state.framing, clips });
         }
         case 'SET_MANUAL_CROP': {
             const clips = state.framing.clips.map((c) =>
@@ -120,47 +132,17 @@ export const editorReducer = (state, action) => {
         case 'SET_SUBTITLES': {
             // Caption config lives on the framing object (optional key) so it
             // rides the existing save/export paths. null disables captions.
-            // transient: live drag updates skip history so one drag = one undo
-            // step (committed on pointer release).
-            if (action.transient) {
-                return { ...state, framing: { ...state.framing, subtitles: action.subtitles, captionsInitialized: true }, dirty: true };
-            }
-            // Committing a drag: the transient moves already advanced
-            // framing.subtitles, so snapshot the pre-drag state (action.original)
-            // onto the undo stack instead of the current (already-moved) one.
-            if (action.original !== undefined) {
-                return {
-                    ...state,
-                    framing: { ...state.framing, subtitles: action.subtitles, captionsInitialized: true },
-                    dirty: true,
-                    past: [...state.past.slice(-HISTORY_LIMIT + 1), { ...state.framing, subtitles: action.original }],
-                    future: [],
-                };
-            }
             return withHistory({ ...state.framing, subtitles: action.subtitles, captionsInitialized: true });
         }
         case 'SET_CLIP_CAPTION_PLACEMENT': {
             // Per-clip caption position override. placement:null clears it (back to
-            // the global subtitle position). transient/original mirror SET_SUBTITLES
-            // so one drag = one undo step.
+            // the global subtitle position).
             const { clipId, placement } = action;
             const clips = state.framing.clips.map((c) =>
                 c.id === clipId ? { ...c, captionPlacement: placement || undefined } : c
             );
             const nextFraming = { ...state.framing, clips };
-            if (action.transient) {
-                return { ...state, framing: nextFraming, dirty: true };
-            }
-            if (action.original !== undefined) {
-                return {
-                    ...state,
-                    framing: nextFraming,
-                    dirty: true,
-                    past: [...state.past.slice(-HISTORY_LIMIT + 1), action.original],
-                    future: [],
-                };
-            }
-            return withHistory(nextFraming);
+            return commitDrag(nextFraming);
         }
         case 'APPLY_CAPTION_PLACEMENT_TO_ALL': {
             // Promote one placement to the GLOBAL subtitle position and clear every
@@ -186,22 +168,7 @@ export const editorReducer = (state, action) => {
                 c.captionPlacement ? { ...c, captionPlacement: undefined } : c
             );
             const nextFraming = { ...state.framing, subtitles: nextSubs, clips };
-            // transient/original mirror SET_SUBTITLES so an All-clips DRAG (which
-            // both moves the global position AND clears per-clip overrides so the
-            // move actually applies everywhere) is one smooth, undoable step.
-            if (action.transient) {
-                return { ...state, framing: nextFraming, dirty: true };
-            }
-            if (action.original !== undefined) {
-                return {
-                    ...state,
-                    framing: nextFraming,
-                    dirty: true,
-                    past: [...state.past.slice(-HISTORY_LIMIT + 1), action.original],
-                    future: [],
-                };
-            }
-            return withHistory(nextFraming);
+            return commitDrag(nextFraming);
         }
         case 'APPLY_CAPTION_ENHANCEMENTS': {
             // AI emoji + keyword pass. Merged into the captions as they are NOW,
@@ -210,66 +177,21 @@ export const editorReducer = (state, action) => {
             // AI picks instead of piling more on; emojis chosen by hand stay.
             const subs = state.framing.subtitles ?? action.fallback;
             if (!subs) return state;
-            const highlights = new Set(action.highlights);
-            const captions = subs.captions.map((w, i) => {
-                const next = { ...w };
-                if (next.emojiAuto) {
-                    delete next.emoji;
-                    delete next.emojiAnimated;
-                    delete next.emojiAuto;
-                }
-                delete next.highlight;
-                const emoji = action.emojis[i];
-                if (emoji && !next.emoji) {
-                    next.emoji = emoji;
-                    next.emojiAuto = true;
-                }
-                if (highlights.has(i)) next.highlight = true;
-                return next;
-            });
             return withHistory({
                 ...state.framing,
-                subtitles: { ...subs, captions },
+                subtitles: { ...subs, captions: applyEnhancements(subs.captions, action) },
                 captionsInitialized: true,
             });
         }
-        case 'EDIT_CAPTION_WORD': {
-            const subs = state.framing.subtitles;
-            if (!subs) return state;
-            const patch = action.patch ?? { text: action.text };
-            const captions = subs.captions.map((w, i) =>
-                i === action.index ? { ...w, ...patch } : w
-            );
-            return withHistory({
-                ...state.framing,
-                subtitles: { ...subs, captions },
-            });
-        }
         case 'SET_CAPTION_WORDS': {
-            // Phrase edits from the transcript (retyping several words, or a
-            // phrase emoji) can change the word count, so they replace the
-            // whole word list in one undo step.
+            // Any edit from the transcript (text, emoji, hidden captions).
+            // Retyping a phrase can change the word count, so the whole word
+            // list is replaced, in one undo step.
             const subs = state.framing.subtitles;
             if (!subs || !Array.isArray(action.captions)) return state;
             return withHistory({
                 ...state.framing,
                 subtitles: { ...subs, captions: action.captions },
-            });
-        }
-        case 'SET_CAPTION_HIDDEN': {
-            // "Remove caption only" / "Restore caption": flag a set of word
-            // indices captionHidden (kept in the video/audio, dropped from the
-            // burned-in captions by remapCaptions). Batched into ONE history
-            // entry so hiding a whole selection is a single undo.
-            const subs = state.framing.subtitles;
-            if (!subs) return state;
-            const hide = new Set(action.indices);
-            const captions = subs.captions.map((w, i) =>
-                hide.has(i) ? { ...w, captionHidden: action.hidden } : w
-            );
-            return withHistory({
-                ...state.framing,
-                subtitles: { ...subs, captions },
             });
         }
         case 'SPLIT_CLIP': {
@@ -369,6 +291,9 @@ export const editorReducer = (state, action) => {
                 ...framing,
                 source: { ...framing.source, durationFrames: newDurationFrames },
                 clips,
+                // Where each added section starts in the source. Speech does not
+                // run on across these (see crossesSection in speechCleanup.js).
+                sectionStarts: [...(framing.sectionStarts || []), clip.sourceStart],
             };
             if (Array.isArray(faceTracks) && faceTracks.length) {
                 nextFraming.faceTracks = [
@@ -399,7 +324,7 @@ export const editorReducer = (state, action) => {
             if (ranges.length === 0) return state;
             const before = totalClipSource(state.framing.clips);
             let clips = state.framing.clips;
-            for (const r of ranges) clips = cutRangeFromClips(clips, r.startFrame, r.endFrame);
+            for (const r of ranges) clips = cutRangeFromClips(clips, r.startFrame, r.endFrame, newClipId);
             if (clips.length === 0) return state; // refuse cutting everything
             if (totalClipSource(clips) === before) return state; // nothing removed
             return withHistory({ ...state.framing, clips });
@@ -438,17 +363,6 @@ export const editorReducer = (state, action) => {
             return withHistory({
                 ...state.framing,
                 textOverlays: state.framing.textOverlays.filter((o) => o.id !== action.id),
-            });
-        // ADD_BROLL / REMOVE_BROLL removed in B4: BrollPanel now writes overlays[]
-        // and the legacy broll[] track is emptied by the load-time migration.
-        // UPDATE_BROLL is kept only because EditorTimeline still drags the (now
-        // always-empty) legacy broll lane through it.
-        case 'UPDATE_BROLL':
-            return withHistory({
-                ...state.framing,
-                broll: state.framing.broll.map((b) =>
-                    b.id === action.id ? { ...b, ...action.patch } : b
-                ),
             });
         case 'ADD_OVERLAY':
             return withHistory({
@@ -537,13 +451,8 @@ export const editorReducer = (state, action) => {
                     }
                     faceIds[action.panelIdx] = action.trackId;
                     // Picking a new person for this tile returns it to auto-framing.
-                    let panelCrops = c.panelCrops;
-                    if (panelCrops && panelCrops[action.panelIdx] != null) {
-                        panelCrops = panelCrops.map((p, i) => (i === action.panelIdx ? null : p));
-                        if (panelCrops.every((p) => p == null)) panelCrops = null;
-                        return { ...c, trackedFaceIds: faceIds, panelCrops };
-                    }
-                    return { ...c, trackedFaceIds: faceIds };
+                    const crops = c.panelCrops?.map((p, i) => (i === action.panelIdx ? null : p));
+                    return { ...c, trackedFaceIds: faceIds, panelCrops: crops?.some(Boolean) ? crops : null };
                 }
                 return {
                     ...c,
@@ -578,7 +487,8 @@ export const editorReducer = (state, action) => {
             };
         }
         case 'MARK_SAVED':
-            return { ...state, dirty: false };
+            // Edits made while the save was running are not in the saved framing.
+            return { ...state, dirty: state.framing !== action.framing };
         default:
             return state;
     }
@@ -597,20 +507,26 @@ export default function useEditorState() {
 /** Panels per layout — keep in sync with ReframedVideo.tsx panelsForLayout. */
 export const LAYOUT_PANELS = { fill: 1, fit: 1, split: 2, three: 3, four: 4, screenshare: 1, gameplay: 1 };
 
+export const LAYOUT_LABEL = {
+    fill: 'Fill',
+    fit: 'Fit',
+    split: 'Split',
+    three: 'Three',
+    four: 'Four',
+    screenshare: 'ScreenShare',
+    gameplay: 'Gameplay',
+};
 
 /**
  * Regenerate fill-layout camera keyframes by following one face track through
  * a segment (used when the user picks a different person to track). Mirrors
  * the pipeline's output shape; smoothing comes from smoothedFaceRect.
  */
-export function buildFillKeyframes(framing, clip, trackId, aspect) {
+export function buildFillKeyframes(framing, clip, trackId) {
     const track = framing.faceTracks.find((t) => t.id === trackId);
     if (!track) return [];
     const { width: srcW, height: srcH } = framing.source;
-    // Crop aspect follows the clip's output ratio (defaults to 9:16).
-    const ar =
-        aspect ??
-        (framing.outputWidth ?? 1080) / (framing.outputHeight ?? 1920);
+    const ar = framing.outputWidth / framing.outputHeight;
     const keyframes = [];
     // Fill rendering uses these baked keyframes instead of calling
     // smoothedFaceRect at draw time, so the clip range has to be applied HERE
@@ -634,27 +550,6 @@ export function buildFillKeyframes(framing, clip, trackId, aspect) {
 /** Total source frames covered by the clip list (used to detect no-op cuts). */
 function totalClipSource(clips) {
     return clips.reduce((acc, c) => acc + (c.sourceEnd - c.sourceStart), 0);
-}
-
-/**
- * Remove a SOURCE range [a, b) from a clip list: split each overlapping clip at
- * the boundaries and drop the covered middle. Preserves order; the first
- * survivor of a split keeps the original id (selection stability), the second
- * gets a fresh one. Clips touched by nothing pass through unchanged.
- */
-function cutRangeFromClips(clips, a, b) {
-    if (b <= a) return clips;
-    const next = [];
-    for (const c of clips) {
-        const lo = Math.max(c.sourceStart, a);
-        const hi = Math.min(c.sourceEnd, b);
-        if (hi <= lo) { next.push(c); continue; } // no overlap
-        const survivors = [];
-        if (lo - c.sourceStart >= MIN_CLIP_LEN) survivors.push({ ...c, sourceEnd: lo });
-        if (c.sourceEnd - hi >= MIN_CLIP_LEN) survivors.push({ ...c, sourceStart: hi });
-        survivors.forEach((s, i) => next.push(i === 0 ? { ...s, id: c.id } : { ...s, id: newClipId() }));
-    }
-    return next;
 }
 
 /**
@@ -777,17 +672,11 @@ const BUILTIN_CAPTION_STYLE = {
  * false = "No caption", undefined = never chosen (legacy / no auto-enable).
  */
 export function saveDefaultCaptionStyle(position, style, enabled = true) {
-    try {
-        localStorage.setItem(CAPTION_DEFAULT_KEY, JSON.stringify({ position, style, enabled }));
-    } catch { /* storage unavailable */ }
+    writeJson(CAPTION_DEFAULT_KEY, { position, style, enabled });
 }
 
 export function loadDefaultCaptionStyle() {
-    try {
-        const raw = localStorage.getItem(CAPTION_DEFAULT_KEY);
-        if (raw) return JSON.parse(raw);
-    } catch { /* ignore */ }
-    return BUILTIN_CAPTION_STYLE;
+    return readJson(CAPTION_DEFAULT_KEY, BUILTIN_CAPTION_STYLE);
 }
 
 /** Default caption styling for newly enabled captions (user default or built-in). */
