@@ -1,4 +1,4 @@
-# Temporary: tries PRs #272, #273 and #274 on Windows and Mac. Never merge.
+# Temporary: the Python tests of the open 10WH branches on Windows and Mac. Never merge.
 name: CI quick
 on:
   push:
@@ -11,21 +11,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(contains(github.event.head_commit.message, '[win]') && '["windows-latest"]' || '["windows-latest","macos-14","macos-15"]') }}
+        os: [windows-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     defaults: { run: { shell: bash } }
     env: { PYTHONUTF8: '1' }
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with: { ref: main, path: main }
-      - uses: actions/checkout@v4
-        with: { ref: claude/project-thread-ev3w7q-waits, path: prs, fetch-depth: 0 }
-      - name: Put the three PRs together
-        run: |
-          cd prs; git config user.name ci; git config user.email ci@localhost
-          for b in job clicks; do git merge -q --no-edit origin/claude/project-thread-ev3w7q-$b; done; git log --oneline -3
+        with: { fetch-depth: 0 }
       - uses: actions/setup-python@v5
         with: { python-version: '3.11' }
       - name: The app's own ffmpeg
@@ -35,29 +28,21 @@ jobs:
             curl -fsSLO https://github.com/GyanD/codexffmpeg/releases/download/8.1.2/ffmpeg-8.1.2-essentials_build.zip
             python -m zipfile -e ffmpeg-*.zip .; cp ffmpeg-*/bin/*.exe ffbin; cygpath -w "$PWD/ffbin" >> "$GITHUB_PATH"
           else
-            case $(uname -m) in arm64) u=arm64/1783011502_8.1.2;; *) u=amd64/1783018342_8.1.2;; esac
-            for t in ffmpeg ffprobe; do curl -fsSL https://ffmpeg.martin-riedl.de/download/macos/$u/$t.zip -o $t.zip; unzip -oq $t.zip -d ffbin; done
+            for t in ffmpeg ffprobe; do curl -fsSL https://ffmpeg.martin-riedl.de/download/macos/amd64/1783018342_8.1.2/$t.zip -o $t.zip; unzip -oq $t.zip -d ffbin; done
             chmod +x ffbin/*; echo "$PWD/ffbin" >> "$GITHUB_PATH"
           fi
-          curl -fsSL https://raw.githubusercontent.com/SYSTRAN/faster-whisper/master/tests/data/jfk.flac -o jfk.flac
       - name: Dependencies
         run: |
-          c=; [ "$(uname -m)$RUNNER_OS" = x86_64macOS ] && c="--constraint main/scripts/desktop/constraints-macos-x64.txt"
+          git worktree add -q main origin/main
+          c=; [ "$RUNNER_OS" = macOS ] && c="--constraint main/scripts/desktop/constraints-macos-x64.txt"
           pip install -q -r main/requirements-runtime.txt $c pytest 2>&1 | tail -3
-          if [ -n "$c" ]; then  # same as the installed app since #271
-            SP=$(python -c "import site;print(site.getsitepackages()[0])")
-            for f in torch/lib/libiomp5.dylib functorch/.dylibs/libiomp5.dylib; do [ -f "$SP/$f" ] && ln -sfn ../../ctranslate2/.dylibs/libiomp5.dylib "$SP/$f"; done; true
-          fi
-      - name: Second export of a translated video
-        run: python ci-proof/round3.py main prs reburn
-      - name: Speech model without internet
-        if: ${{ !cancelled() }}
-        run: python ci-proof/round3.py main prs model
-      - name: One minute out of twenty
-        if: ${{ !cancelled() }}
-        run: python ci-proof/round3.py main prs trim
-      - name: Python tests
-        if: ${{ !cancelled() }}
+      - name: Tests per branch
         run: |
-          if [ "$RUNNER_OS" = Windows ]; then mkdir -p /d/t; export TEMP='D:\t' TMP='D:\t'; fi
-          cd prs; python -m pytest -q test_translate.py test_model_check.py test_trim_transcript.py test_transcription.py
+          if [ "$RUNNER_OS" = Windows ]; then mkdir -p /d/t; export TEMP='D:\t' TMP='D:\t'; else export OPENSHORTS_HWACCEL=0; fi
+          rc=0
+          for b in "main test_retry_preservation.py test_resume_and_reply_shapes.py test_cancel_job.py" "claude/project-thread-ev3w7q-resume test_retry_preservation.py test_resume_and_reply_shapes.py test_cancel_job.py test_analyze_framing.py" "claude/project-thread-ev3w7q-moreclips test_more_clips.py test_cancel_job.py test_project_deletion_confirmation.py" "claude/project-thread-ev3w7q-job test_trim_transcript.py test_cancel_job.py test_mcp_payloads.py" "claude/project-thread-ev3w7q-idle-waveform test_waveform.py" "claude/project-thread-ev3w7q-disk test_model_leftovers.py test_transcription.py"; do
+            set -- $b; n=$1; shift; echo "=== $n"
+            rm -rf wt; git worktree prune; git worktree add -q -f --detach wt origin/$n
+            (cd wt; python -m pytest -q "$@" 2>&1 | grep -v Warning | tail -60) | tee out.txt; grep -qE "^[0-9]+ passed" out.txt && ! grep -q "failed" out.txt || rc=1
+          done
+          exit $rc
