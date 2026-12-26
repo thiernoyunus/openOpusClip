@@ -3393,6 +3393,12 @@ if __name__ == '__main__':
 
         # 5. Process each clip. Clips are fully independent (own cuts, own
         #    output files, thread-local detectors), so run a few in parallel.
+        def add_translated_captions(i, clip):
+            cues = (clip.get('translation') or {}).get('cues')
+            framing_path = os.path.join(output_dir, f"{video_title}_clip_{i+1}.framing.json")
+            if translate_clips and cues and os.path.exists(framing_path):
+                inject_translated_subtitles(framing_path, cues)
+
         def process_one_clip(i, clip):
             start = clip['start']
             end = clip['end']
@@ -3479,6 +3485,7 @@ if __name__ == '__main__':
                     model='opencv',
                 ) from e
 
+            add_translated_captions(i, clip)
             print(f"   ✅ Clip {i+1} ready: {clip_final_path}")
             return True
 
@@ -3578,11 +3585,9 @@ if __name__ == '__main__':
             print(f"❌ {len(to_make) - ok} clip(s) failed; failing the job so no broken clip links are served.")
             sys.exit(2)
         if translate_clips:
+            # Only does something for clips an earlier, stopped run finished.
             for i, clip in enumerate(shorts):
-                cues = (clip.get('translation') or {}).get('cues')
-                framing_path = os.path.join(output_dir, f"{video_title}_clip_{i+1}.framing.json")
-                if cues and os.path.exists(framing_path):
-                    inject_translated_subtitles(framing_path, cues)
+                add_translated_captions(i, clip)
             print(f"🌐 Translated captions added to {len(shorts)} clip(s).")
 
     report_stage("finalize", "start")
