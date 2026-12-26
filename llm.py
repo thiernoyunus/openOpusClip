@@ -18,7 +18,6 @@ import re
 from dataclasses import dataclass
 
 import httpx
-from google import genai
 
 import chatgpt_auth
 from gemini_models import DEFAULT_GEMINI_MODEL, GEMINI_MODELS, get_gemini_pricing
@@ -180,11 +179,18 @@ def settings_from_env():
     )
 
 
+def _gemini_client(api_key):
+    # Google's library takes about a second to load, so only load it once a
+    # Gemini call is really coming, not at every start.
+    from google import genai
+    return genai.Client(api_key=api_key)
+
+
 def make_client(settings):
     """A client with Gemini's .models.generate_content() shape."""
     kind = settings.kind
     if kind == "gemini":
-        return genai.Client(api_key=settings.api_key)
+        return _gemini_client(settings.api_key)
     return _CompatClient(kind, settings)
 
 
@@ -466,7 +472,7 @@ def list_models(settings):
     """[{id, label, recommended, free}] the key can use, recommended first."""
     kind = settings.kind
     if kind == "gemini":
-        client = genai.Client(api_key=settings.api_key)
+        client = _gemini_client(settings.api_key)
         found = []
         for m in client.models.list():
             actions = getattr(m, "supported_actions", None) or []

@@ -19,6 +19,7 @@ import {
   MISSING_FOLDER_PROMPT,
 } from './lib/projectHistory';
 import { getApiUrl } from './config';
+import { postVideoJob } from './lib/postVideoJob';
 import { aiHeaders, hasAiKey } from './lib/aiSettings';
 import { decrypt } from './lib/secretBox';
 import { DEFAULT_ENGINE, transcriptionValue, parseTranscriptionValue } from './lib/transcriptionModels';
@@ -181,17 +182,14 @@ export default function TranslatePage({ onGoToSettings }) {
         target_language: targetLanguage,
         translate_notes: notes,
       };
-      let body;
-      let headers = authHeaders;
-      if (mode === 'url') {
-        headers = { ...authHeaders, 'Content-Type': 'application/json' };
-        body = JSON.stringify({ url, ...fields });
-      } else {
-        body = new FormData();
-        body.append('file', file);
-        Object.entries(fields).forEach(([k, v]) => body.append(k, String(v)));
-      }
-      const resData = await startProcessing(getApiUrl('/api/process'), { method: 'POST', headers, body });
+      const processUrl = getApiUrl('/api/process');
+      const resData = mode === 'url'
+        ? await startProcessing(processUrl, {
+            method: 'POST',
+            headers: { ...authHeaders, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url, ...fields }),
+          })
+        : await postVideoJob(processUrl, file, fields, authHeaders);
       setJobId(resData.job_id);
       addProject({
         id: resData.job_id,

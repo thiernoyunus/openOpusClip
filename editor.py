@@ -1,5 +1,4 @@
 import json
-from google.genai import types
 import llm
 
 
@@ -51,6 +50,7 @@ Return ONLY JSON of this exact shape:
   "highlights": [3, 7, 10]
 }}"""
 
+        from google.genai import types  # slow to load, see llm._gemini_client
         try:
             response = self.client.models.generate_content(
                 model=self.text_model_name,
@@ -199,6 +199,7 @@ Return ONLY a JSON array of this exact shape:
   {{ "keyword": "city skyline", "startMs": 1200, "durationMs": 3000 }}
 ]"""
 
+        from google.genai import types  # slow to load, see llm._gemini_client
         try:
             response = self.client.models.generate_content(
                 model=self.text_model_name,
