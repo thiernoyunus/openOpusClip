@@ -36,13 +36,14 @@ export async function renderClipOnServer({ jobId, clipIndex, props, onProgress }
 
 /**
  * Promote a rendered file to be the clip's video_url (metadata + job + result.json).
+ * `editedAt` is the save stamp of the edits that were rendered (null = never edited).
  * @returns {Promise<{ success: boolean, new_video_url: string }>}
  */
-export async function applyRender({ jobId, clipIndex, filename }) {
+export async function applyRender({ jobId, clipIndex, filename, editedAt }) {
     const applyRes = await fetch(getApiUrl('/api/clips/apply-render'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ job_id: jobId, clip_index: clipIndex, filename }),
+        body: JSON.stringify({ job_id: jobId, clip_index: clipIndex, filename, edited_at: editedAt }),
     });
     if (!applyRes.ok) throw new Error('Render finished but could not be applied to the clip.');
     return applyRes.json();
@@ -131,7 +132,7 @@ export async function prepareClipFile({ clip, jobId, clipIndex, onProgress, onRe
             track('clip_render_completed', { result_category: 'captioned_clip' });
             return captioned(filename);
         }
-        const { new_video_url: videoUrl } = await applyRender({ jobId, clipIndex, filename });
+        const { new_video_url: videoUrl } = await applyRender({ jobId, clipIndex, filename, editedAt: framing.editedAt });
         onRendered(clip, videoUrl, framing.editedAt);
         track('clip_render_completed', { result_category: 'edited_clip' });
         return { downloadUrl: getApiUrl(videoUrl), filename: null };

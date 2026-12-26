@@ -2813,6 +2813,7 @@ class ApplyRenderRequest(BaseModel):
     job_id: str
     clip_index: int
     filename: str
+    edited_at: Optional[str] = None
 
 @app.post("/api/clips/apply-render")
 async def apply_render(req: ApplyRenderRequest):
@@ -2820,8 +2821,10 @@ async def apply_render(req: ApplyRenderRequest):
     Promote a render-service output file to be the clip's video. Mirrors the
     subtitle endpoint's bookkeeping: updates the in-memory job (when present)
     and the on-disk metadata so the results grid and downloads pick it up.
-    Also stamps rendered_edited_at from the framing's editedAt so clients can
-    skip re-rendering when the burn already matches the latest edit.
+    Also stores edited_at (the editedAt of the edits that were rendered) as
+    rendered_edited_at, so clients can skip re-rendering when the burn already
+    matches the latest edit. The client sends it because the saved framing may
+    have changed since the render started.
     """
     output_dir = _job_dir(req.job_id)
     filename = os.path.basename(req.filename)
@@ -2833,16 +2836,13 @@ async def apply_render(req: ApplyRenderRequest):
 
     new_video_url = _video_url(req.job_id, filename)
 
-    # Match this burn to the framing revision that produced it (if any).
-    edited_at = _load_framing(output_dir, req.clip_index).get('editedAt')
-
     try:
         meta_path, data = _load_metadata(output_dir)
         clips = (data or {}).get('shorts', [])
         if req.clip_index < len(clips):
             clips[req.clip_index]['video_url'] = new_video_url
-            if edited_at:
-                clips[req.clip_index]['rendered_edited_at'] = edited_at
+            if req.edited_at:
+                clips[req.clip_index]['rendered_edited_at'] = req.edited_at
             _write_json(meta_path, data, indent=2)
     except Exception as e:
         print(f"⚠️ apply-render: failed to update metadata.json: {e}")
@@ -2850,13 +2850,13 @@ async def apply_render(req: ApplyRenderRequest):
     job = jobs.get(req.job_id)
     if job and job.get('result') and req.clip_index < len(job['result'].get('clips', [])):
         job['result']['clips'][req.clip_index]['video_url'] = new_video_url
-        if edited_at:
-            job['result']['clips'][req.clip_index]['rendered_edited_at'] = edited_at
+        if req.edited_at:
+            job['result']['clips'][req.clip_index]['rendered_edited_at'] = req.edited_at
         _persist_result(req.job_id)  # keep the on-disk snapshot in sync with edits
 
     out = {"success": True, "new_video_url": new_video_url}
-    if edited_at:
-        out["rendered_edited_at"] = edited_at
+    if req.edited_at:
+        out["rendered_edited_at"] = req.edited_at
     return out
 
 # Generic asset upload (B4): the editor's Audio and B-Roll panels post their own

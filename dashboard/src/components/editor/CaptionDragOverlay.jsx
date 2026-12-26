@@ -9,8 +9,8 @@ import usePlayerFrame from './usePlayerFrame';
  * normalized center (x, y) on the subtitle config, overriding the
  * top/middle/bottom preset.
  *
- * Movement is live: each pointermove dispatches a *transient* SET_SUBTITLES
- * (no undo-history entry) via rAF, so the real Remotion caption follows the
+ * Movement is live: each pointermove dispatches a *transient* placement
+ * update (no undo-history entry) via rAF, so the real Remotion caption follows the
  * cursor 1:1 and feels smooth. Pointer release commits one history entry.
  *
  * The center is clamped to a reel-safe zone (the centred rect TikTok / Reels /

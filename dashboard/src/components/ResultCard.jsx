@@ -5,6 +5,7 @@ import { captureError, track } from '../analytics';
 import RemotionPreview from './RemotionPreview';
 import { PlatformIcon, YoutubeVisibility } from './social';
 import { overlayCaptions, prepareClipFile } from '../lib/renderClip';
+import { saveVideo } from '../lib/saveVideo';
 import { postClip } from '../lib/social';
 import { outputDurationFrames } from '@remotion-src/lib/edl';
 import { loadDefaultCaptionStyle } from './editor/useEditorState';
@@ -231,18 +232,7 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
         setDownloadError(null);
         try {
             const prepared = await ensureRenderedFile();
-            const response = await fetch(prepared.downloadUrl);
-            if (!response.ok) throw new Error('Download failed');
-            const blob = await response.blob();
-            const url = window.URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.style.display = 'none';
-            a.href = url;
-            a.download = `clip-${index + 1}.mp4`;
-            document.body.appendChild(a);
-            a.click();
-            window.URL.revokeObjectURL(url);
-            document.body.removeChild(a);
+            await saveVideo(prepared.downloadUrl, `clip-${index + 1}.mp4`);
             track('clip_download_completed', { result_category: 'downloaded' });
         } catch (err) {
             console.error('Download error:', err);
