@@ -1388,8 +1388,10 @@ def _copy_local_file(src: str, dest: str) -> None:
     change or break whenever the user saved over their own file.
     """
     if sys.platform == "darwin":
-        # -c clones on APFS (no data copied) and falls back to a normal copy.
-        subprocess.run(["/bin/cp", "-c", src, dest], check=True, capture_output=True)
+        # -c clones on APFS (no data copied). It can refuse a file on another
+        # drive, which then gets a normal copy.
+        if subprocess.run(["/bin/cp", "-c", src, dest], capture_output=True).returncode:
+            shutil.copyfile(src, dest)
         os.chflags(dest, 0)  # a Finder-locked source must not make our copy undeletable
         os.utime(dest)  # the upload sweep goes by age, and a clone keeps the old date
     else:
@@ -1418,7 +1420,7 @@ def hand_over_local_file(request: Request, path: str = Body(..., embed=True)):
         if os.path.getsize(path) > MAX_FILE_SIZE_MB * 1024 * 1024:
             raise HTTPException(status_code=413, detail=f"File too large. Max size {MAX_FILE_SIZE_MB}MB")
         _copy_local_file(path, dest)
-    except (OSError, ValueError, subprocess.CalledProcessError) as e:
+    except (OSError, ValueError) as e:
         if os.path.exists(dest):
             os.remove(dest)
         raise HTTPException(status_code=400, detail=f"Could not copy the file ({type(e).__name__})")

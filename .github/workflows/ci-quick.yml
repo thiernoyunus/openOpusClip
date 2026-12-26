@@ -1,0 +1,34 @@
+# Temporary: small Mac checks. Never merge.
+name: CI quick
+on:
+  push:
+    branches: [claude/project-thread-ev3w7q-ci-proof]
+permissions:
+  contents: read
+jobs:
+  quick:
+    if: ${{ contains(github.event.head_commit.message, '[quick]') }}
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - name: Copy from an external drive (252)
+        run: python ci-proof/copy_check.py
+      - name: Two OpenMP libraries
+        if: ${{ !cancelled() }}
+        run: |
+          pip install -q "numpy<2" torch==2.2.2 faster-whisper==1.2.1 ctranslate2 2>&1 | tail -2
+          pip list 2>/dev/null | grep -i "ctranslate2\|torch\|faster"
+          SP=$(python -c "import site;print(site.getsitepackages()[0])")
+          find "$SP" -name 'libiomp5*' -exec ls -la {} \;
+          say -o /tmp/a.aiff "Hello there. This is a small test of the speech model." || true
+          ls -la /tmp/a.aiff
+          echo "== as installed"; python ci-proof/omp.py torch; echo "exit $?"
+          python ci-proof/omp.py whisper; echo "exit $?"
+          for f in torch/lib/libiomp5.dylib functorch/.dylibs/libiomp5.dylib; do [ -f "$SP/$f" ] && ln -sfn ../../ctranslate2/.dylibs/libiomp5.dylib "$SP/$f"; done
+          echo "== one shared library"; python ci-proof/omp.py torch; A=$?; echo "exit $A"
+          python ci-proof/omp.py whisper; B=$?; echo "exit $B"
+          exit $((A+B))
+        shell: bash {0}
