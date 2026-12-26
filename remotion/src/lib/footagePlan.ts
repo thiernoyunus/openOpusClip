@@ -66,6 +66,8 @@ export const footagePlan = (props: ShortVideoProps): FootagePlan => {
     framing.sourceVolume ?? (framing.music ? framing.music.originalVolume : 1);
   const tracks = new Map((faceTracks ?? []).map((t) => [t.id, t]));
 
+  const tall = Math.abs(width / height - 9 / 16) < 0.01;
+
   for (const range of placedClips(framing, fps)) {
     const clip = range.clip;
     const srcFrame = (f: number) =>
@@ -98,7 +100,7 @@ export const footagePlan = (props: ShortVideoProps): FootagePlan => {
       });
     };
 
-    if (!clip.manualCrop && clip.layout === "fit") {
+    if (tall && !clip.manualCrop && clip.layout === "fit") {
       if (source.height / source.width > height / width) return no("tall source");
       whole(0, 0, width, height);
       // FitFrame's background is the same picture zoomed 1.3x around the middle.
@@ -115,7 +117,8 @@ export const footagePlan = (props: ShortVideoProps): FootagePlan => {
       continue;
     }
 
-    const single = clip.manualCrop || clip.layout === "fill";
+    // Only a 9:16 canvas uses the layouts; any other shows one crop of the source.
+    const single = !tall || clip.manualCrop || clip.layout === "fill";
     const panels = panelsForLayout(single ? "fill" : clip.layout, width, height);
     if (!single && panels.length === 1) return no(`layout ${clip.layout}`);
     for (const [i, panel] of panels.entries()) {
@@ -129,7 +132,9 @@ export const footagePlan = (props: ShortVideoProps): FootagePlan => {
       const cropAt = (frame: number): CropRect => {
         if (pinned) return pinned;
         const center = () => centerCrop(aspect, source.width, source.height);
-        if (single) return interpolateCrop(clip.cameraKeyframes, frame) ?? center();
+        if (single && tall) return interpolateCrop(clip.cameraKeyframes, frame) ?? center();
+        // As wide as the source, or wider: nothing to follow.
+        if (single && aspect >= source.width / source.height - 1e-3) return { x: 0, y: 0, w: 1, h: 1 };
         const face = smoothedFaceRect(track, frame, {
           from: range.sourceStart,
           to: range.sourceEnd,
