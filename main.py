@@ -3438,6 +3438,10 @@ if __name__ == '__main__':
                     model='opencv',
                 ) from e
 
+            cues = (clip.get('translation') or {}).get('cues')
+            if cues:
+                inject_translated_subtitles(clip_framing_path, cues)
+
             print(f"   ✅ Clip {i+1} ready: {clip_final_path}")
             return True
 
@@ -3532,11 +3536,6 @@ if __name__ == '__main__':
             print(f"❌ {len(shorts) - ok} clip(s) failed; failing the job so no broken clip links are served.")
             sys.exit(2)
         if translate_clips:
-            for i, clip in enumerate(shorts):
-                cues = (clip.get('translation') or {}).get('cues')
-                framing_path = os.path.join(output_dir, f"{video_title}_clip_{i+1}.framing.json")
-                if cues and os.path.exists(framing_path):
-                    inject_translated_subtitles(framing_path, cues)
             print(f"🌐 Translated captions added to {len(shorts)} clip(s).")
 
     report_stage("finalize", "start")
