@@ -4,6 +4,7 @@ import {
     ChevronLeft, ChevronRight, Globe, ExternalLink, Pencil, RotateCcw, Check, Plus
 } from 'lucide-react';
 import { PlatformIcon, YoutubeVisibility } from './social';
+import BlurScrim from './BlurScrim';
 import { prepareClipFile } from '../lib/renderClip';
 import { postClip } from '../lib/social';
 
@@ -416,7 +417,7 @@ export default function ScheduleWeekModal({ isOpen, onClose, clips, jobId, zerni
     const labelClass = 'block text-[11px] font-medium text-muted uppercase tracking-wider mb-2';
 
     return (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-[fadeIn_0.2s_ease-out]">
+        <BlurScrim tint="bg-black/80" className="z-[100] p-4 animate-[fadeIn_0.2s_ease-out]">
             <div className="w-full max-w-2xl max-h-[calc(100vh-32px)] rounded-xl border border-edge bg-surface shadow-2xl flex flex-col overflow-hidden">
                 {/* Header */}
                 <div className="flex items-center justify-between gap-3 px-5 h-14 border-b border-edge shrink-0">
@@ -881,6 +882,6 @@ export default function ScheduleWeekModal({ isOpen, onClose, clips, jobId, zerni
                     )}
                 </div>
             </div>
-        </div>
+        </BlurScrim>
     );
 }
