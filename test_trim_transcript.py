@@ -1,7 +1,10 @@
 """Only the trimmed part of a long video is transcribed; the rest on request."""
+import asyncio
 import json
 import os
 import subprocess
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -99,6 +102,10 @@ def project(tmp_path, monkeypatch):
     return meta
 
 
+def _finished(code, log=b""):
+    return SimpleNamespace(returncode=code, communicate=lambda: (log, None))
+
+
 def test_complete_keeps_edits_made_meanwhile(project, monkeypatch):
     def run(cmd, env=None, **kw):
         assert cmd[cmd.index("--whisper-model") + 1] == "small"
@@ -108,9 +115,9 @@ def test_complete_keeps_edits_made_meanwhile(project, monkeypatch):
         project.write_text(json.dumps(meta))
         with open(cmd[cmd.index("--transcribe-out") + 1], "w") as f:
             json.dump({"segments": [1, 2]}, f)
-        return SimpleNamespace(returncode=0, stdout=b"")
+        return _finished(0)
 
-    monkeypatch.setattr(app.subprocess, "run", run)
+    monkeypatch.setattr(app.subprocess, "Popen", run)
     app._complete_transcript("job")
     meta = json.loads(project.read_text())
     assert meta["transcript"] == {"segments": [1, 2]}
@@ -121,10 +128,39 @@ def test_complete_keeps_edits_made_meanwhile(project, monkeypatch):
 
 def test_failed_completion_changes_nothing(project, monkeypatch):
     before = project.read_text()
-    monkeypatch.setattr(app.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1, stdout=b"no disk"))
+    monkeypatch.setattr(app.subprocess, "Popen", lambda *a, **k: _finished(1, b"no disk"))
     with pytest.raises(RuntimeError, match="no disk"):
         app._complete_transcript("job")
     assert project.read_text() == before
+
+
+def test_deleting_the_project_stops_the_writing_down(project, monkeypatch):
+    real = app.subprocess.Popen
+    started = []
+
+    def slow(cmd, **kw):
+        started.append(real([app.sys.executable, "-c", "import time; time.sleep(60)"], **kw))
+        return started[0]
+
+    monkeypatch.setattr(app.subprocess, "Popen", slow)
+    failed = []
+
+    def fill():
+        try:
+            app._complete_transcript("job")
+        except RuntimeError as e:
+            failed.append(e)
+
+    worker = threading.Thread(target=fill)
+    worker.start()
+    while "job" not in app._transcript_processes:
+        time.sleep(0.01)
+    monkeypatch.setattr(app.subprocess, "Popen", real)
+    result = asyncio.run(app.delete_job("job"))
+    worker.join(20)
+    assert result["cancelled"] and result["removed"]
+    assert started[0].poll() is not None and failed
+    assert not project.parent.exists() and not app._transcript_processes
 
 
 def test_picker_asks_for_the_rest(project, monkeypatch):

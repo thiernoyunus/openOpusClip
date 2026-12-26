@@ -606,7 +606,7 @@ async def lifespan(app: FastAPI):
         # Running jobs are in their own process group (run_job), so a Ctrl-C on
         # the server no longer reaches them. Stop them here instead of leaving
         # orphaned ffmpeg/yt-dlp behind.
-        for running_id in list(jobs):
+        for running_id in {*jobs, *_transcript_processes}:
             kill_job_process(running_id)
         _stop_whisper_worker()
         watchdog_task.cancel()
@@ -1422,7 +1422,8 @@ def kill_process_tree(process, grace_seconds: float = 5.0) -> bool:
 
 def kill_job_process(job_id: str) -> bool:
     """kill_process_tree for a job id. Safe on a job that never started."""
-    return kill_process_tree((jobs.get(job_id) or {}).get('process'))
+    writing = kill_process_tree(_transcript_processes.get(job_id))
+    return kill_process_tree((jobs.get(job_id) or {}).get('process')) or writing
 
 
 @app.delete("/api/jobs/{job_id}")
@@ -2039,6 +2040,7 @@ EXTEND_MAX_SECONDS = 120.0
 # video (main.transcribe_part). The rest is written down here, once, the first
 # time something needs it: the Extend picker's button, or "Generate more clips".
 _transcript_fills: Dict[str, Dict] = {}  # job_id -> {"status": "running"|"error", ...}
+_transcript_processes: Dict[str, subprocess.Popen] = {}
 _transcript_fill_lock = threading.Lock()
 # Held while a project's metadata file is read, changed and written back, so an
 # edit saved while the rest is being written down is never lost.
@@ -2059,14 +2061,18 @@ def _complete_transcript(job_id: str) -> None:
         if partial.get("backend"):
             env["WHISPER_BACKEND"] = partial["backend"]
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 [sys.executable, "-u", os.path.join(os.path.dirname(os.path.abspath(__file__)), "main.py"),
                  "-i", os.path.join(output_dir, "original.mp4"),
                  "--whisper-model", partial.get("whisper_model") or "base",
                  "--transcribe-out", out],
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+            _transcript_processes[job_id] = proc  # deleting the project stops it
+            if not os.path.isdir(output_dir):  # deleted just now
+                kill_process_tree(proc)
+            log, _ = proc.communicate()
             if proc.returncode != 0:
-                raise RuntimeError(f"transcription failed: {proc.stdout.decode(errors='replace')[-500:]}")
+                raise RuntimeError(f"transcription failed: {log.decode(errors='replace')[-500:]}")
             with open(out) as f:
                 full = json.load(f)
             # Read again: the project may have been edited meanwhile.
@@ -2075,6 +2081,7 @@ def _complete_transcript(job_id: str) -> None:
                 meta["transcript"] = full
                 _write_json(meta_path, meta, indent=2)
         finally:
+            _transcript_processes.pop(job_id, None)
             with suppress(OSError):
                 os.remove(out)
 
