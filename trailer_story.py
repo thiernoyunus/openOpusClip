@@ -225,6 +225,9 @@ RULES
 - Read it in order as a script: a stranger with no video must never get lost. A line with "this", "that", "he" or "it" is only allowed when the line before says what is meant.
 - {lead_rule}
 - THE FIRST LINE is the most surprising, specific sentence, clear on its own. Not a question, not a definition, not a greeting.
+- FLIP WHAT THEY EXPECT. Ask what a viewer expects this person to say, and open on the line that goes the other way.
+- ANSWER THE DOUBT. After each strong line, a viewer thinks "says who?", "so what?" or "is that really true?". The next line deals with that doubt: the credential, the detail, the pushback.
+- HOOK THEM AGAIN. Where interest could drop, about every 15 seconds, a line on the same topic opens a new question. Leave two or three questions open by the end, not only the last one.
 - EVERYONE WHO ARGUES IS INTRODUCED. Someone who speaks twice needs a line that says who they are, or gives their place to someone who has one.
 - EVERY MOMENT IS A FINISHED THOUGHT: it starts where a sentence starts and stops where one ends. Only the very last may stop earlier.
 - An answer only ever follows the question it really replied to.
@@ -276,6 +279,7 @@ ASK YOURSELF, MOMENT BY MOMENT:
 - Does each line follow from the one before, or did I get lost? Do I know who is talking and why I should care?
 - Is this voice really this person? Check it against the lines below.
 - Is any moment weak, vague, repeated, off the topic, or only there to fill time? Swap it for a stronger line, or cut it.
+- At which second would I click away? Put a stronger line there. How many reasons do I have to watch the episode? One is not enough.
 - Does the last line leave me needing the answer, and did anything earlier give it away?
 
 {rules}
