@@ -1,4 +1,4 @@
-import { startFailureLogs } from './lib/startProcessing';
+import { startFailure } from './lib/startProcessing';
 import { useState, useEffect, useRef } from 'react';
 import { Scissors, Youtube, Instagram, Check, Settings, ArrowLeft, X, Terminal, Shield, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, Trash2, Film, Captions, Compass, Languages } from 'lucide-react';
 import KeyInput from './components/KeyInput';
@@ -102,7 +102,7 @@ const finishedPatch = (data, id) => {
       status: 'complete',
       clipCount: data.result?.clips?.length || saved?.clipCount || 0,
       cost: data.result?.cost_analysis?.total_cost ?? saved?.cost ?? null,
-    } : { status: 'failed' }),
+    } : { status: 'failed', failureTitle: data.failure?.title, readyClips: data.failure?.ready || 0 }),
     durationSeconds: data.duration_seconds ?? saved?.durationSeconds ?? secondsSince(saved?.createdAt),
     elapsedSeconds: data.elapsed_seconds ?? saved?.elapsedSeconds ?? null,
   };
@@ -207,6 +207,8 @@ function App() {
   // Stage a failed job can resume from ('analyze' | 'transcribe' | 'download'),
   // or null when it can't be retried (see /api/jobs/{id}/retry).
   const [retryFrom, setRetryFrom] = useState(null);
+  // Why the open job failed, in plain words (failures.py explain_job).
+  const [failure, setFailure] = useState(null);
   const [retryBusy, setRetryBusy] = useState(false);
   const [retryError, setRetryError] = useState(null);
   const youtubeBridgeAvailable = Boolean(window.openOpusYouTube?.signIn);
@@ -387,6 +389,7 @@ function App() {
             setStatus(data.status === 'completed' ? 'complete' : data.status === 'failed' ? 'error' : 'processing');
             setYoutubeAuthRequired(data.status === 'failed' && isYouTubeAuthFailure(data));
             setRetryFrom(data.status === 'failed' ? (data.retry_from || null) : null);
+            setFailure(data.failure || null);
             const recoveredDone = data.status === 'completed' || data.status === 'failed';
             setProjects(updateProject(session.jobId, recoveredDone
               ? finishedPatch(data, session.jobId)
@@ -598,9 +601,8 @@ function App() {
               setStatus('error');
               setYoutubeAuthRequired(isYouTubeAuthFailure(data));
               setRetryFrom(data.retry_from || null);
+              setFailure(data.failure || null);
               setGeneratingMore(false);
-              const errorMsg = data.error || (data.logs && data.logs.length > 0 ? data.logs[data.logs.length - 1] : "Process failed");
-              setLogs(prev => [...prev, "Error: " + errorMsg]);
             }
           } else {
             setProjects(updateProject(id, {
@@ -803,6 +805,7 @@ function App() {
     }
     setYoutubeAuthRequired(false);
     setRetryFrom(null);
+    setFailure(null);
     setRetryError(null);
     track('process_started', {
       source_category: data.type === 'url' ? 'remote_video' : data.type === 'files' ? 'local_files' : 'local_file',
@@ -839,7 +842,8 @@ function App() {
     }
     if (!activeJobId) {
       setStatus('error');
-      setLogs(startFailureLogs(failures[0].error));
+      setFailure(startFailure(failures[0].error));
+      setLogs([`Error starting job: ${failures[0].error.message}`]);
       return queued;
     }
     if (data.type === 'files') setLogs([`Queued ${queued.length} videos. They will process in parallel up to the server limit.`]);
@@ -881,6 +885,7 @@ function App() {
         setLogs(['Retrying...']);
         setYoutubeAuthRequired(false);
         setRetryFrom(null);
+        setFailure(null);
       }
     } catch (e) {
       captureError(e, { area: 'process_retry' });
@@ -969,6 +974,7 @@ function App() {
             setStatus('error');
             setYoutubeAuthRequired(isYouTubeAuthFailure(data));
             setRetryFrom(data.retry_from || null);
+            setFailure(data.failure || null);
             setProjects(updateProject(p.id, finishedPatch(data, p.id)));
           } else {
             setStatus('processing');
@@ -1006,17 +1012,18 @@ function App() {
         setProjects(updateProject(p.id, finishedPatch(data, p.id)));
       } else if (data.status === 'failed') {
         // Show the failure (and Retry, when the job can resume) instead of an
-        // empty results grid.
-        setResults(null);
+        // empty results grid. Its finished clips are one click away from there.
+        setResults(data.result || null);
         setStatus('error');
         setLogs(data.logs?.length ? data.logs : ['This job failed.']);
         setYoutubeAuthRequired(isYouTubeAuthFailure(data));
         setRetryFrom(data.retry_from || null);
+        setFailure(data.failure || null);
         setRetryError(null);
         setProcessingMedia(null);
         setViewingResults(false);
         setShowProcessingModal(true);
-        setProjects(updateProject(p.id, { status: 'failed' }));
+        setProjects(updateProject(p.id, finishedPatch(data, p.id)));
       } else if (data.status === 'processing' || data.status === 'queued') {
         setStatus('processing');
         setLogs(data.logs || []);
@@ -1106,15 +1113,17 @@ function App() {
           )}
           {failed && (
             <div className="absolute inset-0 bg-black/55 flex items-center justify-center">
-              <span className="flex items-center gap-1.5 text-red-400 text-xs"><AlertTriangle size={13} /> Failed</span>
+              <span className={`flex items-center gap-1.5 text-xs ${p.readyClips ? 'text-amber-300' : 'text-red-400'}`}>
+                <AlertTriangle size={13} /> {p.readyClips ? 'Partly done' : 'Failed'}
+              </span>
             </div>
           )}
         </ProjectThumb>
         <div className="mt-2">
           <div className="ph-mask text-xs text-fg truncate group-hover:text-white transition-colors">{p.title}</div>
           <div className="flex items-center justify-between mt-1">
-            <span className="text-[11px] text-muted">
-              {proc ? 'Processing' : failed ? 'Failed' : `${p.clipCount} clip${p.clipCount === 1 ? '' : 's'}`}
+            <span className="text-[11px] text-muted truncate" title={failed ? p.failureTitle : undefined}>
+              {proc ? 'Processing' : failed ? (p.failureTitle || 'Failed') : `${p.clipCount} clip${p.clipCount === 1 ? '' : 's'}`}
               {durationLabel ? ` · ${proc ? 'running ' : ''}${durationLabel}` : ''}
             </span>
             {p.cost != null && (
@@ -1683,6 +1692,8 @@ function App() {
           logs={logs}
           status={status}
           duration={activeDuration}
+          failure={failure}
+          onOpenSettings={() => { setShowProcessingModal(false); setActiveTab('settings'); }}
           youtubeAuthRequired={youtubeAuthRequired}
           canRetryYouTube={processingMedia?.type === 'url'}
           youtubeAuthBusy={youtubeAuthBusy}

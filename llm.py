@@ -421,6 +421,11 @@ def _json_or_raise(resp, settings):
     return resp.json()
 
 
+_NO_CREDITS_RE = re.compile(r"insufficient.?(quota|balance|credit|funds)|credit balance is too low|"
+                            r"credits are depleted", re.IGNORECASE)
+_DAILY_LIMIT_RE = re.compile(r"per.?day", re.IGNORECASE)
+
+
 def is_retryable_provider_error(error):
     error_text = str(error).lower()
     retryable_markers = [
@@ -455,7 +460,7 @@ def is_permanent_error(error):
     text = str(error)
     if text in _PLAN_ERRORS.values():  # ChatGPT: plan limit reached, or no right to use it
         return not text.startswith("503")
-    if re.search(r"insufficient.?(quota|balance|credit|funds)|per.?day", text, re.IGNORECASE):
+    if _NO_CREDITS_RE.search(text) or _DAILY_LIMIT_RE.search(text):
         return True
     return re.match(r"(400|401|402|403|404)\b", text) is not None
 
@@ -467,14 +472,47 @@ def is_local(settings):
 
 
 def classify_provider_error(error):
-    """Map provider exceptions to stable, provider-neutral failure labels."""
+    """Map provider exceptions to stable, provider-neutral failure labels.
+    failures.py has the words for each."""
+    if getattr(error, "failure_code", None):
+        return error.failure_code
     if isinstance(error, OSError) and error.errno == errno.ENOSPC:
         return "disk_full"
+    if isinstance(error, httpx.TransportError) and not isinstance(error, httpx.ReadTimeout):
+        return "provider_offline"
+    if isinstance(error, chatgpt_auth.NotSignedIn):
+        return "provider_bad_key"
+    if str(error) == _PLAN_ERRORS["subscription_sharing_usage_limit_exceeded"]:
+        return "provider_usage_limit"
+    if str(error) == _PLAN_ERRORS["subscription_sharing_user_not_eligible"]:
+        return "provider_bad_key"
     error_text = str(error).lower()
+    # Errors start with the HTTP status (Gemini's too, see _json_or_raise).
+    status = re.match(r"(\d{3})\b", error_text)
+    status = int(status[1]) if status else None
+    if "is not running at" in error_text:  # main.py check_ai_first
+        return "provider_offline"
+    if status == 402 or _NO_CREDITS_RE.search(error_text):
+        return "provider_no_credits"
+    if status in (401, 403) or re.search(r"api.key.(not valid|invalid|expired)|invalid.api.key", error_text):
+        return "provider_bad_key"
+    if status in (400, 413) and re.search(r"context.(length|window)|too long|too many tokens|token count|"
+                                          r"maximum.{0,40}tokens", error_text):
+        return "provider_too_long"
+    if status == 404:
+        return "provider_model_missing"
+    if status in (400, 413, 422):
+        return "provider_request_error"
+    if _DAILY_LIMIT_RE.search(error_text) and "429" in error_text:
+        return "provider_usage_limit"
     if any(marker in error_text for marker in ("429", "rate limit", "resource_exhausted")):
         return 'provider_rate_limited'
     if any(marker in error_text for marker in ("timeout", "timed out")):
         return 'provider_timeout'
+    if status in (503, 529) or any(marker in error_text for marker in ("overloaded", "unavailable", "high demand")):
+        return 'provider_busy'
+    if status and status >= 500:
+        return 'provider_error'
     return 'provider_request_error'
 
 

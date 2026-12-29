@@ -109,7 +109,6 @@ const STAGES = [
 ];
 const STAGE_RE = /OPENSHORTS_STAGE:([a-z]+):(start|done)/i;
 const MODEL_RE = /OPENSHORTS_MODEL_DOWNLOAD:(start|done)/i;
-const DISK_FULL_RE = /^💾\s*((?:Not enough free disk space|OpenShorts ran out of disk space|Saving this video needs).*)$/u;
 
 // app.py appends a "Generate more clips" run to the first run's log, so the
 // earlier stages must not count towards it.
@@ -117,14 +116,24 @@ const MORE_CLIPS_LINE = 'Generating more clips...';
 
 // What the user should hear when a run has ended, or null when the clips speak
 // for themselves: a "Generate more clips" run that fell short (its last log line,
-// written by app.py _more_clips_summary), or clips left out because the disk is
-// nearly full (main.py's 📦 line).
+// written by app.py _more_clips_summary), or main.py's 📦 lines (a part of the video
+// that could not be searched, clips left out because the disk is nearly full).
 export function clipsNotice(logs) {
   const start = (logs || []).lastIndexOf(MORE_CLIPS_LINE);
   const run = (logs || []).slice(start + 1).map(String);
   const last = run.at(-1) || '';
   if (start >= 0 && !/^Added \d+ new clip\(s\)\.$/.test(last)) return last;
-  return run.find((line) => line.startsWith('📦 '))?.slice(3) || null;
+  return run.filter((line) => line.startsWith('📦 ')).map((line) => line.slice(3)).join(' ') || null;
+}
+
+// Why nothing seems to happen: the job is waiting for the AI or the internet and
+// goes on by itself. null when it isn't waiting.
+export function waitingNotice(logs) {
+  const last = String((logs || []).at(-1) || '');
+  if (!/Trying again in \d+s/.test(last)) return null;
+  return last.includes('📡')
+    ? 'The internet connection was lost. The app keeps trying and goes on by itself.'
+    : 'The AI is busy right now. The app keeps trying and goes on by itself.';
 }
 
 function scanLogs(allLogs) {
@@ -200,24 +209,6 @@ export function stagesFromLogs(logs, status) {
     clips.label = `${clips.label} (${reframed} done)`;
   }
   return rows;
-}
-
-// A plain-language reason when the job failed for a known cause, else null.
-// Only the error that actually stopped the job: walking back from the end,
-// a later failure with another code, or a switch to a backup engine after a
-// disk-space warning, means the warning isn't why the job stopped.
-const FAILURE_CODE_RE = /OPENSHORTS_FAILURE:[a-z]+:([a-z0-9_]+)/;
-const FALLBACK_RE = /falling back to/i;
-export function friendlyFailureFromLogs(logs) {
-  for (let i = (logs || []).length - 1; i >= 0; i--) {
-    const line = String(logs[i] || '');
-    const code = line.match(FAILURE_CODE_RE);
-    if (code && code[1] !== 'disk_full') return null;
-    if (FALLBACK_RE.test(line)) return null;
-    const m = line.match(DISK_FULL_RE);
-    if (m) return m[1];
-  }
-  return null;
 }
 
 // "1h 4m", "3m 12s" or "45s"; null when the time is unknown.

@@ -174,7 +174,8 @@ export default function TranslatePage({ onGoToSettings }) {
       {job.showModal && (
         <ProcessingModal
           {...job.modal}
-          canRetryYouTube={video.mode === 'url'}
+          onOpenSettings={onGoToSettings}
+          canRetryYouTube={!!job.modal.retryFrom || video.mode === 'url'}
           onYouTubeSignIn={() => job.signInToYouTube(submit)}
           doneTitle="Your subtitles are ready"
           doneText="Open the subtitle editor to check the translation"
