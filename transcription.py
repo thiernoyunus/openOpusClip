@@ -1,19 +1,24 @@
 import base64
+import contextlib
 import glob
 import importlib.util
 import json
 import re
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import os
 import platform
+import queue
 import socket as _socket
 import subprocess
 import sys
 import uuid
 import zlib
 from functools import lru_cache
+
+from ffmpeg_utils import media_duration
 
 
 WHISPER_MODELS = {"tiny", "base", "small", "medium", "large-v3-turbo"}
@@ -182,9 +187,9 @@ _MODEL_BUILD_LOCK = threading.Lock()
 _MODEL_CACHE = OrderedDict()
 _MODEL_CACHE_MAX = 2
 
-def _load_faster_whisper(model_size, device, compute_type):
+def _load_faster_whisper(model_size, device, compute_type, workers=1):
     from faster_whisper import WhisperModel
-    key = (model_size, device, compute_type)
+    key = (model_size, device, compute_type, workers)
     with _MODEL_BUILD_LOCK:
         model = _MODEL_CACHE.get(key)
         if model is not None:
@@ -200,7 +205,8 @@ def _load_faster_whisper(model_size, device, compute_type):
             print(f"🗑️  Evicted Whisper model {evicted_key[0]} from cache.", flush=True)
         # Given a name, WhisperModel asks Hugging Face on every load. A folder it just opens.
         model = WhisperModel(_verified_folder("faster-whisper", model_size) or model_size,
-                             device=device, compute_type=compute_type)
+                             device=device, compute_type=compute_type,
+                             **({"cpu_threads": 1, "num_workers": workers} if workers > 1 else {}))
         _MODEL_CACHE[key] = model
         return model
 
@@ -263,27 +269,117 @@ def _segment_dict(segment):
     }
 
 
+LEAD_SECONDS = 60       # speech a part hears again before its start, for context
+PART_SECONDS = 600      # long enough that hearing the lead again costs little
+MIN_PART_SECONDS = 180
+
+
+def _speech_workers():
+    """How many parts of a recording to transcribe side by side. Whisper keeps only
+    about 2 cores busy on one stream, however many threads it gets."""
+    if os.getenv("OPENSHORTS_SPEECH_WORKERS"):
+        return max(1, int(os.environ["OPENSHORTS_SPEECH_WORKERS"]))
+    cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    return min(8, cores)
+
+
+def _split_at_quiet(audio, parts, rate=16000):
+    """Cut points (samples) for `parts` pieces, each moved to the quietest 0.3 s
+    within 12 s of the even split, so no word is cut in half."""
+    import numpy as np
+    hop = rate // 20
+    cuts = [0]
+    for k in range(1, parts):
+        lo = max(0, len(audio) * k // parts - 12 * rate)
+        window = audio[lo:lo + 24 * rate]
+        power = np.square(window[:len(window) // hop * hop].reshape(-1, hop)).mean(axis=1)
+        quiet = np.convolve(power, np.ones(6), "valid").argmin()
+        cuts.append(lo + int(quiet + 3) * hop)
+    return cuts + [len(audio)]
+
+
+def _parallel_segments(model, audio, workers, language, options):
+    """Yield the segments of all parts in order, `workers` parts at a time."""
+    seconds = len(audio) / 16000
+    workers = min(workers, int(seconds // MIN_PART_SECONDS))
+    cuts = _split_at_quiet(audio, workers * max(1, round(seconds / PART_SECONDS / workers)))
+    stop = threading.Event()  # the caller gave up
+
+    def run(cut, end, out):
+        # Whisper writes better with the sentences before in view, so a part
+        # starts early and drops what the part before it already covers.
+        begin = max(0, cut - LEAD_SECONDS * 16000)
+        offset, cut_s, end_s = begin / 16000, cut / 16000, end / 16000
+        try:
+            for segment in model.transcribe(audio[begin:end], language=language, **options)[0]:
+                if stop.is_set():
+                    return
+                seg = _segment_dict(segment)
+                for item in (seg, *seg["words"]):
+                    item["start"] += offset
+                    item["end"] = min(item["end"] + offset, end_s)
+                if seg["start"] < cut_s:
+                    words = [w for w in seg["words"] if (w["start"] + w["end"]) / 2 >= cut_s]
+                    if not words:
+                        continue
+                    words[0]["start"] = max(words[0]["start"], cut_s)
+                    seg.update(words=words, start=words[0]["start"], text="".join(w["word"] for w in words))
+                out.put(seg)
+            out.put(None)
+        except BaseException as e:  # raised again by the caller
+            out.put(e)
+
+    with ThreadPoolExecutor(workers) as pool:
+        outs = [queue.Queue() for _ in cuts[1:]]
+        jobs = [pool.submit(run, *part) for part in zip(cuts, cuts[1:], outs)]
+        try:
+            for out in outs:
+                while (seg := out.get()) is not None:
+                    if isinstance(seg, BaseException):
+                        raise seg
+                    yield seg
+        finally:
+            stop.set()
+            for job in jobs:
+                job.cancel()
+
+
 def _transcribe_faster_whisper(video_path, model_size, on_segment=None):
     device, compute_type = _faster_whisper_device()
     print(f"🎙️  Transcribing with Faster-Whisper '{model_size}' ({device}/{compute_type})...")
-    model = _load_faster_whisper(model_size, device, compute_type)
     options = {"word_timestamps": True}
     if _vad_enabled():
         options["vad_filter"] = True
-    segments, info = model.transcribe(video_path, **options)
+    workers = 1
+    if device == "cpu" and (media_duration(video_path) or 0) >= 2 * MIN_PART_SECONDS:
+        workers = _speech_workers()
+    model = _load_faster_whisper(model_size, device, compute_type, workers)
+    if workers > 1:
+        from faster_whisper import decode_audio
+        audio = decode_audio(video_path)
+        # Sound can be shorter than the video.
+        workers = workers if len(audio) >= 2 * MIN_PART_SECONDS * 16000 else 1
+    if workers > 1:
+        # One language for the whole video, as a single pass picks it.
+        language, probability, _ = model.detect_language(audio, vad_filter=_vad_enabled())
+        info = {"language": language, "language_probability": probability}
+        segments = _parallel_segments(model, audio, workers, language, options)
+    else:
+        segments, info = model.transcribe(video_path, **options)
 
     transcript_segments = []
     full_text = ""
-    for segment in segments:
-        print(f"   [{segment.start:.2f}s -> {segment.end:.2f}s] {segment.text}")
-        seg = _segment_dict(segment)
-        transcript_segments.append(seg)
-        full_text += seg["text"] + " "
-        if on_segment:
-            on_segment(seg)
+    with contextlib.closing(segments):  # a cancelled job stops the other parts too
+        for segment in segments:
+            seg = segment if isinstance(segment, dict) else _segment_dict(segment)
+            print(f"   [{seg['start']:.2f}s -> {seg['end']:.2f}s] {seg['text']}")
+            transcript_segments.append(seg)
+            full_text += seg["text"] + " "
+            if on_segment:
+                on_segment(seg)
 
-    language = getattr(info, "language", None)
-    probability = getattr(info, "language_probability", None)
+    language = _field(info, "language")
+    probability = _field(info, "language_probability")
     if language and probability is not None:
         print(f"   Detected language '{language}' with probability {probability:.2f}")
 
