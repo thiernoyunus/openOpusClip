@@ -250,3 +250,21 @@ def test_ending_is_never_cut_inside_glued_words():
         w['start'] += .5; w['end'] += .5
     assert ts._land_ending([0, 1, 2], apart) == [0, 1, 2]
     assert abs(ts.pieces_of([0, 1, 2], apart, 9, ending=True)[-1][1] - .65) < 1e-6
+
+
+def test_a_dropped_not_at_the_start_comes_back():
+    words = [{'word': w, 'start': i * .3, 'end': i * .3 + .25}
+             for i, w in enumerate('Well yes. Not all investments are safe.'.split())]
+    sentences = ts.build_sentences(words)
+    kept = ts.pick_words(0, len(sentences) - 1, 'all investments are safe.', sentences, words)
+    assert ' '.join(words[k]['word'] for k in kept) == 'Not all investments are safe.'
+
+
+def test_ending_on_a_tag_question_is_a_problem_not_a_crash():
+    words, _ = transcript()
+    sentences = ts.build_sentences(words)
+    last = {'from': 1, 'to': 1, 'pieces': [(0, 3, [0])], 'keep': [0], 'job': 'hook'}
+    moments = [{**last, 'who': w, 'text': t} for w, t in (
+        ('guest', 'Bakeries fail.'), ('host', 'I see.'), ('guest', 'That makes sense, right?'))]
+    problems = ts.find_problems(moments, ts.parse_notes(NOTES, sentences), sentences, words, 9)
+    assert any('no open question' in p for p in problems)

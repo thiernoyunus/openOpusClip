@@ -402,8 +402,12 @@ def pick_words(from_i, to_i, quote, sentences, words):
             for tag, a, b, c, d in changes:
                 if tag == 'replace' and b - a <= 3 and d - c <= 3:
                     chosen.update(range(a, b))
-            # Put back a dropped stretch that would change what was said.
-            for x, y in zip(hit, hit[1:]):
+            # Put back a dropped stretch that would change what was said, also the
+            # start of the first sentence ("Not all investments are safe").
+            start = hit[0]
+            while start and not ends_sentence(words[window[start - 1]]['word']):
+                start -= 1
+            for x, y in [(start - 1, hit[0]), *zip(hit, hit[1:])]:
                 gone = said[x + 1:y]
                 if any(t in MEANING_WORDS or t.endswith("n't") for t in gone):
                     chosen.update(range(x + 1, y))
@@ -551,6 +555,8 @@ def find_problems(moments, notes, sentences, words, target):
     if not is_question(last['text']):
         asked = [i for i, t in enumerate(last['text'].split()) if t.endswith(QUESTION_MARKS)]
         reply = ' '.join(last['text'].split()[asked[-1] + 1:]) if asked else last['text']
+        if not reply:  # it stops on a tag ("..., right?"), which asks nothing
+            asked, reply = [], last['text']
         if not asked and not is_question(moments[-2]['text']):
             out.append(f"It ends on a statement with no open question before it ({quote(last)}). End on the "
                        "biggest question, or on that question and the first sentence of the reply.")
