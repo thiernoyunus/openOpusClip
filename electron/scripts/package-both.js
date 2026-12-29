@@ -85,8 +85,13 @@ async function main() {
   fs.mkdirSync(dist, { recursive: true });
   const disk = fs.statfsSync(dist);
   const freeGb = (disk.bavail * disk.bsize) / 1e9;
-  if (freeGb < MIN_FREE_GB) {
-    console.log(`  • ${freeGb.toFixed(0)} GB free (under ${MIN_FREE_GB}): packaging one Mac version at a time`);
+  // With a certificate file (CSC_LINK) electron-builder makes a temporary
+  // keychain that two runs at once would delete from under each other.
+  require('./load-env')();
+  const reason = process.env.CSC_LINK ? 'CSC_LINK is set'
+    : freeGb < MIN_FREE_GB ? `${freeGb.toFixed(0)} GB free (under ${MIN_FREE_GB})` : null;
+  if (reason) {
+    console.log(`  • ${reason}: packaging one Mac version at a time`);
     await build(['--arm64', '--x64'], '').done;
     return;
   }
