@@ -1,4 +1,4 @@
-# Temporary: 10WH model resume. Never merge.
+# Temporary: 10WH finished clips on Windows. Never merge.
 name: CI quick
 on:
   push:
@@ -6,42 +6,22 @@ on:
 permissions:
   contents: read
 jobs:
-  resume:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest]
-    runs-on: ${{ matrix.os }}
+  finish:
+    runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-        with: { ref: main, path: before }
+        with: { path: ci }
       - uses: actions/checkout@v4
-        with: { ref: claude/project-thread-ev3w7q-model-resume, path: after }
-      - uses: actions/checkout@v4
-        with: { ref: main, path: big }
+        with: { ref: claude/project-thread-ev3w7q-lazy, path: after }
       - uses: actions/setup-python@v5
         with: { python-version: '3.11' }
-      - run: pip -q install fastapi==0.136.1 httpx==0.28.1 python-multipart python-dotenv google-genai==1.75.0 "Pillow>=11" "numpy<2" pytest psutil faster-whisper
+      - run: pip -q install -r after/requirements-runtime.txt pytest
       - shell: bash
-        env: { PYTHONUTF8: '1', HF_HUB_DISABLE_PROGRESS_BARS: '1' }
+        env: { PYTHONUTF8: '1' }
         run: |
-          cat > cut.py <<'P'
-          import os, sys, time, subprocess, psutil, shutil
-          rx = lambda: psutil.net_io_counters().bytes_recv
-          home = os.path.abspath("hf é"); shutil.rmtree(home, ignore_errors=True)
-          wt = os.path.abspath(sys.argv[1]); env = {**os.environ, "HF_HOME": home, "PYTHONPATH": wt}
-          cmd = [sys.executable, "-c", "import transcription as t; t.ensure_model_downloaded('faster-whisper', 'small')"]
-          a, t = rx(), time.time(); p = subprocess.Popen(cmd, env=env, cwd=wt, stdout=subprocess.DEVNULL)
-          while rx() - a < 484e6 * .8 and p.poll() is None: time.sleep(.02)
-          p.kill(); p.wait(); print("  quit after", round((rx() - a) / 1e6), "MB", round(time.time() - t, 1), "s")
-          time.sleep(1); a, t = rx(), time.time()
-          r = subprocess.run(cmd, env=env, cwd=wt, capture_output=True, text=True, encoding="utf-8")
-          print("  retry:", round((rx() - a) / 1e6), "MB", round(time.time() - t, 1), "s, exit", r.returncode); print(r.stdout[-600:], r.stderr[-300:] if r.returncode else "")
-          left = [f for d, _, fs in os.walk(home) for f in fs if "partial" in f or "incomplete" in f]; print("  left behind:", left)
-          print("  on disk:", round(sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(home) for f in fs if not os.path.islink(os.path.join(d, f))) / 1e6), "MB")
-          print("  offline open:", subprocess.run([sys.executable, "-c", "from faster_whisper import WhisperModel as W; W('small', device='cpu', compute_type='int8'); print('model loads')"], env={**env, "HF_HUB_OFFLINE": "1"}, capture_output=True, text=True).stdout)
-          P
-          for off in 0 1; do export HF_HUB_DISABLE_SYMLINKS=$off; for v in after before; do echo "== $v, links off=$off"; python cut.py $v; done; done; unset HF_HUB_DISABLE_SYMLINKS
-          (cd after && python -m pytest -q test_model_resume.py test_model_check.py test_model_leftovers.py | tail -5)
-          (cd big && python -m pytest -q test_local_file.py | tail -5)
+          ffmpeg -version | head -1 || choco install -y ffmpeg --no-progress | tail -1
+          cd after && cp ../ci/ci-proof/win.py /tmp/win.py
+          python "$(cygpath -w /tmp/win.py)" 2>&1 | tail -60; a=${PIPESTATUS[0]}
+          python -m pytest -q test_finish_clip.py 2>&1 | tail -30; b=${PIPESTATUS[0]}
+          exit $((a+b))
