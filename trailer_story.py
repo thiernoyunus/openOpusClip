@@ -33,6 +33,7 @@ SENTENCE_END = ('.', '!', '…', '۔', '؛', '。', '！') + QUESTION_MARKS
 MAX_GAP = 0.25           # a longer silence between two kept words is cut out
 PAD_BEFORE = 0.05        # kept before the first word of a piece
 PAD_AFTER = 0.08         # ...and after its last word
+PAD_ENDING = 0.35        # ...and after the very last word, before the cut to black
 PAD_SENTENCE = 0.14      # ...a little more after a full stop, so it lands
 PAUSE_ENDS_SENTENCE = 1.2
 MAX_SENTENCE_WORDS = 40  # speech without full stops still needs splitting
@@ -216,7 +217,7 @@ RULES = """HOW THE REAL TRAILERS ARE BUILT (measured on five of them)
 2. WHO THIS IS, 3 to 8 seconds: a name with a result or years of experience, said by the host, or by the guest in their own words ("I spent fifteen years in...").
 3. ONE STORY OR ONE USEFUL IDEA, 10 to 20 seconds: a real thing that happened, or a rule the viewer can use, told so it makes sense. Include the turn: the doubt, the cost, the admission.
 4. RAPID QUESTIONS, 6 to 15 seconds. The host asks two to four short questions from different places in the episode, back to back, with no answers. This is what makes people need the episode. Each one presses on the same tension or on the guest ("How do you deal with the haters?"); never a biography question ("when did you decide to go abroad?"), never half a question.
-5. THE CUT TO BLACK, 2 to 6 seconds: the biggest question and the first words of the reply ("Number one, incredibly important, is..."), or a short answer that opens a bigger question ("Yes." "Why?"). The reply must be the one really given to that question, stopped before it says the answer.
+5. THE CUT TO BLACK, 2 to 6 seconds: the biggest question and the first words of the reply ("Number one, incredibly important, is..."), or a short answer that opens a bigger question ("Yes." "Why?"). The reply must be the one really given to that question, stopped before it says the answer. The best endings are the host's hardest question on the tension and a guest who starts a story, a list or a confession and gets cut off ("The other day someone asked me exactly that, and I said..."). A question the guest asks for effect is a weak ending.
 
 RULES
 - ONE TOPIC. Every line is about the topic above, and pushes the same tension further. A great line about something else is cut, even a moving one. Test: could you say in one sentence what this trailer is about?
@@ -287,7 +288,9 @@ Fix what is wrong and keep what works. {shape}"""
 
 def _brief(title, notes):
     title_line = (f'The episode goes out under this title: "{title}". The trailer has to prove it: '
-                  "the title's claim is heard early, in a speaker's own words.\n") if title else ''
+                  "the title's claim is heard early, in a speaker's own words. People clicked on that title, so "
+                  "it decides the subject: the first angle is the title's, even when another one looks stronger, "
+                  "and lines that say the title's own key words come first. It leaves open what the title promises.\n") if title else ''
     notes_line = f'The creator asks: "{notes}". Follow this where the episode allows it.\n' if notes else ''
     text = title_line + notes_line
     return text + '\n' if text else ''
@@ -419,7 +422,24 @@ def _finish_sentence(keep, words):
     return keep[:stops[-1] + 1] if stops and stops[-1] + 1 >= len(keep) / 2 else keep
 
 
-def pieces_of(keep, words, duration):
+def _land_ending(keep, words):
+    """The last word before the black must be heard whole. "And I said," runs
+    straight into "Well, ...": cutting between them clips both, so go on to the
+    next comma or stop when it is at most three words away."""
+    if not keep or len(keep) > 1 and ends_sentence(words[keep[-1]]['word']):
+        return keep
+    out = list(keep)
+    for k in range(keep[-1], min(keep[-1] + 4, len(words) - 1)):
+        if k > keep[-1]:
+            out.append(k)
+            if words[k]['word'].strip()[-1:] in ',;:.!?…':
+                return out
+        if float(words[k + 1]['start']) - float(words[k]['end']) >= 0.12:
+            return out
+    return keep
+
+
+def pieces_of(keep, words, duration, ending=False):
     """Back-to-back stretches [(start, end, [word index])] that hold the kept
     words and none of the pauses between them."""
     runs = []
@@ -435,6 +455,8 @@ def pieces_of(keep, words, duration):
         after = float(words[last + 1]['start']) if last + 1 < len(words) else duration
         s, e = float(words[first]['start']), float(words[last]['end'])
         pad = PAD_SENTENCE if ends_sentence(words[last]['word']) else PAD_AFTER
+        if ending and run is runs[-1]:
+            pad = PAD_ENDING
         # Never into a word that was left out.
         s2 = max(0.0, min(s, max(before, s - PAD_BEFORE)))
         e2 = min(duration, max(e, min(after, e + pad)))
@@ -461,7 +483,9 @@ def parse_cut(reply, sentences, words, duration, ids={}):
         keep = pick_words(*span, m.get('words'), sentences, words)
         if m is not raw[-1]:
             keep = _finish_sentence(keep, words)
-        pieces = pieces_of(keep, words, duration)
+        else:
+            keep = _land_ending(keep, words)
+        pieces = pieces_of(keep, words, duration, ending=m is raw[-1])
         if not pieces or seconds(pieces) < 0.6:
             continue
         kept = [k for _, _, run in pieces for k in run]
@@ -537,6 +561,9 @@ def find_problems(moments, notes, sentences, words, target):
         elif not asked and not 0 <= last['from'] - moments[-2]['to'] <= 4:
             out.append("The last reply does not answer the question before it in the episode. Use the real reply, or end on the question.")
 
+    if notes['kind'] == 'guest' and last['who'] == notes['guest'] and is_question(last['text']):
+        out.append(f"The ending is a question the guest asks for effect ({quote(last)}). End on the host's hardest "
+                   "question about the topic and the first words of the real reply.")
     if len(last['text'].split()) < 9 and re.search(r"(great|good|interesting|amazing) question", last['text'].lower()):
         out.append(f"The last line is politeness ({quote(last)}). End on the question, or on a reply that starts to answer it.")
     host_questions = [m for m in moments if (is_question(m['text']) or m['job'] == 'question') and m['who'] != notes['guest']]

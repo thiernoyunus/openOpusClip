@@ -239,3 +239,14 @@ def test_odd_sized_segments_join_in_a_folder_with_an_apostrophe(tmp_path):
     subprocess.run(concat_command(listing, joined), check=True, capture_output=True)
     assert int(cv2.VideoCapture(joined).get(cv2.CAP_PROP_FRAME_COUNT)) == 20
     assert os.path.getsize(joined) > 0
+
+
+def test_ending_is_never_cut_inside_glued_words():
+    said = [{'word': w, 'start': a, 'end': b} for w, a, b in (
+        ('And', 0, .1), ('I', .1, .15), ('said,', .15, .3), ('Well,', .3, .7), ('make', .7, .9), ('dua.', .9, 1.4))]
+    assert ts._land_ending([0, 1, 2], said) == [0, 1, 2, 3]
+    apart = [dict(w) for w in said]
+    for w in apart[3:]:
+        w['start'] += .5; w['end'] += .5
+    assert ts._land_ending([0, 1, 2], apart) == [0, 1, 2]
+    assert abs(ts.pieces_of([0, 1, 2], apart, 9, ending=True)[-1][1] - .65) < 1e-6
