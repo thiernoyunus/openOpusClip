@@ -96,16 +96,18 @@ const back = {};
 await session({}, async (a) => {
   await render(CLIPS[first]);
   for (const [n, b] of Object.entries(CLIPS)) {
+    fs.rmSync(path.join(job, 'remotion_0.reuse.json'), { force: true });
     const from = a.log().length;
     fast[n] = await render(b);
     const l = a.log().slice(from);
-    check(`${n}: took the new way`, /\[fast-export\] \d+ frames/.test(l), (l.match(/(normal export:|not possible)[^]*?\n[^]*?\n/) || [''])[0]);
+    check(`${n}: took the new way`, /\[fast-export\] \d+ of \d+ frames made/.test(l), (l.match(/(normal export:|not possible)[^]*?\n[^]*?\n/) || [''])[0]);
   }
   for (const [n, during, b] of [
     ['ffmpeg killed halfway', killAll('ffmpeg'), CLIPS[first]],
     ['browser killed halfway', killAll('chrome-headless-shell'), CLIPS[first]],
     ['style the new way cannot do', null, body(['fill'], { style: { template: 'blend-difference' } })],
   ]) {
+    fs.rmSync(path.join(job, 'remotion_0.reuse.json'), { force: true });
     const from = a.log().length;
     back[n] = await render(b, during);
     const l = a.log().slice(from);
