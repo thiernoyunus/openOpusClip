@@ -189,8 +189,8 @@ WRITE DOWN:
 1. people: everyone who speaks more than a few words: id (short, e.g. "host", "guest", "panelist1"), name (as it should be spelled, or null), role (host | guest | cohost | panelist), why_listen (their most specific credential, in a few words), labels (the speaker labels that are mostly this person, [] if there are none), clue (the sentence number that shows who they are).
 2. kind: "guest" when the episode is built around one or two people brought in as experts, "panel" when a group discusses and nobody is the main expert, "solo" for one voice.
 3. guest: the id of the main guest (null for panel or solo).
-4. angles: three different trailers this episode could have, best first. An interview about someone's life or work touches ten subjects, and a trailer about all of them is about nothing. An angle is ONE tension that people outside the show would argue about: a contradiction, an accusation, a price someone paid, a belief most people hold that the guest says is wrong. For each: tension (one plain sentence, at most 15 words, that names both sides), opening (the sentence numbers [from, to] of the guest's hardest line on it), story ([from, to] of one thing that really happened and shows it), ending ([from, to] of a question about it and the start of the reply). An angle must be narrow enough to be ONE yes-or-no question a viewer could answer out loud ("Should you quit a job that pays well?"). An umbrella such as "tradition versus real life" or "success versus happiness" is not an angle: everything fits under it, so the trailer wanders. Pick the single dispute under it that the episode argues hardest. Take only angles with a real story in them. Judge them by the opening line: would a stranger stop, or shrug? "We need more unity" is a shrug.
-   topic: the tension of the best angle, in at most eight words. central_question: that angle as the yes-or-no question.
+4. angles: three different trailers this episode could have, best first. An interview about someone's life or work touches ten subjects, and a trailer about all of them is about nothing. An angle is ONE tension that people outside the show would argue about: a contradiction, an accusation, a price someone paid, a belief most people hold that the guest says is wrong. For each: tension (one plain sentence, at most 15 words, that names both sides), opening (the sentence numbers [from, to] of the guest's hardest line on it), story ([from, to] of one thing that really happened and shows it), ending ([from, to] of a question about it and the start of the reply). Take only angles with a real story in them. Judge them by the opening line: would a stranger stop, or shrug? "We need more unity" is a shrug.
+   topic: the tension of the best angle, in at most eight words. central_question: the question that angle leaves open.
 5. skip: every sponsor read or ad, and the housekeeping (subscribe, welcome back, goodbye), as [from, to] sentence numbers. A host praising a product, offer or service with a link or code is an ad, even when it is the guest's.
 6. fixes: names, brands and terms the transcript clearly misheard, as {{"heard": "...", "correct": "..."}}, one word each. Look hard at foreign, religious and trade words that came out as an ordinary English word. Only when you are sure from the title or the context.
 7. candidates: the 35 to 45 strongest lines from the beginning, middle AND end of the episode. At least 20 of them belong to the best angle, including its opening, story and ending; the rest are the strongest lines on the other two. For each: from, to (sentence numbers, 1 to 5 sentences in a row that build one point), who (the id of the person speaking), job, why (at most 10 words).
@@ -221,14 +221,11 @@ RULES = """HOW THE REAL TRAILERS ARE BUILT (measured on five of them)
 5. THE CUT TO BLACK, 2 to 6 seconds: the biggest question and the first words of the reply ("Number one, incredibly important, is..."), or a short answer that opens a bigger question ("Yes." "Why?"). The reply must be the one really given to that question, stopped before it says the answer. The best endings are the host's hardest question on the tension and a guest who starts a story, a list or a confession and gets cut off ("The other day someone asked me exactly that, and I said..."). A question the guest asks for effect is a weak ending.
 
 RULES
-- ONE TOPIC. Every line is about the topic above, and pushes the same tension further. A great line about something else is cut, even a moving one. Test each moment, the rapid questions too: does it help a viewer argue about the central question? If you need a new sentence to explain why it is there, it is out. Fewer moments on one dispute beat ten on five.
+- ONE TOPIC. Every line is about the topic above, and pushes the same tension further. A great line about something else is cut, even a moving one. Test: could you say in one sentence what this trailer is about?
 - FEW THREADS, NOT MANY CLIPS. Parts 1 and 3 each come from ONE place in the episode: take sentences that really followed each other, so it flows like talk. Do not jump to a new subject every line.
 - Read it in order as a script: a stranger with no video must never get lost. A line with "this", "that", "he" or "it" is only allowed when the line before says what is meant.
 - {lead_rule}
 - THE FIRST LINE is the most surprising, specific sentence, clear on its own. Not a question, not a definition, not a greeting.
-- FLIP WHAT THEY EXPECT. Ask what a viewer expects this person to say, and open on the line that goes the other way.
-- ANSWER THE DOUBT. After each strong line, a viewer thinks "says who?", "so what?" or "is that really true?". The next line deals with that doubt: the credential, the detail, the pushback.
-- HOOK THEM AGAIN. Where interest could drop, about every 15 seconds, a line on the same topic opens a new question. Leave two or three questions open by the end, not only the last one.
 - EVERYONE WHO ARGUES IS INTRODUCED. Someone who speaks twice needs a line that says who they are, or gives their place to someone who has one.
 - EVERY MOMENT IS A FINISHED THOUGHT: it starts where a sentence starts and stops where one ends. Only the very last may stop earlier.
 - An answer only ever follows the question it really replied to.
@@ -280,7 +277,6 @@ ASK YOURSELF, MOMENT BY MOMENT:
 - Does each line follow from the one before, or did I get lost? Do I know who is talking and why I should care?
 - Is this voice really this person? Check it against the lines below.
 - Is any moment weak, vague, repeated, off the topic, or only there to fill time? Swap it for a stronger line, or cut it.
-- At which second would I click away? Put a stronger line there. How many reasons do I have to watch the episode? One is not enough.
 - Does the last line leave me needing the answer, and did anything earlier give it away?
 
 {rules}
