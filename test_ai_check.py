@@ -37,9 +37,12 @@ def fails(error):
     "404 NOT_FOUND. models/gemini-x is not found",
     "429 OpenAI error: insufficient_quota",
     "429 RESOURCE_EXHAUSTED. {'quotaId': 'GenerateRequestsPerDayPerProjectPerModel-FreeTier'}",
+    str(llm._plan_error({"code": "subscription_sharing_usage_limit_exceeded"}, 429)),
+    llm.chatgpt_auth.NotSignedIn("ChatGPT sign-in expired."),
+    str(llm._plan_error({"code": "subscription_sharing_user_not_eligible"}, 403)),
 ])
 def test_errors_that_stay_stop_the_job_first(monkeypatch, capsys, error):
-    use_ai(monkeypatch, fails(RuntimeError(error)))
+    use_ai(monkeypatch, fails(error if isinstance(error, Exception) else RuntimeError(error)))
     with pytest.raises(SystemExit):
         main.check_ai_first("analyze")
     assert "OPENSHORTS_FAILURE:analyze:provider_" in capsys.readouterr().out
@@ -48,6 +51,7 @@ def test_errors_that_stay_stop_the_job_first(monkeypatch, capsys, error):
 @pytest.mark.parametrize("error", [
     RuntimeError("503 UNAVAILABLE. The model is overloaded"),
     RuntimeError("500 INTERNAL"),
+    llm._plan_error({"code": "subscription_sharing_usage_unavailable"}, 503),
     RuntimeError("429 RESOURCE_EXHAUSTED. {'quotaId': 'GenerateRequestsPerMinutePerProject'}"),
     httpx.ConnectError("no internet"),
     KeyError("something new"),

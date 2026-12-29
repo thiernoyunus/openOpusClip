@@ -445,7 +445,11 @@ def is_temporary_error(error):
 def is_permanent_error(error):
     """Errors that waiting will not fix: a wrong key or model, no credits left,
     or a used-up daily limit. Unsure counts as no."""
+    if isinstance(error, chatgpt_auth.NotSignedIn):
+        return True
     text = str(error)
+    if text in _PLAN_ERRORS.values():  # ChatGPT: plan limit reached, or no right to use it
+        return not text.startswith("503")
     if re.search(r"insufficient.?(quota|balance|credit|funds)|per.?day", text, re.IGNORECASE):
         return True
     return re.match(r"(400|401|402|403|404)\b", text) is not None
