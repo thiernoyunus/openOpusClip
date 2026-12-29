@@ -12,7 +12,7 @@ import TranslatePage from './TranslatePage';
 import ProcessingModal from './components/ProcessingModal';
 import YouTubeAccess from './components/YouTubeAccess';
 import EditorView from './components/editor/EditorView';
-import { getProjects, addProject, updateProject, deleteProject, MISSING_FOLDER_PROMPT, phaseFromLogs, titleFromPayload, thumbFromPayload, coverFromString, fillProjectDetails, isToolProject, progressFromLogs, repairDarkThumbnails, formatJobDuration } from './lib/projectHistory';
+import { getProjects, addProject, updateProject, deleteProject, MISSING_FOLDER_PROMPT, moreClipsProblem, phaseFromLogs, titleFromPayload, thumbFromPayload, coverFromString, fillProjectDetails, isToolProject, progressFromLogs, repairDarkThumbnails, formatJobDuration } from './lib/projectHistory';
 import ProjectThumb from './components/ProjectThumb';
 import { getClipList, setClipList, addToClipList } from './lib/clipState';
 import { GEMINI_MODEL_STORAGE_KEY, getStoredGeminiModel } from './lib/geminiModels';
@@ -574,6 +574,7 @@ function App() {
               setStatus('complete');
               if (data.result) setResults(data.result);
               setGeneratingMore(false);
+              setClipNotice(moreClipsProblem(data.logs));
               // Quick-tool jobs land straight in the editor on the one clip.
               if (id === quickToolJobId && data.result?.clips?.length) {
                 setShowProcessingModal(false);

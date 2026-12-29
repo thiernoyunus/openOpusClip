@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
-import { checkResult, checkSource, sliceWorker, whyNotFast } from "../src/fast-export.js";
+import { checkResult, checkSource, mixIn, sliceWorker, whyNotFast } from "../src/fast-export.js";
 import { Resources } from "../src/fast-procs.js";
 import { cutOut } from "../src/fast-slice.js";
 import { addText, blurredBackdrop, darken, fillBlack, frameBytes, pasteWindow, textPicture } from "../src/pixels.js";
@@ -19,6 +19,9 @@ const props = (over: object = {}, framing: object = {}) => ({
 test("only exports the fast path can reproduce are let through", () => {
   assert.equal(whyNotFast(props()), null);
   assert.equal(whyNotFast(props({}, { broll: [], overlays: [], audio: [], music: null })), null);
+  for (const [width, height] of [[1080, 1080], [1080, 1350], [1920, 1080]]) assert.equal(whyNotFast(props({ width, height })), null);
+  assert.equal(whyNotFast(props({}, { audio: [{ url: "/a/b.mp3" }, { url: "/a/b.WAV" }], music: { url: "/a/c.m4a" } })), null);
+  assert.equal(whyNotFast(props({}, { overlays: [{ kind: "image", url: "/a/b.png" }] })), null);
   // What a real project saves (main.py and the editor).
   assert.equal(
     whyNotFast(
@@ -33,11 +36,12 @@ test("only exports the fast path can reproduce are let through", () => {
   const refused = [
     props({ framing: null }),
     props({ sourceVideoUrl: null }),
-    props({ height: 1080 }),
+    props({ height: 1081 }),
     props({ subtitles: { style: { template: "blend-difference" } } }),
     props({}, { broll: [{}] }),
-    props({}, { overlays: [{}] }),
-    props({}, { audio: [{}] }),
+    props({}, { overlays: [{ kind: "video", url: "/a/b.mp4" }] }),
+    props({}, { overlays: [{ kind: "image", url: "/a/b.gif" }] }),
+    props({}, { audio: [{ url: "/a/b.ogg" }] }),
     props({}, { music: { url: "x" } }),
     props({}, { clips: [{ layout: "somethingNew" }] }),
     props({}, { clips: [{ layout: "fill", somethingNew: 1 }] }),
@@ -68,6 +72,15 @@ test("unusual sources are refused", () => {
     assert.ok(checkSource(probe(v)), JSON.stringify(v));
   }
   assert.ok(checkSource(probe({}, null)));
+});
+
+test("added sounds land on their own frame and add up", () => {
+  const sum = new Int32Array(1600 * 2 * 2); // two frames at 30 fps
+  // One sample too many, as Remotion's rounding gives: must not spill into the next frame.
+  mixIn(sum, new Int16Array(1601 * 2).fill(20000), 0, 30);
+  mixIn(sum, new Int16Array(1600 * 2).fill(20000), 0, 30);
+  mixIn(sum, new Int16Array(1601 * 2).fill(5), 1, 30);
+  assert.deepEqual([sum[0], sum[3199], sum[3200], sum[6399]], [40000, 40000, 5, 5]);
 });
 
 const W = 16, H = 16;

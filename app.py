@@ -35,6 +35,7 @@ from transcription import WHISPER_ALIASES, WHISPER_MODELS
 import llm
 import translate as translate_mod
 import chatgpt_auth
+import keep_awake
 
 try:
     import keyring
@@ -188,7 +189,7 @@ jobs: Dict[str, Dict] = {}
 # is fine — a task is short-lived and the frontend polls it immediately after start.
 extend_tasks: Dict[str, Dict] = {}
 extend_tasks_lock = threading.Lock()
-concurrency_semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
+concurrency_semaphore = keep_awake.Semaphore(MAX_CONCURRENT_JOBS)
 
 
 def _request_ai(request: Request, allow_env_key: bool = False) -> "llm.LLMSettings":
@@ -606,7 +607,7 @@ async def lifespan(app: FastAPI):
         # Running jobs are in their own process group (run_job), so a Ctrl-C on
         # the server no longer reaches them. Stop them here instead of leaving
         # orphaned ffmpeg/yt-dlp behind.
-        for running_id in list(jobs):
+        for running_id in {*jobs, *_transcript_processes}:
             kill_job_process(running_id)
         _stop_whisper_worker()
         watchdog_task.cancel()
@@ -1422,7 +1423,8 @@ def kill_process_tree(process, grace_seconds: float = 5.0) -> bool:
 
 def kill_job_process(job_id: str) -> bool:
     """kill_process_tree for a job id. Safe on a job that never started."""
-    return kill_process_tree((jobs.get(job_id) or {}).get('process'))
+    writing = kill_process_tree(_transcript_processes.get(job_id))
+    return kill_process_tree((jobs.get(job_id) or {}).get('process')) or writing
 
 
 @app.delete("/api/jobs/{job_id}")
@@ -1443,6 +1445,10 @@ async def delete_job(job_id: str):
     # run_job_wrapper looks it up in `jobs` and skips it once it is gone.
     # Blocking waits (up to ~10s worst case) go to a thread so the event loop
     # keeps serving other requests.
+    if job_id in jobs:
+        # A stopped "more clips" run must not save its finished clips into the
+        # folder while it is being removed.
+        jobs[job_id]["deleting"] = True
     cancelled = await asyncio.to_thread(kill_job_process, job_id)
     # `missing`: there was no folder to delete (e.g. it was deleted in Finder /
     # Explorer). The app then asks before dropping the card, since a missing
@@ -1513,14 +1519,15 @@ async def delete_clip(job_id: str, clip_index: int):
     #    before any file goes: if this fails, nothing has been deleted.
     names = []
     try:
-        meta_path, data = _load_metadata(output_dir)
-        if data:
-            base_name = os.path.basename(meta_path).replace("_metadata.json", "")
-            names = _clip_file_names(output_dir, base_name, clip_index + 1, clip)
-            shorts = data.get("shorts") or []
-            if clip_index < len(shorts) and isinstance(shorts[clip_index], dict):
-                shorts[clip_index]["deleted"] = True
-                _write_json(meta_path, data, indent=2)
+        with _metadata_lock:
+            meta_path, data = _load_metadata(output_dir)
+            if data:
+                base_name = os.path.basename(meta_path).replace("_metadata.json", "")
+                names = _clip_file_names(output_dir, base_name, clip_index + 1, clip)
+                shorts = data.get("shorts") or []
+                if clip_index < len(shorts) and isinstance(shorts[clip_index], dict):
+                    shorts[clip_index]["deleted"] = True
+                    _write_json(meta_path, data, indent=2)
     except (OSError, ValueError) as e:
         raise HTTPException(status_code=500, detail=f"Could not delete this clip: {e}")
 
@@ -1564,47 +1571,51 @@ def _recover_aspect_ratio(output_dir: str, pattern: str = "*.framing.json") -> s
     return "9:16"
 
 
-def _merge_more_clips(job_id: str, output_dir: str, meta_path: str, scratch_dir: str) -> int:
-    """Append the clips produced in scratch_dir to a completed job's results.
+def _clip_finished(scratch_dir: str, stem: str, short: dict) -> bool:
+    """True when a "more clips" run completed this clip. main.py writes the
+    framing file last (a translated clip then gets its subtitles in it), so a
+    whole one means the clip's videos are whole too."""
+    if not all(os.path.isfile(os.path.join(scratch_dir, stem + suffix)) for suffix in (".mp4", "_source.mp4")):
+        return False
+    try:
+        with open(os.path.join(scratch_dir, stem + ".framing.json")) as f:
+            framing = json.load(f)
+    except (OSError, ValueError):
+        return False
+    return "subtitles" in framing or not (short.get("translation") or {}).get("cues")
 
-    All-or-nothing for the metadata: every scratch artifact is verified to
-    exist and moved into place BEFORE the metadata is rewritten (atomic
-    .tmp + os.replace). A partial failure can therefore never leave the
-    metadata pointing at missing files — it raises before touching it, and the
-    original clips stay intact and usable. Returns the number of clips added."""
+
+def _merge_more_clips(job_id: str, output_dir: str, meta_path: str, scratch_dir: str) -> tuple:
+    """Append the finished clips in scratch_dir to a completed job's results.
+    Returns (clips added, clips the run set out to make).
+
+    A clip that did not finish is left out and the ones after it move up, so
+    clip N of the metadata is always the file numbered N. The new files are in
+    place BEFORE the metadata is rewritten (atomically); if that fails they are
+    removed again, so the original clips stay as they were."""
     base_name = os.path.basename(meta_path).replace("_metadata.json", "")
 
     with open(meta_path) as f:
         data = json.load(f)
     existing = data.get("shorts", [])
-    E = len(existing)
 
     scratch_meta_path, scratch_data = _load_metadata(scratch_dir)
     if scratch_meta_path is None:
-        raise RuntimeError("more-clips run produced no metadata")
+        return 0, 0  # stopped before any moment was chosen
     scratch_base = os.path.basename(scratch_meta_path).replace("_metadata.json", "")
-    new_shorts = scratch_data.get("shorts", [])
-    if not new_shorts:
-        return 0
-
-    # 1. Plan every rename and verify sources exist FIRST (fail before touching
-    #    the live metadata if anything is missing). The final .mp4 is required;
-    #    source/framing are best-effort but a fresh run always writes all three.
+    planned = scratch_data.get("shorts", [])
+    new_shorts = []
     moves = []  # (src, dest)
-    for i in range(len(new_shorts)):
-        src_n, dest_n = i + 1, E + i + 1
+    for i, short in enumerate(planned):
+        stem = f"{scratch_base}_clip_{i + 1}"
+        if not _clip_finished(scratch_dir, stem, short):
+            continue
+        new_shorts.append(short)
+        dest_stem = f"{base_name}_clip_{len(existing) + len(new_shorts)}"
         for suffix in (".mp4", "_source.mp4", ".framing.json"):
-            src = os.path.join(scratch_dir, f"{scratch_base}_clip_{src_n}{suffix}")
-            dest = os.path.join(output_dir, f"{base_name}_clip_{dest_n}{suffix}")
-            if not os.path.exists(src):
-                if suffix == ".mp4":
-                    raise RuntimeError(f"missing new clip file: {os.path.basename(src)}")
-                continue
-            moves.append((src, dest))
-
-    # 2. Move all artifacts into place, then atomically rewrite the metadata.
-    for src, dest in moves:
-        shutil.move(src, dest)
+            moves.append((os.path.join(scratch_dir, stem + suffix), os.path.join(output_dir, dest_stem + suffix)))
+    if not new_shorts:
+        return 0, len(planned)
 
     data["shorts"] = existing + new_shorts
     # Sum token cost when both runs reported it in the expected shape.
@@ -1621,22 +1632,71 @@ def _merge_more_clips(job_id: str, output_dir: str, meta_path: str, scratch_dir:
                         ec[k] = ec.get(k, 0) + nc[k]
                     except TypeError:
                         pass
-    _write_json(meta_path, data, indent=2)
 
-    # 3. Rebuild the in-memory result from the full (merged) shorts list — robust
-    #    even if the job was resurrected from disk with a partial/empty one.
+    try:
+        for src, dest in moves:
+            shutil.move(src, dest)
+        # What is left is unfinished: on a full disk this makes room to save.
+        shutil.rmtree(scratch_dir, ignore_errors=True)
+        _write_json(meta_path, data, indent=2)
+    except Exception:
+        for _, dest in moves:
+            with suppress(OSError):
+                os.remove(dest)
+        raise
+
+    # Rebuild the in-memory result from the full (merged) shorts list — robust
+    # even if the job was resurrected from disk with a partial/empty one.
     job = jobs.get(job_id)
     if job is not None:
         job["result"] = _project_result(job_id, output_dir, meta_path, data)
 
-    return len(new_shorts)
+    return len(new_shorts), len(planned)
+
+
+# A "more clips" run that shows no progress for this long has hung. There is no
+# limit on the whole run: 10 long clips can take hours on a slow computer. The
+# longest silence of a healthy run is one AI request (llm.TIMEOUT, 10 minutes).
+MORE_CLIPS_STALL_SECONDS = 30 * 60
+
+
+def _more_clips_progress(job_id: str, scratch_dir: str):
+    """A value that changes for as long as the run is getting somewhere: new log
+    lines, or files that appear and grow. "still running" lines don't count,
+    main.py prints those for a hung ffmpeg too."""
+    logs = (jobs.get(job_id) or {}).get("logs") or []
+    lines = sum(1 for line in logs if " still running (" not in line)
+    sizes = []
+    for path in glob.glob(os.path.join(glob.escape(scratch_dir), "*")):
+        with suppress(OSError):  # a temporary file that was just removed
+            sizes.append((path, os.path.getsize(path)))
+    return lines, sorted(sizes)
+
+
+def _more_clips_summary(added: int, planned: int, code: Optional[str], stalled: bool) -> str:
+    """The last log line of a run, also shown above the clips (App.jsx)."""
+    if added and added == planned:
+        return f"Added {added} new clip(s)."
+    if stalled:
+        why = f" because the work stood still for {MORE_CLIPS_STALL_SECONDS // 60} minutes"
+    elif code == "disk_full":
+        why = " because the disk is full"
+    elif code == "provider_invalid_response":
+        why = " because the AI found no usable new moments"
+    elif (code or "").startswith("provider_"):
+        why = " because the AI request failed"
+    else:
+        why = ""
+    if added:
+        return f"Added {added} new clip(s). {planned - added} more could not be finished{why}."
+    return f"No new clips were added{why}. Your existing clips are unchanged."
 
 
 def _more_clips_worker(job_id: str, ai: "llm.LLMSettings"):
     """Blocking worker (runs in an executor thread): spawn main.py in more-clips
-    mode, stream its logs into the job, then merge the new clips. Always lands
-    the job back on 'completed' — a failed run must never damage existing
-    results."""
+    mode, stream its logs into the job, then merge the clips it finished, also
+    when the run failed or was stopped partway. Always lands the job back on
+    'completed' — a failed run must never damage existing results."""
     output_dir = os.path.join(OUTPUT_DIR, job_id)
     original_path = os.path.join(output_dir, "original.mp4")
     scratch_dir = os.path.join(output_dir, f"more_{uuid.uuid4().hex[:8]}")
@@ -1650,12 +1710,20 @@ def _more_clips_worker(job_id: str, ai: "llm.LLMSettings"):
     if job_id not in jobs:
         return  # deleted while waiting for a slot
     try:
+        # Left behind when the app was killed during an earlier run.
+        for leftover in glob.glob(os.path.join(glob.escape(output_dir), "more_" + "[0-9a-f]" * 8)):
+            shutil.rmtree(leftover, ignore_errors=True)
         os.makedirs(scratch_dir, exist_ok=True)
         meta_path, meta = _load_metadata(output_dir)
         if meta is None:
             _log("No metadata found; keeping existing clips unchanged.")
             return
         transcript = meta.get("transcript")
+        if transcript and transcript.get("partial"):
+            _log("Transcribing the rest of the video first...")
+            _complete_transcript(job_id)
+            meta_path, meta = _load_metadata(output_dir)
+            transcript = meta.get("transcript")
         # Parse defensively: one malformed clip shouldn't abort the whole run.
         # A range we fail to parse just isn't excluded (the overlap post-filter
         # in main.py is the backstop).
@@ -1703,37 +1771,41 @@ def _more_clips_worker(job_id: str, ai: "llm.LLMSettings"):
             kill_process_tree(proc)
             return
         job["process"] = proc
+        job["failure_code"] = None  # set again from this run's own log
         # Reuse the run_job log pump: reads the child's merged stdout into logs.
         t_log = threading.Thread(target=enqueue_output, args=(proc.stdout, job_id))
         t_log.daemon = True
         t_log.start()
 
-        deadline = time.time() + 15 * 60  # generous cap; heavy ffmpeg/detection work
+        # Counts seconds awake, so a computer that slept is not taken for a hang.
+        progress, quiet, stalled = None, 0, False
         while proc.poll() is None:
-            if time.time() > deadline:
-                kill_process_tree(proc)
-                _log("More-clips run timed out; existing clips are unchanged.")
-                return
             time.sleep(1)
+            latest = _more_clips_progress(job_id, scratch_dir)
+            quiet = quiet + 1 if latest == progress else 0
+            progress = latest
+            if quiet >= MORE_CLIPS_STALL_SECONDS:
+                stalled = True
+                kill_process_tree(proc)
         t_log.join(timeout=5)
-
-        if proc.returncode != 0:
-            _log(f"More-clips run failed (exit {proc.returncode}); existing clips are unchanged.")
+        if job.get("deleting"):
             return
 
-        added = _merge_more_clips(job_id, output_dir, meta_path, scratch_dir)
-        _log(f"Added {added} new clip(s)." if added else "No new clips were added.")
+        added, planned = _merge_more_clips(job_id, output_dir, meta_path, scratch_dir)
+        _log(_more_clips_summary(added, planned, job.get("failure_code"), stalled))
     except Exception as e:
-        # The original metadata/result is untouched on any failure (merge is
-        # all-or-nothing and raises before rewriting metadata).
-        _log(f"More-clips run error: {e}; existing clips are unchanged.")
+        full = isinstance(e, OSError) and e.errno == errno.ENOSPC
+        _log(f"⚠️ {e}")
+        _log(_more_clips_summary(0, 0, "disk_full" if full else None, False))
     finally:
         job = jobs.get(job_id)
         if job is not None:
             job["status"] = "completed"
             job["completed_at"] = time.time()
-        _persist_result(job_id)
+        # Before the snapshot: on a full disk this makes room for it.
         shutil.rmtree(scratch_dir, ignore_errors=True)
+        if not (job or {}).get("deleting"):
+            _persist_result(job_id)
 
 
 async def _run_more_clips_task(job_id: str, ai: "llm.LLMSettings"):
@@ -2042,6 +2114,82 @@ def get_waveform(url: str, buckets: int = Query(240, ge=1, le=5000)):
         raise HTTPException(status_code=422, detail=f"Could not read the sound: {e}")
 
 
+# "Don't clip" with a short trim transcribes only the trimmed part of a long
+# video (main.transcribe_part). The rest is written down here, once, the first
+# time something needs it: the Extend picker, or "Generate more clips".
+_transcript_fills: Dict[str, Dict] = {}  # job_id -> {"status": "running"|"error", ...}
+_transcript_processes: Dict[str, subprocess.Popen] = {}
+_transcript_fill_lock = threading.Lock()
+# Held while a project's metadata file is read, changed and written back, so an
+# edit saved while the rest is being written down is never lost.
+_metadata_lock = threading.Lock()
+
+
+def _complete_transcript(job_id: str) -> None:
+    """Make sure the project's saved transcript covers the whole video.
+    Blocking (minutes on a long video). Raises when it could not be done; the
+    partial transcript then stays as it was."""
+    output_dir = os.path.join(OUTPUT_DIR, job_id)
+    with _transcript_fill_lock:
+        transcript = _load_metadata(output_dir)[1].get("transcript") or {}
+        partial = transcript.get("partial")
+        if not partial:
+            return
+        out = os.path.join(output_dir, ".full_transcript.json")
+        env = os.environ.copy()
+        if partial.get("backend"):
+            env["WHISPER_BACKEND"] = partial["backend"]
+        try:
+            _write_json(out, transcript)
+            proc = subprocess.Popen(
+                [sys.executable, "-u", os.path.join(os.path.dirname(os.path.abspath(__file__)), "main.py"),
+                 "-i", os.path.join(output_dir, "original.mp4"),
+                 "--complete-transcript", out],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+            _transcript_processes[job_id] = proc  # deleting the project stops it
+            if not os.path.isdir(output_dir):  # deleted just now
+                kill_process_tree(proc)
+            log, _ = proc.communicate()
+            if proc.returncode != 0:
+                raise RuntimeError(f"transcription failed: {log.decode(errors='replace')[-500:]}")
+            with open(out) as f:
+                full = json.load(f)
+            # Read again: the project may have been edited meanwhile.
+            with _metadata_lock:
+                meta_path, meta = _load_metadata(output_dir)
+                meta["transcript"] = full
+                _write_json(meta_path, meta, indent=2)
+        finally:
+            _transcript_processes.pop(job_id, None)
+            with suppress(OSError):
+                os.remove(out)
+
+
+@app.post("/api/source-transcript/{job_id}/complete")
+async def complete_source_transcript(job_id: str):
+    """Start writing down the rest of a partly transcribed video. Poll
+    GET /api/source-transcript/{job_id} until "partial" is null."""
+    if not _safe_job_id(job_id):
+        raise HTTPException(status_code=400, detail="Invalid job id")
+    if not os.path.isfile(os.path.join(OUTPUT_DIR, job_id, "original.mp4")):
+        raise HTTPException(status_code=409, detail="Original video not available for this project.")
+    if (_transcript_fills.get(job_id) or {}).get("status") == "running":
+        return {"status": "running"}
+    _transcript_fills[job_id] = {"status": "running"}
+
+    async def work():
+        try:
+            async with concurrency_semaphore:  # heavy work: takes a job's place
+                await asyncio.get_running_loop().run_in_executor(None, _complete_transcript, job_id)
+            _transcript_fills.pop(job_id, None)
+        except Exception as e:  # noqa: BLE001 - shown in the picker
+            print(f"⚠️ Could not finish the transcript of job {job_id}: {e}")
+            _transcript_fills[job_id] = {"status": "error"}
+
+    asyncio.create_task(work())
+    return {"status": "running"}
+
+
 @app.get("/api/source-transcript/{job_id}")
 async def get_source_transcript(job_id: str):
     """Full-video transcript (segments with word-level, ABSOLUTE-second timings)
@@ -2086,6 +2234,10 @@ async def get_source_transcript(job_id: str):
         "duration": duration,
         "language": transcript.get("language", "en"),
         "segments": segments,
+        # {start, end} when only the trimmed part (and its surroundings) is
+        # written down so far.
+        "partial": transcript.get("partial"),
+        "completing": (_transcript_fills.get(job_id) or {}).get("status"),
     }
 
 
@@ -2151,6 +2303,17 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
 
         old_frames = _probe_frame_count(source_path, fps)
 
+        # The picker only offers what is written down, but never add a section
+        # without its captions.
+        partial = None
+        if glob.glob(os.path.join(output_dir, "*_metadata.json")):
+            partial = (_load_metadata(output_dir)[1].get("transcript") or {}).get("partial")
+        if partial and not (partial["start"] <= start_sec and end_sec <= partial["end"]):
+            try:
+                _complete_transcript(job_id)
+            except Exception as e:  # noqa: BLE001 - nothing changed yet
+                return _fail(f"Could not transcribe the added part: {str(e)[-200:]}")
+
         # 0. A translated clip gets the added part translated too. Done first,
         # so a translation problem fails before the clip's source is changed.
         cues = None
@@ -2212,21 +2375,22 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
             return _fail("The extended source did not grow — nothing was added.")
 
         # 4. Record the extension + build caption words for the appended range.
-        meta_path, data = _load_metadata(output_dir)
         origin, src_fps = _clip_caption_origin(output_dir, clip_index)
         words = []
-        if data is not None:
-            transcript = data.get("transcript") or {}
-            ext_record = {
-                "start_sec": start_sec,
-                "end_sec": end_sec,
-                "frameOffset": old_frames,
-                "frames": new_frames - old_frames,
-            }
-            shorts = data.get("shorts", [])
+        ext_record = {
+            "start_sec": start_sec,
+            "end_sec": end_sec,
+            "frameOffset": old_frames,
+            "frames": new_frames - old_frames,
+        }
+        with _metadata_lock:
+            meta_path, data = _load_metadata(output_dir)
+            shorts = (data or {}).get("shorts", [])
             if 0 <= clip_index < len(shorts):
                 shorts[clip_index].setdefault("extensions", []).append(ext_record)
                 _write_json(meta_path, data, indent=2)
+        if data is not None:
+            transcript = data.get("transcript") or {}
             if cues is not None:
                 words = _translated_extension_words(ext_record, cues, origin, src_fps)
             else:
@@ -2565,6 +2729,7 @@ async def retranslate_cue(job_id: str, request: Request):
     return {"text": translate_mod.wrap(text)}
 
 
+@keep_awake.while_running()
 def _translate_export_worker(task_id: str, job_id: str, out: str, params: dict):
     def update(**kw):
         with translate_exports_lock:
@@ -2895,13 +3060,14 @@ async def apply_render(req: ApplyRenderRequest):
     new_video_url = _video_url(req.job_id, filename)
 
     try:
-        meta_path, data = _load_metadata(output_dir)
-        clips = (data or {}).get('shorts', [])
-        if req.clip_index < len(clips):
-            clips[req.clip_index]['video_url'] = new_video_url
-            if req.edited_at:
-                clips[req.clip_index]['rendered_edited_at'] = req.edited_at
-            _write_json(meta_path, data, indent=2)
+        with _metadata_lock:
+            meta_path, data = _load_metadata(output_dir)
+            clips = (data or {}).get('shorts', [])
+            if req.clip_index < len(clips):
+                clips[req.clip_index]['video_url'] = new_video_url
+                if req.edited_at:
+                    clips[req.clip_index]['rendered_edited_at'] = req.edited_at
+                _write_json(meta_path, data, indent=2)
     except Exception as e:
         print(f"⚠️ apply-render: failed to update metadata.json: {e}")
 
