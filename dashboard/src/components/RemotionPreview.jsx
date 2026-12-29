@@ -13,6 +13,7 @@ import { ShortVideo } from '@remotion-src/compositions/ShortVideo';
  * @param {object|null} [props.framing] - Full framing/EDL config (edited clips)
  * @param {string|null} [props.sourceVideoUrl] - Source video URL when framing is set
  * @param {string} [props.className] - Additional CSS classes
+ * @param {object} [props.style] - Additional CSS
  * @param {boolean} [props.autoPlay] - Start playback on mount (default true)
  * @param {function} [props.onPlay] - Called when playback starts
  * @param {function} [props.onPause] - Called when playback pauses
@@ -27,6 +28,7 @@ export default function RemotionPreview({
     framing = null,
     sourceVideoUrl = null,
     className = '',
+    style = undefined,
     autoPlay = true,
     onPlay = null,
     onPause = null,
@@ -79,7 +81,7 @@ export default function RemotionPreview({
     );
 
     return (
-        <div className={`w-full h-full ${className}`}>
+        <div className={`w-full h-full ${className}`} style={style}>
             <Player
                 ref={playerRef}
                 component={ShortVideo}

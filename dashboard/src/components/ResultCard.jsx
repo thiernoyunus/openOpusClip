@@ -5,7 +5,7 @@ import { captureError, track } from '../analytics';
 import RemotionPreview from './RemotionPreview';
 import BlurScrim from './BlurScrim';
 import { PlatformIcon, YoutubeVisibility } from './social';
-import { overlayCaptions, prepareClipFile } from '../lib/renderClip';
+import { finishClip, overlayCaptions, prepareClipFile } from '../lib/renderClip';
 import { saveVideo } from '../lib/saveVideo';
 import { postClip } from '../lib/social';
 import { outputDurationFrames } from '@remotion-src/lib/edl';
@@ -161,6 +161,7 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
         setScheduleDate("");
         setPostResult(null);
         setShowModal(true);
+        if (!isEdited) finishClip(clip).catch(() => {}); // a head start; posting asks again and shows the error
     };
 
     const ensureRenderedFile = async () => {
@@ -253,7 +254,12 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
     const breakdown = clip.score_breakdown || {};
     const transcriptText = captions.map((c) => c.text).join(' ');
     const durSec = Math.floor(effectiveDuration);
-    const useFramingPreview = isEdited || !!previewSubtitles;
+    // No finished video yet: play it from the source and its framing, like an edited clip.
+    const fromSource = isEdited || (!!clip.unmade && !!framingFull);
+    // The finished video is a bit brighter and more colourful than its source (main.py's
+    // eq filter): show the same here, or the download looks like another clip.
+    const previewLook = fromSource && !isEdited ? { filter: 'brightness(1.1) saturate(1.15)' } : undefined;
+    const useFramingPreview = fromSource || (!clip.unmade && !!previewSubtitles);
     // The card's player, whichever one is showing (both have play() and pause()).
     const cardPlayer = () => (useFramingPreview ? previewPlayerRef.current : videoRef.current);
 
@@ -305,8 +311,9 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
                     {playing && useFramingPreview ? (
                         <RemotionPreview
                             videoUrl={videoUrl}
-                            sourceVideoUrl={isEdited ? getApiUrl(clip.source_url) : null}
-                            framing={isEdited ? framingFull : null}
+                            sourceVideoUrl={fromSource ? getApiUrl(clip.source_url) : null}
+                            framing={fromSource ? framingFull : null}
+                            style={previewLook}
                             durationInSeconds={effectiveDuration}
                             subtitles={isEdited ? (framingFull.subtitles ?? null) : previewSubtitles}
                             controls={false}
@@ -318,7 +325,8 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
                     ) : (
                     <video
                         ref={videoRef}
-                        src={videoUrl}
+                        src={clip.unmade ? undefined : videoUrl}
+                        poster={clip.unmade ? getApiUrl(clip.cover_url) : undefined}
                         playsInline
                         preload="metadata"
                         className="w-full h-full object-cover"
@@ -437,8 +445,9 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
                             {useFramingPreview ? (
                                 <RemotionPreview
                                     videoUrl={videoUrl}
-                                    sourceVideoUrl={isEdited ? getApiUrl(clip.source_url) : null}
-                                    framing={isEdited ? framingFull : null}
+                                    sourceVideoUrl={fromSource ? getApiUrl(clip.source_url) : null}
+                                    framing={fromSource ? framingFull : null}
+                                    style={previewLook}
                                     durationInSeconds={effectiveDuration}
                                     subtitles={isEdited ? (framingFull.subtitles ?? null) : previewSubtitles}
                                     className="aspect-[9/16]"
@@ -446,7 +455,7 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
                                     playerRef={detailPlayerRef}
                                 />
                             ) : (
-                                <video ref={detailPlayerRef} src={videoUrl} controls playsInline className="w-full h-full object-cover aspect-[9/16]" />
+                                <video ref={detailPlayerRef} src={clip.unmade ? undefined : videoUrl} poster={clip.unmade ? getApiUrl(clip.cover_url) : undefined} controls playsInline className="w-full h-full object-cover aspect-[9/16]" />
                             )}
                             <span className="absolute top-3 right-3 bg-black/65 text-white text-[11px] font-medium px-1.5 py-0.5 rounded tabular-nums">{fmtTime(durSec)}</span>
                         </div>
