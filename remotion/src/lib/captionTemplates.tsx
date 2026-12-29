@@ -1038,9 +1038,10 @@ const DoACWord: React.FC<WordRenderArgs> = ({ word, role, isEmphasis, frame, fps
   }
   const color = box ? "#FFFFFF" : accentColor ?? (r === "big" ? style.highlightColor || style.fontColor : style.fontColor);
   const glow = accentColor && !box && r === "big" ? `, 0 0 40px ${withAlpha(accentColor, 0.4)}` : "";
-  const boxStyle: React.CSSProperties = box
-    ? { backgroundColor: DOAC_COLORS.red, padding: "0 0.14em", borderRadius: "0.06em", textShadow: "none", boxShadow: "0 4px 18px rgba(0,0,0,.45)" }
-    : {};
+  // Painted on an inner span: the outer one fills the whole line for a big word.
+  const boxStyle: React.CSSProperties | null = box
+    ? { display: "inline-block", backgroundColor: DOAC_COLORS.red, padding: "0 0.14em", borderRadius: "0.06em", textShadow: "none", boxShadow: "0 4px 18px rgba(0,0,0,.45)" }
+    : null;
   return (
     <span
       style={{
@@ -1055,10 +1056,9 @@ const DoACWord: React.FC<WordRenderArgs> = ({ word, role, isEmphasis, frame, fps
         transform: `translateY(${((1 - p) * base * 0.1).toFixed(2)}px) scale(${(1.12 - 0.12 * p).toFixed(3)})`,
         filter: `blur(${(14 * (1 - p) + 10 * exit).toFixed(2)}px)`,
         textShadow: DOAC_SHADOW + glow,
-        ...boxStyle,
       }}
     >
-      {word}
+      {boxStyle ? <span style={boxStyle}>{word}</span> : word}
     </span>
   );
 };
