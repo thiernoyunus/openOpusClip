@@ -305,7 +305,7 @@ New-Item -ItemType Directory -Force -Path $Backend | Out-Null
 # Exact set of local modules the app imports (grep-verified in app.py/main.py/etc.).
 foreach ($f in @('app.py', 'main.py', 'editor.py', 'gemini_models.py', 'llm.py', 'chatgpt_auth.py', 'translate.py',
                  'transcription.py', 'transcription_worker.py', 'word_align.py',
-                 'ffmpeg_utils.py', 'requirements-runtime.txt')) {
+                 'ffmpeg_utils.py', 'keep_awake.py', 'requirements-runtime.txt')) {
     Copy-Item -Force (Join-Path $RepoRoot $f) (Join-Path $Backend $f)
 }
 # app.py mounts <module dir>/dashboard/dist as the SPA root.
