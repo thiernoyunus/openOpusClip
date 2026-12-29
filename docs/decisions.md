@@ -52,10 +52,22 @@ Tried and dropped:
 | Best of 3 with an AI judge | The judge shared the model's bias: same bad opening and ending every run |
 | `gemini-3-flash-preview` | Better hooks, but ran 79-98 s against a 60 s target |
 
-One run on `gemini-3.5-flash` fixed length and hooks, so the app does a single run;
-the best-of-N code is gone. Known weak spot: the final question
-can be generic instead of tied to what the trailer set up. A music bed under the dialogue
-was planned, but music cannot save an incoherent cut.
+That single prompt was replaced in December 2026 (`trailer_story.py`), after the trailers still
+felt slow and shapeless:
+
+- **A third of each trailer was silence.** In three September runs, 15-23 of 66-71 seconds were
+  gaps between words. Every pause over 0.25 s, "um" and stutter is now cut out, so a moment is a
+  few back-to-back pieces.
+- **Three short AI jobs instead of one long prompt:** read the episode and mark candidate lines,
+  write the cut, then check it as an editor would. The code lists which rules a cut breaks (order
+  of voices, half sentences, ads, repeats, ending, length) and the check fixes them.
+- **Host and guest come from what people say**, with speaker labels only as a hint. Picking the
+  guest by talk time or by title alone gave the wrong person.
+- **Prompt examples are made up.** Lines from a real episode leaked into other trailers.
+- Building the trailer slot by slot in code (branch `claude/project-thread-mxt07l`) was about
+  2,000 lines tuned to one episode, and was not merged.
+
+A music bed under the dialogue was planned, but the owner does not want music.
 
 ## Export speed: browser rendering (August 2026, dropped)
 

@@ -1240,6 +1240,7 @@ async def process_endpoint(
     mode: Optional[str] = Form("normal"),
     trailer_pace: Optional[str] = Form("standard"),
     smart_placement: Optional[str] = Form(None),
+    trailer_title: Optional[str] = Form(None),
     source_language: Optional[str] = Form("auto"),
     target_language: Optional[str] = Form("English"),
     translate_notes: Optional[str] = Form(None),
@@ -1268,6 +1269,7 @@ async def process_endpoint(
         mode = body.get("mode", mode)
         trailer_pace = body.get("trailer_pace", trailer_pace)
         smart_placement = body.get("smart_placement", smart_placement)
+        trailer_title = body.get("trailer_title", trailer_title)
         source_language = body.get("source_language", source_language)
         target_language = body.get("target_language", target_language)
         translate_notes = body.get("translate_notes", translate_notes)
@@ -1382,6 +1384,8 @@ async def process_endpoint(
     cmd.extend(["--trailer-pace", trailer_pace])
     if smart_placement_flag:
         cmd.append("--smart-placement")
+    if mode == "trailer" and trailer_title and str(trailer_title).strip():
+        cmd.extend(["--trailer-title", str(trailer_title).strip()[:200]])
     if mode == "translate":
         # The editor plays and exports from original.mp4, so always keep it.
         env["OPENSHORTS_KEEP_ORIGINAL"] = "1"
@@ -2795,6 +2799,10 @@ async def get_clip_transcript(job_id: str, clip_index: int):
     injected = (_load_framing(output_dir, clip_index).get('subtitles') or {}).get('captions')
     if injected:
         return {"captions": injected, "durationSec": clip_end - clip_start}
+    # A trailer whose captions were switched off: its 0..end is trailer time, so
+    # the episode's words there would be the wrong ones.
+    if clip_data.get('trailer_captions'):
+        return {"captions": clip_data['trailer_captions'], "durationSec": clip_end - clip_start}
 
     captions = _caption_words(transcript, clip_start, clip_end,
                               lambda t: int(max(0, t - clip_start) * 1000))

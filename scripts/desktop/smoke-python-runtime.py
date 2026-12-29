@@ -60,6 +60,7 @@ import editor
 import main
 import transcription_worker
 import transcription
+import trailer_story
 import word_align
 import ffmpeg_utils
 

@@ -128,6 +128,9 @@ export default function CaptionPreview({ templateId, animate = false }) {
     // Emphasis word = the longest (drives size-contrast templates like Podcast).
     let emphasisIndex = 0, longest = -1;
     SAMPLE_WORDS.forEach((w, i) => { if (w.length > longest) { longest = w.length; emphasisIndex = i; } });
+    // Templates with per-word layout roles (DOAC lead/big/tail) pick them here too.
+    const roles = template.assignRoles?.(SAMPLE_WORDS.map((text) => ({ text })));
+    const accents = template.assignAccents?.(SAMPLE_WORDS.map((text) => ({ text })), roles);
 
     return (
         <div
@@ -186,6 +189,8 @@ export default function CaptionPreview({ templateId, animate = false }) {
                             uppercase,
                             seed: i * 17 + 3,
                             isEmphasis: i === emphasisIndex,
+                            role: roles?.[i],
+                            accentColor: accents?.[i],
                         })}
                     </span>
                     );

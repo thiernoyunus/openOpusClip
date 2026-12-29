@@ -15,8 +15,8 @@ import { DEFAULT_ENGINE } from './lib/transcriptionModels';
 import { useToolJob } from './lib/useToolJob';
 import { useVideoSource } from './lib/useVideoSource';
 
-// Pace presets mirror main.TRAILER_PACE_PRESETS. Moments are coherent complete
-// thoughts (~4-10s); the preset scales how many beats the trailer holds.
+// Pace presets mirror main.TRAILER_PACE_PRESETS. Moments are finished
+// thoughts (~2-8s); the preset scales how many the trailer holds.
 const PACES = [
   { value: 'punchy', label: 'Punchy · ~35s, tightest' },
   { value: 'standard', label: 'Standard · ~60s (recommended)' },
@@ -44,9 +44,11 @@ export default function TrailerPage({ onGoToSettings }) {
   const video = useVideoSource();
   const job = useToolJob(isTrailerProject, openWhenReady);
   const { setProjects } = job;
-  const [aspectRatio, setAspectRatio] = useState('9:16');
+  const [aspectRatio, setAspectRatio] = useState('16:9');
   const [pace, setPace] = useState('standard');
-  const [smartPlacement, setSmartPlacement] = useState(false);
+  const [smartPlacement, setSmartPlacement] = useState(true);
+  const [title, setTitle] = useState('');
+  const [notes, setNotes] = useState('');
   const [transcription, setTranscription] = useState({ engine: DEFAULT_ENGINE, whisperModel: 'base' });
 
   const sonioxBlocked = transcription.engine === 'soniox' && !sonioxKey;
@@ -72,6 +74,8 @@ export default function TrailerPage({ onGoToSettings }) {
       mode: 'trailer',
       trailer_pace: pace,
       smart_placement: smartPlacement,
+      trailer_title: title.trim(),
+      moment_prompt: notes.trim(),
       acknowledged: true,
       whisper_model: transcription.whisperModel,
       transcription_engine: transcription.engine,
@@ -107,6 +111,33 @@ export default function TrailerPage({ onGoToSettings }) {
                 setting on you before you've even picked a video. */}
             {video.source && (
             <div className="animate-[optionsReveal_0.28s_ease-out]">
+            <label className="block mt-5">
+              <span className="block text-xs font-medium text-zinc-400 mb-2">Episode title (optional)</span>
+              <input
+                type="text"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                maxLength={200}
+                placeholder="The title the episode goes out under"
+                className="input-field"
+              />
+              <span className="block text-[11px] text-zinc-500 mt-2">
+                The trailer is cut to prove this title.
+              </span>
+            </label>
+
+            <label className="block mt-5">
+              <span className="block text-xs font-medium text-zinc-400 mb-2">Trailer instructions (optional)</span>
+              <textarea
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                maxLength={500}
+                rows={2}
+                placeholder="e.g. Open on the story about losing the house. The guest is Sara."
+                className="input-field resize-none"
+              />
+            </label>
+
             <label className="block mt-5">
               <span className="block text-xs font-medium text-zinc-400 mb-2">Aspect ratio</span>
               <select
@@ -148,11 +179,10 @@ export default function TrailerPage({ onGoToSettings }) {
                 className="mt-0.5 accent-primary cursor-pointer"
               />
               <span>
-                <span className="block text-xs font-medium text-zinc-300">Cinematic captions</span>
+                <span className="block text-xs font-medium text-zinc-300">Keep captions off faces</span>
                 <span className="block text-[11px] text-zinc-500 mt-0.5">
-                  Vary caption placement per shot — beside the speaker or at the bottom — for a
-                  composed, produced feel. Works on wide / square formats (16:9, 1:1); 9:16 stays at
-                  the bottom.
+                  Place captions beside the speaker or at the bottom, shot by shot. Works on wide and
+                  square formats; 9:16 stays at the bottom.
                 </span>
               </span>
             </label>
