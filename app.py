@@ -626,6 +626,7 @@ async def _watch_whisper_worker():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    _stop_finishing_on_quit()
     # Start worker and cleanup
     worker_task = asyncio.create_task(process_queue())
     cleanup_task = asyncio.create_task(cleanup_jobs())
@@ -648,6 +649,7 @@ async def lifespan(app: FastAPI):
         # orphaned ffmpeg/yt-dlp behind.
         for running_id in {*jobs, *_transcript_processes}:
             kill_job_process(running_id)
+        _closing.set()
         _finish_pool.shutdown(wait=False, cancel_futures=True)
         _stop_finishing(OUTPUT_DIR)
         _stop_whisper_worker()
@@ -702,6 +704,7 @@ if ALLOWED_ORIGINS:
 _finish_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="finish")
 _finish_lock = threading.Lock()  # held while a clip's editor source is being read
 _finishing = {"path": None, "process": None}
+_closing = threading.Event()
 FINISH_TIMEOUT_SECONDS = 30 * 60
 
 
@@ -721,6 +724,8 @@ def _finish_clip_file(video_path: str) -> bool:
     with _finish_lock:
         if _has_video(video_path):
             return True
+        if _closing.is_set():
+            raise RuntimeError("The app is closing.")
         plan = _finish_plan(video_path)
         if not os.path.isfile(plan):
             return False
@@ -734,6 +739,8 @@ def _finish_clip_file(video_path: str) -> bool:
              "-i", source, "--finish-plan", plan, "--finish-out", video_path],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
         _finishing.update(path=os.path.abspath(video_path), process=process)
+        if _closing.is_set():  # the app was closed while this run was starting
+            kill_process_tree(process)
         try:
             log = process.communicate(timeout=FINISH_TIMEOUT_SECONDS)[1]
         except subprocess.TimeoutExpired:
@@ -754,6 +761,23 @@ async def _finished_clip_file(video_path: str) -> bool:
     if _has_video(video_path):
         return True
     return await asyncio.get_running_loop().run_in_executor(_finish_pool, _finish_clip_file, video_path)
+
+
+def _stop_finishing_on_quit() -> None:
+    """The web server lets open requests end before it runs its shutdown steps, so
+    the app would stay open until every waiting download is made. Stop them as
+    soon as it is told to quit; every other request still gets to finish."""
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        before = signal.getsignal(sig)
+
+        def quit_now(signum, frame, before=before):
+            _closing.set()
+            threading.Thread(target=_stop_finishing, args=(OUTPUT_DIR,)).start()
+            if callable(before):
+                before(signum, frame)
+
+        with suppress(ValueError):  # not the main thread: tests
+            signal.signal(sig, quit_now)
 
 
 def _stop_finishing(folder: str, name_end: str = "") -> None:

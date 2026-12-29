@@ -3,10 +3,15 @@ same file the pipeline would have made straight away."""
 import asyncio
 import json
 import os
+import signal
+import socket
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -123,6 +128,61 @@ def test_waiting_downloads_leave_other_requests_alone(project, monkeypatch):
     asyncio.run(scenario())
     app._finish_pool.submit(lambda: None).result(timeout=15)
     assert len(runs) == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows stops the whole process tree at once")
+def test_quitting_does_not_wait_for_downloads(tmp_path):
+    """The real web server, told to quit with two downloads and a save open."""
+    job = tmp_path / "job1"
+    job.mkdir()
+    for n in (1, 2):
+        (job / f"t_clip_{n}.finish.json").write_text("{}")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    (tmp_path / "server.py").write_text(f"""
+import asyncio, subprocess, sys, uvicorn
+import app
+real = subprocess.Popen
+def popen(cmd, *a, **kw):
+    if "--finish-out" in cmd:
+        cmd = [sys.executable, "-c", "import sys, time; open(sys.argv[1] + '.run', 'w').close(); time.sleep(60)", cmd[-1]]
+    return real(cmd, *a, **kw)
+app.subprocess.Popen = popen
+app._start_whisper_worker = lambda: None
+@app.app.get("/slow-save")
+async def slow_save():
+    open({str(tmp_path / "saving")!r}, "w").close()
+    await asyncio.sleep(3)
+    return "saved"
+app.app.router.routes.insert(0, app.app.router.routes.pop())  # before the dashboard's catch-all
+uvicorn.run(app.app, host="127.0.0.1", port={port}, log_level="warning")
+""")
+    server = subprocess.Popen([sys.executable, str(tmp_path / "server.py")], start_new_session=True, env={
+        **os.environ, "OPENSHORTS_OUTPUT_DIR": str(tmp_path), "PYTHONPATH": os.path.dirname(os.path.abspath(app.__file__))})
+    pool, url = ThreadPoolExecutor(3), f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(300):
+            with suppress(OSError):
+                socket.create_connection(("127.0.0.1", port)).close()
+                break
+            time.sleep(0.1)
+        downloads = [pool.submit(httpx.get, f"{url}/videos/job1/t_clip_{n}.mp4", timeout=50) for n in (1, 2)]
+        save = pool.submit(httpx.get, f"{url}/slow-save", timeout=50)
+        for _ in range(100):
+            if list(job.glob("*.run")) and (tmp_path / "saving").exists():
+                break
+            time.sleep(0.1)
+        assert len(list(job.glob("*.run"))) == 1
+        os.killpg(server.pid, signal.SIGTERM)
+        server.wait(timeout=20)
+        assert save.result().json() == "saved"
+        assert [d.result().status_code for d in downloads] == [500, 500]
+        assert len(list(job.glob("*.run"))) == 1  # the second one never started
+    finally:
+        if server.poll() is None:
+            server.kill()
+        pool.shutdown(wait=False)
 
 
 def test_a_clip_shows_before_its_video_exists(project):
