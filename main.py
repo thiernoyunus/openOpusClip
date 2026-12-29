@@ -1,5 +1,6 @@
 import math
 import errno
+import itertools
 import time
 import cv2
 import httpx
@@ -10,6 +11,7 @@ import sys
 import threading
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
 from scenedetect import open_video, SceneManager
 from scenedetect.detectors import ContentDetector
 import os
@@ -1384,6 +1386,123 @@ def render_static_crop(input_video, temp_video_output, crop_box, fps,
     )
 
 
+def open_frame_encoder(output_width, output_height, fps, temp_video_output):
+    """Start the ffmpeg that turns raw frames written to its stdin into the silent
+    finished video. Returns (process, stderr file) for close_frame_encoder."""
+    command = [
+        'ffmpeg', '-y', '-f', 'rawvideo', '-vcodec', 'rawvideo',
+        '-s', f'{output_width}x{output_height}', '-pix_fmt', 'bgr24',
+        '-r', str(fps), '-i', '-',
+        '-vf', 'unsharp=5:5:1.5,eq=brightness=0.06:contrast=1.1:saturation=1.15',
+        *video_codec_args('final'), '-an', temp_video_output
+    ]
+    # stderr goes to a file: nobody reads it until the last frame is written,
+    # and on a long clip FFmpeg's progress lines would fill a pipe and hang.
+    stderr_file = tempfile.TemporaryFile()
+    return subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr_file), stderr_file
+
+
+def close_frame_encoder(process, stderr_file, pipe_broke):
+    """Wait for the encoder and raise with FFmpeg's own error if it failed."""
+    try:
+        process.stdin.close()
+    except BrokenPipeError:
+        pass
+    process.wait()
+    stderr_file.seek(0)
+    stderr_output = stderr_file.read().decode(errors="replace")
+    stderr_file.close()
+    if pipe_broke or process.returncode != 0:
+        print(f"\n   ❌ FFmpeg frame processing failed (exit code {process.returncode}).")
+        print("   FFmpeg stderr:\n" + (stderr_output.strip() or "(empty)"))
+        _check_ffmpeg_space(stderr_output, 'reframe')
+        # Raise with the real cause so it lands in the job log, instead of a bare
+        # BrokenPipeError that hides why FFmpeg exited.
+        raise PipelineFailure(
+            'reframe',
+            'ffmpeg_reframe_error',
+            "FFmpeg encoder exited early during frame processing. "
+            "Cause (FFmpeg stderr):\n" + (stderr_output.strip()[-2000:] or "(no stderr captured)"),
+            provider='ffmpeg',
+            model='ffmpeg',
+        )
+
+
+def compose_frame(frame, crops, output_width, output_height):
+    """One finished frame. crops as in a finish plan: None = the whole picture over
+    a blurred backdrop, one box = fill, two boxes = split."""
+    if crops is None:
+        return create_general_frame(frame, output_width, output_height)
+    if len(crops) > 1:
+        return compose_split_frame(frame, crops, output_width, output_height)
+    x1, y1, x2, y2 = crops[0]
+    return cv2.resize(frame[y1:y2, x1:x2], (output_width, output_height), interpolation=cv2.INTER_LINEAR)
+
+
+def finish_plan_frames(source, plan):
+    """The finished frames of a clip, in order."""
+    width, height = plan['size']
+    cap = cv2.VideoCapture(source)
+    try:
+        # Frame by frame: CAP_PROP_POS_FRAMES seeking is not frame-accurate.
+        for _ in range(plan['start']):
+            if not cap.grab():
+                return
+        for crops in plan['frames'] or itertools.repeat([plan['static']], plan['end'] - plan['start']):
+            ret, frame = cap.read()
+            if not ret:
+                return
+            yield compose_frame(frame, crops, width, height)
+    finally:
+        cap.release()
+
+
+def save_cover(source, plan, out_path):
+    """A small picture of the clip's first frame, shown on its card."""
+    frame = next(finish_plan_frames(source, plan), None)
+    if frame is not None:
+        height, width = frame.shape[:2]
+        ok, jpg = cv2.imencode('.jpg', cv2.resize(frame, (540, round(540 * height / width)), interpolation=cv2.INTER_AREA))
+        if ok:
+            with open(out_path, 'wb') as f:
+                f.write(jpg.tobytes())
+
+
+def finish_clip(source, plan_path, final_output_video):
+    """Make the finished video of a clip that so far only has its framing. The
+    result is what process_video_to_vertical would have made straight away."""
+    with open(plan_path) as f:
+        plan = json.load(f)
+    width, height = plan['size']
+    fps = Fraction(plan['fps']) if '/' in plan['fps'] else float(plan['fps'])
+    start, end = plan['start'], plan['end']
+    # Names of this run's own: one that outlived a crashed server may still be writing.
+    base = f"{os.path.splitext(final_output_video)[0]}_temp_{os.getpid()}"
+    whole = f"{base}.mp4"
+    temp_video, temp_audio = f"{base}_temp_video.mp4", f"{base}_temp_audio.aac"
+    try:
+        if plan['static']:
+            render_static_crop(source, temp_video, plan['static'], fps, width, height, start, end, True)
+        else:
+            process, stderr_file = open_frame_encoder(width, height, fps, temp_video)
+            broke = False
+            for frame in finish_plan_frames(source, plan):
+                try:
+                    process.stdin.write(np.ascontiguousarray(frame).tobytes())
+                except BrokenPipeError:
+                    broke = True
+                    break
+            close_frame_encoder(process, stderr_file, broke)
+        add_audio_and_save(source, temp_video, temp_audio, whole, fps, True, start, end)
+        flush_to_disk(whole)
+        os.replace(whole, final_output_video)
+    finally:
+        for path in (temp_video, temp_audio, f"{base}_temp_merged.mp4", whole):
+            if os.path.exists(path):
+                os.remove(path)
+
+
 def add_audio_and_save(input_video, temp_video_output, temp_audio_output, final_output_video,
                        fps, window_active, bake_in_frame, bake_end_frame):
     """Steps 5-6 of the reframe: cut the clip's audio and join it to the silent video."""
@@ -1440,7 +1559,8 @@ def add_audio_and_save(input_video, temp_video_output, temp_audio_output, final_
 
 def process_video_to_vertical(input_video, final_output_video, framing_output_path,
                               aspect_ratio="9:16",
-                              bake_in_frame=0, bake_out_frame=None, analysis_only=False):
+                              bake_in_frame=0, bake_out_frame=None, analysis_only=False,
+                              finish_plan_path=None):
     """
     Core logic to convert horizontal video to vertical using scene detection and Active Speaker Tracking (MediaPipe).
 
@@ -1456,7 +1576,8 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
     the input is the padded source they are already padded-source coordinates.
 
     analysis_only makes the same framing decisions and writes the same
-    framing.json, but builds no output video.
+    framing.json, but builds no output video. With finish_plan_path it writes
+    down there how to build it later, see finish_clip.
     """
     # Define temporary file paths based on the output name
     base_name = os.path.splitext(final_output_video)[0]
@@ -1557,6 +1678,8 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
     # Cameraman for stacked two-person SPLIT scenes (panels are W x H/2)
     split_cameraman = SplitCameraman(original_width, original_height, OUTPUT_WIDTH / (OUTPUT_HEIGHT / 2))
 
+    frame_crops = []  # one entry per frame, see compose_frame
+
     static_plan = plan_static_reframe(
         input_video, scene_boundaries, scene_strategies,
         original_width, original_height, OUTPUT_WIDTH, OUTPUT_HEIGHT)
@@ -1572,18 +1695,9 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                 input_video, temp_video_output, crop_box, fps,
                 OUTPUT_WIDTH, OUTPUT_HEIGHT, bake_in_frame, bake_end_frame, window_active)
     else:
-        command = [
-            'ffmpeg', '-y', '-f', 'rawvideo', '-vcodec', 'rawvideo',
-            '-s', f'{OUTPUT_WIDTH}x{OUTPUT_HEIGHT}', '-pix_fmt', 'bgr24',
-            '-r', str(fps), '-i', '-',
-            '-vf', 'unsharp=5:5:1.5,eq=brightness=0.06:contrast=1.1:saturation=1.15',
-            *video_codec_args('final'), '-an', temp_video_output
-        ]
-        # stderr goes to a file: nobody reads it until the last frame is written,
-        # and on a long clip FFmpeg's progress lines would fill a pipe and hang.
-        stderr_file = tempfile.TemporaryFile()
-        ffmpeg_process = None if analysis_only else subprocess.Popen(
-            command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr_file)
+        ffmpeg_process = None
+        if not analysis_only:
+            ffmpeg_process, stderr_file = open_frame_encoder(OUTPUT_WIDTH, OUTPUT_HEIGHT, fps, temp_video_output)
         scene_starts = {s for s, _ in scene_boundaries}
 
         # Skip decode up to the window start. cap.grab() frame-by-frame is the
@@ -1619,7 +1733,7 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                 # Apply Strategy
                 if current_strategy == 'GENERAL':
                     # "Plano General" -> Blur Background + Fit Width
-                    output_frame = None if analysis_only else create_general_frame(frame, OUTPUT_WIDTH, OUTPUT_HEIGHT)
+                    crops = None
 
                     # Reset cameraman/tracker so they don't drift while inactive
                     cameraman.recenter()
@@ -1646,8 +1760,7 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                             track = _track_id(candidates, rec_ids, face['box'])
                             split_votes[current_scene_index][(panel_idx, track)] += 1
 
-                    output_frame = None if analysis_only else compose_split_frame(
-                        frame, split_cameraman.get_crops(), OUTPUT_WIDTH, OUTPUT_HEIGHT)
+                    crops = split_cameraman.get_crops()
 
                 else:
                     # "Single Speaker" -> Track & Crop
@@ -1677,17 +1790,17 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                             **_normalized_crop((x1, y1, x2, y2), original_width, original_height),
                         })
 
-                    # Crop
-                    if not analysis_only:
-                        output_frame = cv2.resize(frame[y1:y2, x1:x2], (OUTPUT_WIDTH, OUTPUT_HEIGHT), interpolation=cv2.INTER_LINEAR)
+                    crops = [(x1, y1, x2, y2)]
 
                 if analysis_only:
+                    frame_crops.append(crops)
                     frame_number += 1
                     pbar.update(1)
                     continue
 
                 # If FFmpeg already died, stop and surface ITS error below instead of
                 # letting an opaque BrokenPipeError bubble up with no context.
+                output_frame = compose_frame(frame, crops, OUTPUT_WIDTH, OUTPUT_HEIGHT)
                 try:
                     ffmpeg_process.stdin.write(np.ascontiguousarray(output_frame).tobytes())
                 except BrokenPipeError:
@@ -1697,35 +1810,19 @@ def process_video_to_vertical(input_video, final_output_video, framing_output_pa
                 frame_number += 1
                 pbar.update(1)
 
-        if ffmpeg_process is not None:
-            try:
-                ffmpeg_process.stdin.close()
-            except BrokenPipeError:
-                pass
-            ffmpeg_process.wait()
-            stderr_file.seek(0)
-            stderr_output = stderr_file.read().decode(errors="replace")
-        stderr_file.close()
         cap.release()
-
-        if ffmpeg_process is not None and (pipe_broke or ffmpeg_process.returncode != 0):
-            print(f"\n   ❌ FFmpeg frame processing failed (exit code {ffmpeg_process.returncode}).")
-            print("   FFmpeg stderr:\n" + (stderr_output.strip() or "(empty)"))
-            _check_ffmpeg_space(stderr_output, 'reframe')
-            # Raise with the real cause so it lands in the job log, instead of a bare
-            # BrokenPipeError that hides why FFmpeg exited.
-            raise PipelineFailure(
-                'reframe',
-                'ffmpeg_reframe_error',
-                "FFmpeg encoder exited early during frame processing. "
-                "Cause (FFmpeg stderr):\n" + (stderr_output.strip()[-2000:] or "(no stderr captured)"),
-                provider='ffmpeg',
-                model='ffmpeg',
-            )
+        if ffmpeg_process is not None:
+            close_frame_encoder(ffmpeg_process, stderr_file, pipe_broke)
 
     if not analysis_only:
         add_audio_and_save(input_video, temp_video_output, temp_audio_output, final_output_video,
                            fps, window_active, bake_in_frame, bake_end_frame)
+    elif finish_plan_path:
+        static = [int(v) for v in static_plan[0]] if static_plan is not None else None
+        plan = {'size': [OUTPUT_WIDTH, OUTPUT_HEIGHT], 'fps': str(fps), 'start': int(bake_in_frame),
+                'end': int(bake_end_frame), 'static': static, 'frames': frame_crops}
+        with open(finish_plan_path, 'w') as f:
+            json.dump(plan, f, separators=(',', ':'), default=int)
 
     # Clean up temp files
     if os.path.exists(temp_video_output): os.remove(temp_video_output)
@@ -3591,7 +3688,14 @@ if __name__ == '__main__':
 
     parser.add_argument('--complete-transcript', type=str, default=None, help="Transcript-only mode: add the rest of the video to the partial transcript in this JSON file and exit (requires -i).")
 
+    parser.add_argument('--finish-plan', type=str, default=None, help="Only make the finished video of a clip that has none yet, from this plan (requires -i, the clip's editor source, and --finish-out).")
+    parser.add_argument('--finish-out', type=str, default=None, help="Where --finish-plan writes the finished video.")
     args = parser.parse_args()
+    if args.finish_plan:
+        if not args.input or not args.finish_out:
+            parser.error("--finish-plan requires -i/--input and --finish-out")
+        finish_clip(args.input, args.finish_plan, args.finish_out)
+        sys.exit(0)
 
     if args.complete_transcript is not None:
         if not args.input:
@@ -3932,6 +4036,13 @@ if __name__ == '__main__':
             clip_final_path = os.path.join(output_dir, clip_filename)
             clip_framing_path = os.path.join(output_dir, f"{video_title}_clip_{i+1}.framing.json")
 
+            # How to make the finished video. It is made the first time it is asked
+            # for (app.py _finish_clip_file): most clips are never downloaded or posted.
+            # "Don't clip" makes one video, which can be very long: made right away.
+            later = not args.skip_analysis
+            clip_plan_path = os.path.join(output_dir, f"{video_title}_clip_{i+1}.finish.json")
+            clip_cover_path = os.path.join(output_dir, f"{video_title}_clip_{i+1}.cover.jpg")
+
             clip_framing_draft = os.path.join(output_dir, f"{video_title}_clip_{i+1}_temp_framing.json")
 
             # A stopped run's half made cut goes first: its ffmpeg may still be
@@ -3992,7 +4103,12 @@ if __name__ == '__main__':
                     aspect_ratio=args.aspect_ratio,
                     bake_in_frame=offset_frames,
                     bake_out_frame=bake_out,
+                    analysis_only=later,
+                    finish_plan_path=clip_plan_path if later else None,
                 )
+                if later:
+                    with open(clip_plan_path) as f:
+                        save_cover(clip_source_path, json.load(f), clip_cover_path)
             except PipelineFailure:
                 raise
             except Exception as e:
@@ -4006,10 +4122,10 @@ if __name__ == '__main__':
 
             add_translated_captions(clip, clip_framing_draft)
             # Last and in one step: a clip with a framing file is finished.
-            for path in (clip_source_path, clip_final_path, clip_framing_draft):
+            for path in (clip_source_path, clip_plan_path if later else clip_final_path, clip_framing_draft):
                 flush_to_disk(path)
             os.replace(clip_framing_draft, clip_framing_path)
-            print(f"   ✅ Clip {i+1} ready: {clip_final_path}")
+            print(f"   ✅ Clip {i+1} ready: {clip_source_path}")
             return True
 
         disk_full = threading.Event()

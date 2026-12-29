@@ -74,6 +74,17 @@ export function overlayCaptions(framing, captions, defaults) {
 }
 
 // Latest captions-only render of each clip, so asking again doesn't render again.
+/**
+ * The app makes a clip's finished video when it is first needed, not up front.
+ * Asking the server for the file makes it; an existing one is answered at once.
+ */
+export async function finishClip(clip) {
+    if (!clip.unmade) return;
+    const res = await fetch(getApiUrl(clip.video_url), { headers: { Range: 'bytes=0-0' } });
+    if (!res.ok) throw new Error((await res.json().catch(() => null))?.detail || "The clip's video could not be made. Please try again.");
+    await res.arrayBuffer();
+}
+
 const captionRenders = new Map(); // clip.video_url -> { key, filename }
 
 /**
@@ -95,6 +106,7 @@ export async function prepareClipFile({ clip, jobId, clipIndex, onProgress, onRe
     const isEdited = !!framing?.editedAt;
     const current = { downloadUrl: getApiUrl(clip.video_url), filename: null };
     if (isEdited && clip.rendered_edited_at === framing.editedAt) return current;
+    if (!isEdited) await finishClip(clip);
 
     let props;
     if (isEdited) {
