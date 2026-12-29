@@ -60,10 +60,12 @@ function collect(dist) {
   fs.writeFileSync(path.join(dist, METADATA), yaml.dump(merged, { lineWidth: -1 }));
 }
 
+// Never publish from here: on a release tag each run would upload its own
+// half of latest-mac.yml before the two are merged.
 function build(args, label) {
   const child = spawn(
     process.execPath,
-    [require.resolve('electron-builder/cli.js'), '--mac', 'dmg', 'zip', ...args],
+    [require.resolve('electron-builder/cli.js'), '--mac', 'dmg', 'zip', '--publish', 'never', ...args],
     { cwd: ELECTRON_DIR, stdio: ['ignore', 'pipe', 'pipe'] }
   );
   for (const [from, to] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
