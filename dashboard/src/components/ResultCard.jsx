@@ -3,6 +3,7 @@ import { Download, Share2, CheckCircle, AlertCircle, X, Loader2, Wand2, Calendar
 import { getApiUrl } from '../config';
 import { captureError, track } from '../analytics';
 import RemotionPreview from './RemotionPreview';
+import BlurScrim from './BlurScrim';
 import { PlatformIcon, YoutubeVisibility } from './social';
 import { overlayCaptions, prepareClipFile } from '../lib/renderClip';
 import { saveVideo } from '../lib/saveVideo';
@@ -423,7 +424,7 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
 
             {/* Clip detail modal */}
             {isOpen && (
-                <div className="fixed inset-0 z-[90] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 animate-[fadeIn_0.2s_ease-out]" onClick={() => setOpenIndex(null)}>
+                <BlurScrim tint="bg-black/70" className="z-[90] p-4 animate-[fadeIn_0.2s_ease-out]" onClick={() => setOpenIndex(null)}>
                     <div className="absolute top-5 right-5 flex items-center gap-2 z-10">
                         <button disabled={prevIndex === null} onClick={(e) => { e.stopPropagation(); setOpenIndex(prevIndex); }} className="w-9 h-9 rounded-lg bg-surface2 border border-edge text-fg flex items-center justify-center hover:bg-white/10 disabled:opacity-40 transition-colors" aria-label="Previous clip"><ArrowUp size={16} /></button>
                         <button disabled={nextIndex === null} onClick={(e) => { e.stopPropagation(); setOpenIndex(nextIndex); }} className="w-9 h-9 rounded-lg bg-surface2 border border-edge text-fg flex items-center justify-center hover:bg-white/10 disabled:opacity-40 transition-colors" aria-label="Next clip"><ArrowDown size={16} /></button>
@@ -506,12 +507,12 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
                             {downloadError && <p role="alert" className="text-[11px] text-red-300 leading-snug">{downloadError}</p>}
                         </div>
                     </div>
-                </div>
+                </BlurScrim>
             )}
 
             {/* Post Modal */}
             {showModal && (
-                <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-[fadeIn_0.2s_ease-out]">
+                <BlurScrim tint="bg-black/80" className="z-[100] p-4 animate-[fadeIn_0.2s_ease-out]">
                     <div className="bg-[#121214] border border-white/10 p-6 rounded-2xl w-full max-w-md shadow-2xl relative max-h-[90vh] overflow-y-auto custom-scrollbar">
                         <button
                             onClick={() => setShowModal(false)}
@@ -737,7 +738,7 @@ export default function ResultCard({ clip, index, prevIndex = null, nextIndex = 
                             )}
                         </button>
                     </div>
-                </div>
+                </BlurScrim>
             )}
 
         </>

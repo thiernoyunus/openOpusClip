@@ -26,6 +26,14 @@ def test_transcript_sends_text_per_segment_and_word_timings_only_when_asked():
     assert json.loads(_call(mcp_server.get_transcript, TRANSCRIPT, "job", word_timings=True)) == TRANSCRIPT
 
 
+def test_transcript_of_a_trimmed_project_asks_for_the_rest():
+    client = MagicMock()
+    client.__enter__.return_value.get.return_value = httpx.Response(200, json={**TRANSCRIPT, "partial": {"start": 1, "end": 9}})
+    with patch.object(mcp_server, "_client", return_value=client):
+        assert json.loads(mcp_server.get_transcript("job"))["partial"] == {"start": 1, "end": 9}
+    assert client.__enter__.return_value.post.call_args.args[0].endswith("/api/source-transcript/job/complete")
+
+
 def test_status_keeps_only_the_latest_logs():
     logs = [f"line {i}" for i in range(100)] + ["x" * 5000]
     data = json.loads(_call(mcp_server.check_status, {"status": "processing", "logs": logs}, "job"))

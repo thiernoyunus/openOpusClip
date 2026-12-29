@@ -41,6 +41,16 @@ const { panels, background } = plan.clips[1];
 assert.strictEqual(panels[0].width, 1080);
 assert.ok(background && Math.abs(background.width - 1080 * 1.3) < 1e-6);
 
+// Any other canvas shape ignores the layouts: one crop, or the whole picture if it is as wide.
+const shaped = (width: number, height: number) => {
+  const p = footagePlan({ ...props([{ sourceStart: 0, sourceEnd: 50, layout: "fit" }]), width, height });
+  assert.strictEqual(p.unsupported, null);
+  assert.strictEqual(p.clips[0].background, null);
+  return p.clips[0].panels[0];
+};
+assert.deepStrictEqual([shaped(1080, 1080).videoH, Math.round(shaped(1080, 1080).x[0])], [1080, 420]);
+assert.deepStrictEqual([shaped(1920, 1080).videoW, shaped(1920, 1080).x[0]], [1920, 0]);
+
 // Side-by-side people are one panel each.
 const split = footagePlan(props([{ sourceStart: 0, sourceEnd: 50, layout: "split" }]));
 assert.deepStrictEqual(split.clips[0].panels.map((p) => [p.top, p.height]), [[0, 960], [960, 960]]);

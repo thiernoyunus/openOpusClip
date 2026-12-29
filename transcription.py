@@ -195,7 +195,9 @@ def _load_faster_whisper(model_size, device, compute_type):
             evicted_key, evicted_model = _MODEL_CACHE.popitem(last=False)
             del evicted_model
             print(f"🗑️  Evicted Whisper model {evicted_key[0]} from cache.", flush=True)
-        model = WhisperModel(model_size, device=device, compute_type=compute_type)
+        # Given a name, WhisperModel asks Hugging Face on every load. A folder it just opens.
+        model = WhisperModel(_verified_folder("faster-whisper", model_size) or model_size,
+                             device=device, compute_type=compute_type)
         _MODEL_CACHE[key] = model
         return model
 
@@ -297,7 +299,7 @@ def _transcribe_mlx_whisper(video_path, model_size, on_segment=None):
     print(f"🎙️  Transcribing with MLX Whisper '{repo}'...")
     result = mlx_whisper.transcribe(
         video_path,
-        path_or_hf_repo=repo,
+        path_or_hf_repo=_verified_folder("mlx-whisper", model_size) or repo,
         word_timestamps=True,
     )
     segments = [_segment_dict(segment) for segment in result.get("segments", [])]
@@ -850,8 +852,7 @@ class ModelDownloadError(RuntimeError):
 
 # Files each runtime loads (skips the Cohere repos' test audio and fp8 scales).
 _COHERE_FILES = ["*.json", "*.jinja", "model.safetensors", "alignment_tokenizer/*"]
-_FASTER_WHISPER_FILES = ["config.json", "preprocessor_config.json", "model.bin",
-                         "tokenizer.json", "vocabulary.*"]
+_FASTER_WHISPER_FILES = ["config.json", "model.bin", "tokenizer.json", "vocabulary.*"]
 _MODEL_NAMES = {
     "cohere": "Cohere Transcribe 2",
     "cohere-nano": "Cohere Transcribe 2 Nano",
@@ -878,7 +879,12 @@ def _model_source(selected, model_size):
             repo = _MODELS.get(model_size)
         except Exception:
             repo = None
-        return (repo, _FASTER_WHISPER_FILES, label) if repo else None
+        if not repo:
+            return None
+        files = _FASTER_WHISPER_FILES
+        if "large" in repo:  # only these come with this file, and need it
+            files = [*files, "preprocessor_config.json"]
+        return repo, files, label
     return None
 
 
@@ -936,8 +942,7 @@ def _disk_full(name, need, free, where):
 def _snapshot_complete(folder, patterns):
     """Offline best guess that a cached model folder is complete: every exact
     file name is present (config.json always), and every wildcard matches at
-    least one non-empty file. Used only when the Hub can't be asked.
-    preprocessor_config.json may be missing: most faster-whisper repos have none."""
+    least one non-empty file. Used only when the Hub can't be asked."""
     import glob
 
     if not folder or not os.path.isdir(folder):
@@ -950,8 +955,53 @@ def _snapshot_complete(folder, patterns):
 
     if patterns is None:  # MLX repos: a config plus weights
         return present("config.json") and present("*.safetensors", "*.npz")
-    return present("config.json") and all(
-        present(p) for p in patterns if p != "preprocessor_config.json")
+    return present("config.json") and all(present(p) for p in patterns)
+
+
+def _verified_note(folder):
+    """Where the file list of a model version found complete is kept: next to
+    Hugging Face's own folders for that model, so it goes when the model does."""
+    return os.path.join(os.path.dirname(os.path.dirname(folder)),
+                        f"openshorts-verified-{os.path.basename(folder)}.json")
+
+
+def _save_verified(folder, files):
+    """Remember that `folder` holds exactly `files` ({name: bytes})."""
+    note = _verified_note(folder)
+    tmp = f"{note}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(files, f)
+        os.replace(tmp, note)
+    except OSError:
+        pass  # only means asking Hugging Face again next time
+
+
+def _verified_files(folder):
+    """The {name: bytes} noted when `folder` was found complete, or None."""
+    try:
+        with open(_verified_note(folder), encoding="utf-8") as f:
+            files = json.load(f)
+        return files if isinstance(files, dict) and files else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _verified_folder(selected, model_size="base"):
+    """The model's folder if an earlier check against Hugging Face found it
+    complete and every file still has its size; else None. Never goes online:
+    asking for each job costs a moment, and minutes where the site is blocked."""
+    src = _model_source(selected, model_size)
+    if src is None:
+        return None
+    repo, patterns, _ = src
+    try:
+        from huggingface_hub import snapshot_download
+        folder = snapshot_download(repo, allow_patterns=patterns, local_files_only=True)
+        files = _verified_files(folder)
+        return folder if files and not _missing_files(folder, files) else None
+    except Exception:
+        return None
 
 
 def ensure_model_downloaded(selected, model_size="base"):
@@ -964,6 +1014,8 @@ def ensure_model_downloaded(selected, model_size="base"):
     src = _model_source(selected, model_size)
     if src is None:
         return
+    if _verified_folder(selected, model_size):
+        return
     repo, patterns, name = src
     try:
         from huggingface_hub import constants, snapshot_download
@@ -973,9 +1025,14 @@ def ensure_model_downloaded(selected, model_size="base"):
         folder = snapshot_download(repo, allow_patterns=patterns, local_files_only=True)
     except Exception:
         folder = None
-    files = _remote_files(repo, patterns)
+    # Offline, the sizes noted earlier still tell a damaged file from a good one.
+    files = _remote_files(repo, patterns) or _verified_files(folder)
     if files is None:  # offline: judge from what's on disk
         if _snapshot_complete(folder, patterns):
+            if selected not in COHERE_MODELS:  # Whisper's file list is known, so this is certain
+                _save_verified(folder, {
+                    f: os.path.getsize(os.path.join(folder, f)) for f in os.listdir(folder)
+                    if os.path.isfile(os.path.join(folder, f))})
             return
         need = None
     else:
@@ -983,6 +1040,7 @@ def ensure_model_downloaded(selected, model_size="base"):
         # still missing (a retry after an interrupted download needs less).
         missing = _missing_files(folder, files)
         if not missing:
+            _save_verified(folder, files)
             return  # already downloaded
         need = sum(missing.values()) or None
 
@@ -994,7 +1052,9 @@ def ensure_model_downloaded(selected, model_size="base"):
     print(f"⬇️  Downloading {name}" + (f" ({_gb(need)})" if need else "")
           + " — first use only, it stays on this computer.", flush=True)
     try:
-        snapshot_download(repo, allow_patterns=patterns)
+        folder = snapshot_download(repo, allow_patterns=patterns)
+        if files and not _missing_files(folder, files):
+            _save_verified(folder, files)
     except OSError as exc:
         if exc.errno == errno.ENOSPC:
             raise _disk_full(name, need or 0, _free_space(cache), cache) from exc

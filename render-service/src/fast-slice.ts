@@ -48,9 +48,12 @@ export interface Plan {
   volume: number;
 }
 
+/** The layer of image overlays: the fades darken it too, unlike the text. */
+const UNDER_FADES = 0;
+
 /** Photographs of one text layer over a stretch of the clip. */
 export interface TextLayer {
-  /** Index in TEXT_LAYERS (remotion/src/compositions/ShortVideo.tsx). */
+  /** Index in SHEET_LAYERS (remotion/src/compositions/ShortVideo.tsx). */
   layer: number;
   /** Output frames at which this layer changes, one picture each. */
   frames: number[];
@@ -266,12 +269,13 @@ const renderSlice = async (
   let current = painters(0);
   const askFrom = async (f: number) => {
     const until = Math.min(to, f + TEXT_FRAMES);
-    return (await askText(f, until, 0)).map((layer) =>
-      layerPainter(res, layer, W, H, async () => {
+    return (await askText(f, until, 0)).map((layer) => ({
+      underFades: layer.layer === UNDER_FADES,
+      paint: layerPainter(res, layer, W, H, async () => {
         const again = await askText(f, until, WIDER);
         return again.find((l) => l.layer === layer.layer)!;
-      })
-    );
+      }),
+    }));
   };
   let text = await askFrom(from);
   let nextText = from + TEXT_FRAMES < to ? askFrom(from + TEXT_FRAMES) : null;
@@ -298,12 +302,13 @@ const renderSlice = async (
       const out = canvases[frame % 2];
       fillBlack(out, W, H);
       for (const p of current) await p.paint(out, f);
-      if (plan.dim[frame]) darken(out, W, H, plan.dim[frame]);
       if (nextText && frame > from && (frame - from) % TEXT_FRAMES === 0) {
         text = await nextText;
         nextText = frame + TEXT_FRAMES < to ? askFrom(frame + TEXT_FRAMES) : null;
       }
-      for (const layer of text) await layer(out, frame);
+      for (const layer of text) if (layer.underFades) await layer.paint(out, frame);
+      if (plan.dim[frame]) darken(out, W, H, plan.dim[frame]);
+      for (const layer of text) if (!layer.underFades) await layer.paint(out, frame);
       // If ffmpeg died, say why instead of "broken pipe".
       await writing.catch(async (e) => {
         await encoded;
