@@ -1,4 +1,4 @@
-# Temporary: tries PRs #243, #252 and #261 in the real packaged app. Never merge.
+# Temporary: 10WH keep awake. Never merge.
 name: CI proof
 on:
   push:
@@ -6,85 +6,68 @@ on:
 permissions:
   contents: read
 jobs:
-  proof:
-    if: ${{ !contains(github.event.head_commit.message, '[quick]') }}
+  awake:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(contains(github.event.head_commit.message, '[win]') && '["windows-latest"]' || contains(github.event.head_commit.message, '[mac]') && '["macos-15-intel"]' || '["windows-latest","macos-15-intel"]') }}
+        os: [macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    concurrency:
-      group: ci-proof-${{ matrix.os }}
-      cancel-in-progress: true
-    defaults:
-      run:
-        shell: bash
-    env:
-      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-      OPENSHORTS_SKIP_NOTARIZE: '1'
+    timeout-minutes: 30
     steps:
-      - run: git config --global core.longpaths true
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Keep test runs out of the app's analytics
+        with: { ref: main, path: before }
+      - uses: actions/checkout@v4
+        with: { ref: claude/project-thread-ev3w7q-awake, path: after }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - run: pip -q install fastapi==0.136.1 httpx==0.28.1 python-multipart python-dotenv google-genai==1.75.0 "Pillow>=11" "numpy<2" pytest
+      - shell: bash
         run: |
-          line='127.0.0.1 us.i.posthog.com us-assets.i.posthog.com us.posthog.com'
-          if [ "$RUNNER_OS" = Windows ]; then echo "$line" >> /c/Windows/System32/drivers/etc/hosts; else echo "$line" | sudo tee -a /etc/hosts; fi
-      - name: Dependencies
-        run: for d in remotion dashboard render-service electron; do (cd $d && npm ci --no-audit --no-fund) || exit 1; done
-      - name: Build the runtime (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: pwsh -File scripts/desktop/build-stage.ps1
-      - name: Build the runtime (macOS)
-        if: runner.os == 'macOS'
-        run: scripts/desktop/build-stage.sh
-      - name: Package and install (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          cd electron
-          & node_modules\.bin\electron-builder.cmd --win nsis --x64 --publish never 2>&1 | ForEach-Object { "$_" }
-          if ($LASTEXITCODE) { throw "electron-builder $LASTEXITCODE" }
-          $dir = Join-Path $env:USERPROFILE 'Mes apps Zoë 日本\openOpusClip'
-          $setup = (Get-ChildItem dist\*.exe | Select-Object -First 1).FullName
-          Start-Process -Wait -FilePath $setup -ArgumentList "/S /D=$dir"
-          if (-not (Test-Path "$dir\openOpusClip.exe")) {
-            Get-ChildItem "$env:LOCALAPPDATA\Programs" -ErrorAction SilentlyContinue
-            throw 'not installed where asked'
-          }
-          "PROOF_APP=$dir" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-          "PROOF_WORK=$(Join-Path $env:USERPROFILE 'Vidéos de Zoë 日本')" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-      - name: Package and install (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          case $(uname -m) in arm64) a=arm64; out=mac-arm64;; *) a=x64; out=mac;; esac
-          (cd electron && npx electron-builder --mac dir --$a --publish never)
-          dir="$HOME/Mes apps Zoë 日本"; mkdir -p "$dir"
-          ditto "electron/dist/$out/openOpusClip.app" "$dir/openOpusClip.app"
-          codesign --force --deep --sign - "$dir/openOpusClip.app"
-          codesign --verify --deep --strict "$dir/openOpusClip.app"
-          echo "PROOF_APP=$dir/openOpusClip.app" >> "$GITHUB_ENV"
-          echo "PROOF_WORK=$HOME/Vidéos de Zoë 日本" >> "$GITHUB_ENV"
-      - name: Tools for the checks
-        run: |
-          mkdir -p "$PROOF_WORK"
-      - name: "#261 export"
-        if: ${{ !cancelled() && env.PROOF_WORK }}
-        timeout-minutes: 45
-        run: node ci-proof/export.mjs
-      - name: Render service tests
-        if: ${{ !cancelled() }}
-        run: cd render-service && npm test
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: exports-${{ matrix.os }}
-          path: ci-proof/out
-          retention-days: 7
-          if-no-files-found: ignore
+          cat > ask.py <<'P'
+          import asyncio, os, subprocess, sys, threading, time
+          sys.path.insert(0, os.getcwd())
+          import app
+          win = os.name == "nt"
+          def ask(label):
+              out = subprocess.run(["powercfg", "/requests"] if win else ["pmset", "-g", "assertions"], capture_output=True, text=True).stdout
+              if win: hit = "python" in out.split("SYSTEM:")[1].split("AWAYMODE:")[0].lower()
+              else: hit = any("caffeinate" in l and "PreventUserIdleSystemSleep" in l for l in out.splitlines())
+              print(f"  {label}: {'kept awake' if hit else 'may fall asleep'}", flush=True)
+              return out
+          async def main():
+              asyncio.create_task(app.process_queue())
+              ask("before the job")
+              app.jobs["j"] = {"status": "queued", "logs": [], "cmd": [sys.executable, "-c", "import time; time.sleep(8)"], "env": dict(os.environ), "output_dir": "."}
+              await app.job_queue.put("j"); await asyncio.sleep(3)
+              out = ask("while the job runs")
+              await app.job_queue.join(); await asyncio.sleep(1)
+              ask("after the job"); print("  job:", app.jobs["j"]["status"])
+              if len(sys.argv) > 1:
+                  print(out)
+                  app.jobs["k"] = {**app.jobs["j"], "status": "queued", "cmd": [sys.executable, "-c", "import time; time.sleep(5)"], "env": dict(os.environ)}
+                  await app.job_queue.put("k"); await asyncio.sleep(3)
+                  ask("second job, about to be killed"); os._exit(9)
+          asyncio.run(main())
+          P
+          for v in before after; do echo "== $v"; (cd $v && python ../ask.py $([ $v = after ] && echo x)); done
+          sleep 3; [ "$RUNNER_OS" = macOS ] && { pgrep -fl caffeinate || echo "after the app was killed: no caffeinate left"; } || powercfg /requests
+          cd after && python -m pytest -q test_keep_awake.py | tail -3
+  sleep:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - run: |
+          pmset -g | head -30; pmset -g cap | head; 
+          python3 - <<'P' &
+          import time
+          last=time.time(); end=last+420
+          while time.time()<end:
+              time.sleep(1); now=time.time()
+              if now-last>4: print('gap', round(now-last,1),'s at',time.strftime('%X'),flush=True)
+              last=now
+          print('ticker done',flush=True)
+          P
+          sudo pmset -a sleep 1 displaysleep 1 standby 0 || true
+          pmset -g | grep -i sleep; pmset -g assertions | head -40
+          wait
+          pmset -g log | grep -E "Entering Sleep|Wake from|DarkWake" | tail -8
