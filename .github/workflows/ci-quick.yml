@@ -1,4 +1,4 @@
-# Temporary: 10WH speech speed on Windows. Never merge.
+# Temporary: 10WH speech in parts on Windows. Never merge.
 name: CI quick
 on:
   push:
@@ -6,14 +6,23 @@ on:
 permissions:
   contents: read
 jobs:
-  finish:
+  speech:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { model: base, cut: 2400 }
+          - { model: small, cut: 1200 }
+          - { model: large-v3-turbo, cut: 1200 }
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
         with: { path: ci }
       - uses: actions/checkout@v4
-        with: { ref: main, path: after }
+        with: { ref: main, path: before }
+      - uses: actions/checkout@v4
+        with: { ref: claude/project-thread-ev3w7q-speech, path: after }
       - uses: actions/setup-python@v5
         with: { python-version: '3.11' }
       - run: pip -q install -r after/requirements-runtime.txt pytest
@@ -21,5 +30,11 @@ jobs:
         env: { PYTHONUTF8: '1' }
         run: |
           ffmpeg -version | head -1 || choco install -y ffmpeg --no-progress | tail -1
-          cd after && cp ../ci/ci-proof/asr.py /tmp/
-          python "$(cygpath -w /tmp/asr.py)" 2>&1 | grep -E "RESULT|Error|error" | tail -40
+          sed -i 's/^import sys,time,json,resource,os/import sys,time,json,os,psutil/; s/resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\/\/1024/psutil.Process().memory_info().peak_wset\/\/2**20/' ci/ci-proof/run.py
+          pip -q install psutil
+          curl -sL -o c.mp3 https://archive.org/download/adventures_sherlock_holmes_rg_librivox/adventuresholmes_02_doyle_64kb.mp3
+          curl -sL -o book.txt https://www.gutenberg.org/files/1661/1661-0.txt
+          ffmpeg -y -v error -i c.mp3 -t ${{ matrix.cut }} -ac 1 -ar 16000 c.wav
+          for v in after before; do (cd $v && python -c "import transcription as t; t.ensure_model_downloaded('faster-whisper','${{ matrix.model }}')" >/dev/null; python ../ci/ci-proof/run.py ../c.wav ${{ matrix.model }} ../$v.json 2>&1 >/dev/null | grep -E "RESULT|Error" ); done
+          python ci/ci-proof/book.py book.txt after.json before.json
+          cd after && python -m pytest -q test_parallel_speech.py test_whisper_worker.py 2>&1 | tail -5
