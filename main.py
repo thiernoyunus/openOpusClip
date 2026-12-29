@@ -1477,7 +1477,9 @@ def finish_clip(source, plan_path, final_output_video):
     width, height = plan['size']
     fps = Fraction(plan['fps']) if '/' in plan['fps'] else float(plan['fps'])
     start, end = plan['start'], plan['end']
-    base = os.path.splitext(final_output_video)[0]
+    # Names of this run's own: one that outlived a crashed server may still be writing.
+    base = f"{os.path.splitext(final_output_video)[0]}_temp_{os.getpid()}"
+    whole = f"{base}.mp4"
     temp_video, temp_audio = f"{base}_temp_video.mp4", f"{base}_temp_audio.aac"
     try:
         if plan['static']:
@@ -1492,9 +1494,11 @@ def finish_clip(source, plan_path, final_output_video):
                     broke = True
                     break
             close_frame_encoder(process, stderr_file, broke)
-        add_audio_and_save(source, temp_video, temp_audio, final_output_video, fps, True, start, end)
+        add_audio_and_save(source, temp_video, temp_audio, whole, fps, True, start, end)
+        flush_to_disk(whole)
+        os.replace(whole, final_output_video)
     finally:
-        for path in (temp_video, temp_audio):
+        for path in (temp_video, temp_audio, f"{base}_temp_merged.mp4", whole):
             if os.path.exists(path):
                 os.remove(path)
 

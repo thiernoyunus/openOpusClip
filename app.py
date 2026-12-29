@@ -7,6 +7,7 @@ from fastapi.routing import APIRoute
 import uuid
 import subprocess
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import json
 import shutil
 import glob
@@ -647,6 +648,8 @@ async def lifespan(app: FastAPI):
         # orphaned ffmpeg/yt-dlp behind.
         for running_id in {*jobs, *_transcript_processes}:
             kill_job_process(running_id)
+        _finish_pool.shutdown(wait=False, cancel_futures=True)
+        _stop_finishing(OUTPUT_DIR)
         _stop_whisper_worker()
         watchdog_task.cancel()
         await _close_zernio_client()
@@ -694,7 +697,16 @@ if ALLOWED_ORIGINS:
 # Mount static files for serving videos
 
 
-_finish_lock = threading.Lock()
+# One at a time: each run already uses the whole processor. Its own thread, so
+# downloads that wait for their turn don't hold up the threads other requests need.
+_finish_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="finish")
+_finish_lock = threading.Lock()  # held while a clip's editor source is being read
+_finishing = {"path": None, "process": None}
+FINISH_TIMEOUT_SECONDS = 30 * 60
+
+
+def _has_video(path: str) -> bool:
+    return os.path.isfile(path) and os.path.getsize(path) > 0
 
 
 def _finish_plan(video_path: str) -> str:
@@ -706,22 +718,31 @@ def _finish_clip_file(video_path: str) -> bool:
     """Make a clip's finished video if it was never made. main.py only decides
     the framing of a clip: most are never downloaded or posted, and the video is
     most of the work. True when the file is there; raises when it can't be made."""
-    if os.path.isfile(video_path):
-        return True
-    plan = _finish_plan(video_path)
-    if not os.path.isfile(plan):
-        return False
-    # One at a time: each one already uses the whole processor.
     with _finish_lock:
-        if os.path.isfile(video_path):
+        if _has_video(video_path):
             return True
-        source = os.path.splitext(video_path)[0] + "_source.mp4"
-        proc = subprocess.run(
+        plan = _finish_plan(video_path)
+        if not os.path.isfile(plan):
+            return False
+        base = os.path.splitext(video_path)[0]
+        for left in glob.glob(glob.escape(base) + "_temp_*"):  # by a run that was killed
+            with suppress(OSError):
+                os.remove(left)
+        source = base + "_source.mp4"
+        process = subprocess.Popen(
             [sys.executable, "-u", os.path.join(os.path.dirname(os.path.abspath(__file__)), "main.py"),
              "-i", source, "--finish-plan", plan, "--finish-out", video_path],
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        if proc.returncode != 0 or not os.path.isfile(video_path):
-            log = proc.stderr.decode(errors="replace")
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
+        _finishing.update(path=os.path.abspath(video_path), process=process)
+        try:
+            log = process.communicate(timeout=FINISH_TIMEOUT_SECONDS)[1]
+        except subprocess.TimeoutExpired:
+            kill_process_tree(process)
+            log = b"took too long"
+        finally:
+            _finishing.update(path=None, process=None)
+        if process.returncode != 0 or not _has_video(video_path):
+            log = log.decode(errors="replace")
             print(f"❌ Could not make {os.path.basename(video_path)}: {log[-2000:]}")
             raise RuntimeError("Your disk is full. Free up space and try again."
                                if "disk_full" in log or "No space left" in log
@@ -729,15 +750,28 @@ def _finish_clip_file(video_path: str) -> bool:
         return True
 
 
+async def _finished_clip_file(video_path: str) -> bool:
+    if _has_video(video_path):
+        return True
+    return await asyncio.get_running_loop().run_in_executor(_finish_pool, _finish_clip_file, video_path)
+
+
+def _stop_finishing(folder: str, name_end: str = "") -> None:
+    """Stop making a finished video in this folder, before its files are deleted."""
+    path, process = _finishing["path"], _finishing["process"]
+    if path and path.startswith(os.path.abspath(folder) + os.sep) and path.endswith(name_end):
+        kill_process_tree(process)
+
+
 class ProjectFiles(StaticFiles):
     """The project folders. A clip's finished video is made when it is first asked for."""
 
     async def get_response(self, path, scope):
         full = os.path.join(OUTPUT_DIR, path)
-        if path.endswith(".mp4") and _inside(OUTPUT_DIR, full) and not os.path.exists(full) \
+        if path.endswith(".mp4") and _inside(OUTPUT_DIR, full) and not _has_video(full) \
                 and os.path.isfile(_finish_plan(full)):
             try:
-                await asyncio.to_thread(_finish_clip_file, full)
+                await _finished_clip_file(full)
             except RuntimeError as e:
                 raise HTTPException(status_code=500, detail=str(e))
         return await super().get_response(path, scope)
@@ -786,7 +820,7 @@ def _project_result(job_id: str, output_dir: str, meta_path: str, data: dict, re
         clip_filename = f"{base_name}_clip_{i + 1}.mp4"
         clip_path = os.path.join(output_dir, clip_filename)
         # main.py moves the finished video into place, so a file that is there is complete.
-        made = os.path.exists(clip_path) and os.path.getsize(clip_path) > 0
+        made = _has_video(clip_path)
         # The framing is written last: with it, the clip can be watched, edited and finished.
         unmade = not made and all(map(os.path.isfile, (
             _finish_plan(clip_path), os.path.splitext(clip_path)[0] + ".framing.json")))
@@ -1563,6 +1597,7 @@ async def delete_job(job_id: str):
         # folder while it is being removed.
         jobs[job_id]["deleting"] = True
     cancelled = await asyncio.to_thread(kill_job_process, job_id)
+    await asyncio.to_thread(_stop_finishing, job_path)
     # `missing`: there was no folder to delete (e.g. it was deleted in Finder /
     # Explorer). The app then asks before dropping the card, since a missing
     # folder can also mean the server is looking in the wrong place.
@@ -1626,6 +1661,7 @@ async def delete_clip(job_id: str, clip_index: int):
 
     if clip.get("pending"):
         raise HTTPException(status_code=409, detail="This clip isn't ready yet.")
+    await asyncio.to_thread(_stop_finishing, output_dir, f"_clip_{clip_index + 1}.mp4")
 
     # 1. The metadata file is the durable record — a "more clips" run rebuilds
     #    the project from it, so the tombstone has to live there too. Written
@@ -2546,7 +2582,8 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
                 return _fail("Failed to append the selected section to the clip.")
 
         # 3. Swap the combined file in for the editor source, atomically.
-        os.replace(combined_path, source_path)
+        with _finish_lock:  # Windows can't replace a file that is being read
+            os.replace(combined_path, source_path)
         tmp_paths.remove(combined_path)
         new_frames = _probe_frame_count(source_path, fps)
         if new_frames <= old_frames:
@@ -3499,7 +3536,7 @@ async def post_to_socials(req: SocialPostRequest):
         # video_url); otherwise use the clip's current "/videos/{job_id}/{filename}".
         filename = os.path.basename(req.filename or unquote(clip['video_url']))
         file_path = os.path.join(OUTPUT_DIR, req.job_id, filename)
-        if not await asyncio.to_thread(_finish_clip_file, file_path):
+        if not await _finished_clip_file(file_path):
             raise HTTPException(status_code=404, detail=f"Video file not found: {filename}")
 
         final_title = req.title or clip.get('title') or clip.get('video_title_for_youtube_short') or 'Viral Short'
