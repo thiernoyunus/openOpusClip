@@ -962,6 +962,16 @@ function doacRoles(words: Pick<CaptionWord, "text" | "highlight" | "accentColor"
     // lead-in in sans, the final word as the italic punch ("build the / store")
     return words.map((_, i) => (i === words.length - 1 ? "tail" : "lead"));
   }
+  // Every big word takes its own row, and a tall stack climbs over the speaker's
+  // mouth. Demote the weakest (no colour first, then the shortest) until it fits.
+  // ponytail: counts rows in font sizes; a run that wraps onto two rows counts once.
+  const rows = () => big.reduce((h, b, k) => h + 0.95 + (b > (k ? big[k - 1] + 1 : 0) ? (k ? 0.59 : 0.34) : 0), 0)
+    + (big[big.length - 1] < words.length - 1 ? 0.59 : 0);
+  const weight = (i: number) => (words[i].accentColor ? 100 : 0) + core(words[i].text).length;
+  while (big.length > 1 && rows() > 2.6) {
+    const weakest = big.reduce((a, b) => (weight(b) <= weight(a) ? b : a));
+    big = big.filter((i) => i !== weakest);
+  }
   const first = big[0];
   const last = big[big.length - 1];
   const after = words.length - 1 - last;
