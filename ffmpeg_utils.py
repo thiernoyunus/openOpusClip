@@ -69,3 +69,36 @@ def media_duration(path):
         return float(ffprobe_json(path)["format"]["duration"])
     except (KeyError, TypeError, ValueError):
         return None
+
+
+def sound_peaks(path, buckets):
+    """The loudest point (0..1) of each of `buckets` equal parts of a file's
+    sound, read piece by piece. [] when it has no sound.
+
+    Looks at every 16th sample of the first channel, like the browser code in
+    useMediaStrips.js it stands in for.
+    """
+    import numpy as np  # only needed here; keeps the server's start quick
+
+    info = ffprobe_json(path)
+    track = next((s for s in info.get('streams', []) if s.get('codec_type') == 'audio'), None)
+    if not track:
+        return []
+    seconds = float(track.get('duration') or info.get('format', {}).get('duration') or 0)
+    if seconds <= 0:  # a live recording, say: without its length the parts can't be placed
+        raise ValueError(f'The length of {path} is not known')
+    per = max(1, int(seconds * int(track['sample_rate'])) // buckets)
+    peaks = []
+    with subprocess.Popen([
+        'ffmpeg', '-v', 'error', '-nostdin', '-vn', '-i', path, '-map', '0:a:0',
+        '-af', 'pan=mono|c0=c0', '-f', 'f32le', '-',
+    ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        for _ in range(buckets):
+            part = np.frombuffer(proc.stdout.read(per * 4), dtype='<f4')
+            if not part.size:
+                break
+            peaks.append(float(np.abs(part[::16]).max()))
+        proc.kill()  # at most a rounding rest is left
+    if not peaks:
+        raise ValueError(f'Could not read the sound of {path}')
+    return peaks + [0.0] * (buckets - len(peaks))  # the sound ended early
