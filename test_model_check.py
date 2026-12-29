@@ -28,6 +28,7 @@ def model(tmp_path, monkeypatch):
     for name, size in FILES.items():
         (folder / name).write_bytes(b"x" * size)
     asked = []
+    monkeypatch.setattr(t, "_large_files", lambda repo, patterns: [])
     monkeypatch.setattr(t, "_remote_files", lambda repo, patterns: asked.append(repo) or dict(FILES))
     return types.SimpleNamespace(folder=folder, asked=asked)
 

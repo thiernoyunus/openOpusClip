@@ -90,6 +90,7 @@ def test_leftovers_are_gone_before_free_space_is_checked(tmp_path, monkeypatch):
         downloaded.append(repo)
 
     monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_download)
+    monkeypatch.setattr(transcription, "_large_files", lambda repo, patterns: [])
     monkeypatch.setattr(transcription, "_remote_files", lambda repo, patterns: {"model.safetensors": 4 * 10 ** 9})
     monkeypatch.setattr(transcription, "_free_space", free)
     transcription.ensure_model_downloaded("cohere")

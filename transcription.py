@@ -893,6 +893,13 @@ def _gb(n):
     return f"{n / 1024 ** 3:.1f} GB" if n >= 1024 ** 3 else f"{max(1, round(n / 1024 ** 2))} MB"
 
 
+@lru_cache(maxsize=1)
+def _model_info(repo):
+    """What Hugging Face says about a model. Raises when it can't be reached."""
+    from huggingface_hub import HfApi
+    return HfApi().model_info(repo, files_metadata=True, timeout=15)
+
+
 def _remote_files(repo, patterns):
     """{file name: bytes} of the Hub files this engine needs, or None when
     the Hub can't be reached (offline)."""
@@ -901,8 +908,7 @@ def _remote_files(repo, patterns):
     if os.getenv("HF_HUB_OFFLINE", "").lower() in ("1", "true", "yes"):
         return None
     try:
-        from huggingface_hub import HfApi
-        info = HfApi().model_info(repo, files_metadata=True, timeout=15)
+        info = _model_info(repo)
     except Exception:
         return None
     return {f.rfilename: (f.size or 0) for f in info.siblings or []
@@ -1003,8 +1009,9 @@ def _verified_folder(selected, model_size="base"):
         return None
 
 
-def _remove_abandoned_downloads(cache):
-    """Delete the partial model files of downloads that were cut off.
+def _remove_abandoned_downloads(cache, repo=None):
+    """Delete the partial model files of downloads that were cut off. What
+    _download_large_files left of `repo` stays: that is picked up again.
 
     huggingface_hub gives every attempt its own <etag>.<random>.incomplete file
     and never picks one up again, so quitting the app or deleting a project
@@ -1016,9 +1023,12 @@ def _remove_abandoned_downloads(cache):
     except ImportError:
         return
 
-    for path in glob.glob(os.path.join(glob.escape(cache), "models--*", "blobs", "*.incomplete")):
+    keep = "models--" + (repo or "").replace("/", "--")
+    for path in glob.glob(os.path.join(glob.escape(cache), "models--*", "blobs", "*.*")):
         blobs, name = os.path.split(path)
         match = re.fullmatch(r"([^.]+)(\.[0-9a-f]{8})?\.incomplete", name)
+        if not match and os.path.basename(os.path.dirname(blobs)) != keep:
+            match = re.fullmatch(r"([0-9a-f]{64})(\.partial(?:\.json)?)", name)
         if not match:
             continue
         etag, unique = match.groups()
@@ -1035,6 +1045,205 @@ def _remove_abandoned_downloads(cache):
             print(f"🧹 Removed an unfinished model download ({_gb(size)}).", flush=True)
         except Exception:
             pass  # still downloading, or not ours to delete
+
+
+_PART_BYTES = 8 * 1024 * 1024
+_DOWNLOAD_THREADS = 4
+# How long a download waits for a lost connection to come back.
+_DOWNLOAD_PATIENCE = 300
+
+
+class _ConnectionLost(OSError):
+    """The download got some of the file, then nothing for _DOWNLOAD_PATIENCE."""
+
+
+def _saved_parts(path, size):
+    """The numbers of the parts of `path` that an earlier download finished."""
+    try:
+        with open(path + ".partial.json", encoding="utf-8") as f:
+            note = json.load(f)
+        if note["part_bytes"] == _PART_BYTES and os.path.getsize(path + ".partial") == size:
+            return {int(n) for n in note["parts"]}
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return set()
+
+
+def _part_size(number, size):
+    return min(_PART_BYTES, size - number * _PART_BYTES)
+
+
+def _file_address(client, url, headers):
+    """(address, headers) to fetch the parts from. Hugging Face sends every file
+    request on to a download server and only allows so many of them, so it is
+    asked once, not for each part. That address stops working after a while."""
+    from urllib.parse import urljoin, urlsplit
+
+    address = url
+    for _ in range(5):
+        reply = client.head(address, headers=headers)
+        if not reply.is_redirect:
+            if reply.status_code in (401, 403, 404):  # waiting does not help
+                raise ValueError(f"HTTP {reply.status_code}")
+            reply.raise_for_status()
+            break
+        address = urljoin(address, reply.headers["Location"])
+        if urlsplit(address).netloc != urlsplit(url).netloc:
+            return address, {}  # never send a login to another site
+    return address, headers
+
+
+def _download_in_parts(url, headers, path, size, sha256):
+    """Download `url` to `path` in parts, and go on where an earlier try stopped:
+    huggingface_hub starts a cut off file again from zero, gigabytes at a time."""
+    import hashlib
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    import httpx
+
+    partial = path + ".partial"
+    done = _saved_parts(path, size)
+    if not done:
+        with open(partial, "wb") as f:
+            f.truncate(size)
+    todo = [n for n in reversed(range((size + _PART_BYTES - 1) // _PART_BYTES)) if n not in done]
+    lock = threading.Lock()
+    stop = threading.Event()
+    received = 0
+    last_data = time.monotonic()
+    source = None
+
+    def fetch(client, file, number):
+        nonlocal received, last_data, source
+        start, length = number * _PART_BYTES, _part_size(number, size)
+        have = 0
+        while have < length:
+            try:
+                with lock:
+                    if not source:
+                        source = _file_address(client, url, headers)
+                    current = source
+                wanted = {**current[1], "Range": f"bytes={start + have}-{start + length - 1}"}
+                with client.stream("GET", current[0], headers=wanted) as reply:
+                    if reply.status_code >= 400:
+                        with lock:
+                            if source is current:
+                                source = None  # perhaps too old: ask for a new one
+                        reply.raise_for_status()
+                    if reply.status_code != 206 or not reply.headers.get(
+                            "Content-Range", "").startswith(f"bytes {start + have}-"):
+                        raise ValueError(f"no partial reply (HTTP {reply.status_code})")
+                    file.seek(start + have)
+                    for chunk in reply.iter_raw():
+                        chunk = chunk[:length - have]
+                        file.write(chunk)
+                        have += len(chunk)
+                        with lock:
+                            received += len(chunk)
+                            last_data = time.monotonic()
+                        if stop.is_set():
+                            return
+            except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                # Nothing at all arrived: huggingface_hub may still find a way.
+                if not received or time.monotonic() - last_data > _DOWNLOAD_PATIENCE:
+                    raise _ConnectionLost(f"the connection was lost: {exc or type(exc).__name__}") from exc
+                if stop.wait(5):
+                    return
+        file.flush()
+        with lock:
+            before = len(done) * 10 * _PART_BYTES // size
+            done.add(number)
+            with open(partial + ".json.tmp", "w", encoding="utf-8") as f:
+                json.dump({"part_bytes": _PART_BYTES, "parts": sorted(done)}, f)
+            os.replace(partial + ".json.tmp", partial + ".json")
+            if len(done) * 10 * _PART_BYTES // size > before:
+                print(f"   {_gb(min(size, len(done) * _PART_BYTES))} of {_gb(size)} downloaded.", flush=True)
+
+    def work():
+        try:
+            with open(partial, "r+b") as file:
+                while not stop.is_set():
+                    with lock:
+                        if not todo:
+                            return
+                        number = todo.pop()
+                    fetch(client, file, number)
+        except BaseException:
+            stop.set()
+            raise
+
+    with httpx.Client(timeout=30) as client, \
+            ThreadPoolExecutor(_DOWNLOAD_THREADS) as pool:
+        workers = [pool.submit(work) for _ in range(_DOWNLOAD_THREADS)]
+    for worker in workers:
+        try:
+            worker.result()
+        except _ConnectionLost as exc:
+            if received:
+                raise
+            raise ValueError("nothing could be downloaded") from exc
+
+    digest = hashlib.sha256()
+    with open(partial, "rb") as f:
+        while chunk := f.read(1024 * 1024):
+            digest.update(chunk)
+    os.remove(partial + ".json")
+    if digest.hexdigest() != sha256:  # such as after a power cut
+        os.remove(partial)
+        raise ValueError("the downloaded file is damaged")
+    os.replace(partial, path)
+
+
+def _large_files(repo, patterns):
+    """[(url, blob path, bytes, sha256, name)] of the model's files that take long."""
+    import fnmatch
+    from huggingface_hub import constants, hf_hub_url
+
+    info = _model_info(repo)
+    blobs = os.path.join(constants.HF_HUB_CACHE, "models--" + repo.replace("/", "--"), "blobs")
+    return [(hf_hub_url(repo, f.rfilename, revision=info.sha), os.path.join(blobs, f.lfs.sha256), f.size, f.lfs.sha256, f.rfilename)
+            for f in info.siblings or []
+            if f.lfs and f.size and f.size > _PART_BYTES
+            and (not patterns or any(fnmatch.fnmatch(f.rfilename, p) for p in patterns))]
+
+
+def _put_in_model_folder(blob, target):
+    """List a downloaded file in the model's folder like huggingface_hub does:
+    as a link, or by moving it where links are not allowed (most Windows
+    computers), because a copy would take the space twice."""
+    from huggingface_hub import constants
+
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    if not getattr(constants, "HF_HUB_DISABLE_SYMLINKS", False):
+        try:
+            if os.path.lexists(target):
+                os.remove(target)
+            os.symlink(os.path.relpath(blob, os.path.dirname(target)), target)
+            return
+        except OSError:
+            pass
+    os.replace(blob, target)
+
+
+def _download_large_files(repo, large):
+    """Put the big files where huggingface_hub keeps them and looks for them."""
+    from huggingface_hub import constants
+    from huggingface_hub.utils import WeakFileLock, build_hf_headers
+
+    locks = os.path.join(constants.HF_HUB_CACHE, ".locks", "models--" + repo.replace("/", "--"))
+    os.makedirs(locks, exist_ok=True)
+    revision = _model_info(repo).sha
+    for url, path, size, sha256, name in large:
+        target = os.path.join(os.path.dirname(os.path.dirname(path)), "snapshots", revision, *name.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        # The lock huggingface_hub takes: two jobs never write the same file.
+        with WeakFileLock(os.path.join(locks, f"{sha256}.lock")):
+            if os.path.isfile(target) and os.path.getsize(target) == size:
+                continue
+            if not os.path.exists(path):
+                _download_in_parts(url, build_hf_headers(), path, size, sha256)
+            _put_in_model_folder(path, target)
 
 
 def ensure_model_downloaded(selected, model_size="base"):
@@ -1054,7 +1263,7 @@ def ensure_model_downloaded(selected, model_size="base"):
         from huggingface_hub import constants, snapshot_download
     except ImportError:
         return  # the engine's own loader will report what's missing
-    _remove_abandoned_downloads(constants.HF_HUB_CACHE)
+    _remove_abandoned_downloads(constants.HF_HUB_CACHE, repo)
     try:
         folder = snapshot_download(repo, allow_patterns=patterns, local_files_only=True)
     except Exception:
@@ -1079,6 +1288,16 @@ def ensure_model_downloaded(selected, model_size="base"):
         need = sum(missing.values()) or None
 
     cache = constants.HF_HUB_CACHE
+    large = []
+    if files:
+        try:
+            large = _large_files(repo, patterns)
+        except Exception:
+            pass  # huggingface_hub downloads them then
+    saved = sum(_part_size(n, size) for _, path, size, _, _ in large for n in _saved_parts(path, size))
+    if need and saved:
+        need = max(1, need - saved)
+        print(f"⏩ Going on with the earlier download: {_gb(saved)} is already here.", flush=True)
     print("📍 OPENSHORTS_MODEL_DOWNLOAD:start", flush=True)
     free = _free_space(cache)
     if need and free < need + _DISK_HEADROOM:
@@ -1086,9 +1305,21 @@ def ensure_model_downloaded(selected, model_size="base"):
     print(f"⬇️  Downloading {name}" + (f" ({_gb(need)})" if need else "")
           + " — first use only, it stays on this computer.", flush=True)
     try:
-        folder = snapshot_download(repo, allow_patterns=patterns)
+        if large:
+            # Small files first: that asks Hugging Face for the file list, which
+            # it can refuse. Better now than when everything else is here.
+            folder = snapshot_download(repo, allow_patterns=patterns, ignore_patterns=[f[4] for f in large])
+            try:
+                _download_large_files(repo, large)
+            except Exception as exc:
+                if isinstance(exc, _ConnectionLost) or getattr(exc, "errno", None) == errno.ENOSPC:
+                    raise
+                print(f"   Downloading in the usual way instead ({exc}).", flush=True)
+        if not large or _missing_files(folder, files):
+            folder = snapshot_download(repo, allow_patterns=patterns)
         if files and not _missing_files(folder, files):
             _save_verified(folder, files)
+        _remove_abandoned_downloads(cache)
     except OSError as exc:
         if exc.errno == errno.ENOSPC:
             raise _disk_full(name, need or 0, _free_space(cache), cache) from exc
