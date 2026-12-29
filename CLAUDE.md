@@ -69,7 +69,7 @@ scripts/check.sh python lint   # only the checks whose name contains one of thes
 1. **Ingest** - YouTube download (yt-dlp) or local upload
 2. **Transcription** - word-level timestamps from local Whisper (faster-whisper / MLX), local Cohere Transcribe 2 (MLX on Apple Silicon, transformers elsewhere, CrispASR on Intel Macs), or Soniox (API key)
 3. **Scene Detection** - PySceneDetect for segment boundaries
-4. **AI Analysis** - Gemini identifies 3-15 viral moments (15-60 sec each)
+4. **AI Analysis** - Gemini identifies viral moments (15-60 sec each): 3-15 for a video up to 20 minutes, about one per 2 minutes for a longer one, which is searched in parts
 5. **FFmpeg Extraction** - Precise clip cutting
 6. **AI Cropping** - Vertical reframing with subject tracking
 7. **Social Distribution** - Zernio API (publish, schedule, calendar, analytics)

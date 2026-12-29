@@ -24,6 +24,10 @@ How things work today is in the code.
 
 ## Finding clips
 
+- **Long videos are searched in parts of up to 20 minutes.** Asked for "3-15 clips" of a
+  whole 94-minute episode, the model named 8; OpusClip made 44. Each part is asked for about
+  one clip per 2 minutes, and the results are ranked together. When the user typed what to
+  look for, the model sees the whole video at once, because such a request can be about all of it.
 - **No whole-video analysis.** Sending video to Gemini was estimated at over $5 for a
   one-hour podcast. Audio is about $0.05 an hour and is the way to add tone awareness.
 - **Emotion scoring was never built.** The plan was to run `emotion2vec+ large` locally on
