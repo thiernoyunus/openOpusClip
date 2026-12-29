@@ -1,4 +1,4 @@
-# Temporary: 10WH small-updates, Gatekeeper answer before and after. Never merge.
+# Temporary: 10WH speech on older macOS. Never merge.
 name: CI quick
 on:
   push:
@@ -6,26 +6,32 @@ on:
 permissions:
   contents: read
 jobs:
-  quick:
-    runs-on: macos-15-intel
-    timeout-minutes: 45
+  speech:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-        with: { ref: claude/project-thread-ev3w7q-small-updates }
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
-      - name: The real 1.0.28 app
-        env: { GH_TOKEN: '${{ github.token }}' }
-        run: |
-          gh release download v1.0.28 --pattern '*arm64.zip'
-          ask() { echo "== $1"; codesign --verify --deep --strict --verbose=2 app/openOpusClip.app 2>&1 | tail -3; spctl -a -t exec -vvv app/openOpusClip.app 2>&1 | tail -4; }
-          mkdir app; ditto -x -k openOpusClip-1.0.28-arm64.zip app
-          ask "as published, untouched"; ask "as published, asked again"
-          node -e "require('./electron/scripts/stable-python-dates')('app/openOpusClip.app')"
-          ask "with the new dates"; ask "with the new dates, asked again"
-          rm -rf app; mkdir app; ditto -x -k openOpusClip-1.0.28-arm64.zip app
-          find app -type f -print0 | xargs -0 touch
-          ask "only freshly dated, no new script"
-          rm -rf app; mkdir app; ditto -x -k openOpusClip-1.0.28-arm64.zip app
-          node -e "require('./electron/scripts/stable-python-dates')('app/openOpusClip.app')"
-          ask "with the new dates, never asked before"
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - run: |
+          sw_vers; uname -m
+          say -o a.aiff "The quick brown fox jumps over the lazy dog. This is a test of the speech engine." || true
+          ffmpeg -version >/dev/null 2>&1 || brew install ffmpeg
+          ffmpeg -loglevel error -y -i a.aiff -ar 16000 a.wav
+          one() { # name version platform
+            python -m venv $1; $1/bin/pip -q install mlx-whisper==0.4.3 mlx-audio==0.6.13 numpy==1.26.4 "mlx==$2"
+            mkdir w$1; pip download -q --no-deps --only-binary=:all: --python-version 3.11 --platform macosx_$3_0_arm64 -d w$1 mlx==$2 mlx-metal==$2
+            SP=$($1/bin/python -c 'import site;print(site.getsitepackages()[0])'); rm -rf $SP/mlx $SP/mlx-*.dist-info $SP/mlx_metal*
+            for w in w$1/*.whl; do unzip -qo $w -d $SP; done
+            echo "== $1: mlx $2 built for macOS $3"
+            $1/bin/python -c "
+          import mlx_whisper,time
+          for i in range(2):
+              t=time.time(); r=mlx_whisper.transcribe('a.wav',path_or_hf_repo='mlx-community/whisper-base-mlx',word_timestamps=True); print(round(time.time()-t,2),'s',r['text'])
+          "; echo "exit $?"; }
+          set +e
+          one published 0.33.0 27
+          one fixed 0.32.5 14
