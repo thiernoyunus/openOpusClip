@@ -26,7 +26,6 @@ import threading
 import time
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 
-import httpx
 
 import llm
 from ffmpeg_utils import ffprobe_json, media_duration
@@ -269,19 +268,10 @@ class Stopped(Exception):
     """translate_events was told to stop (its `stop` event was set)."""
 
 
-def _is_temporary(error):
-    """Provider errors worth waiting out: the shared rules, plus server errors
-    and dropped connections."""
-    return (llm.is_retryable_provider_error(error)
-            or isinstance(error, httpx.TransportError)
-            or re.match(r"5\d\d\b", str(error)) is not None)
-
-
 def parallel_calls(client):
     """Requests to send at once: one for a model running on this computer (it
     answers one at a time, and queued requests could time out), else several."""
-    url = getattr(getattr(client, "settings", None), "base_url", None) or ""
-    return 1 if re.search(r"//(localhost|127\.|0\.0\.0\.0|\[::1\]|host\.docker\.internal)", url) else PARALLEL_CALLS
+    return 1 if llm.is_local(getattr(client, "settings", None)) else PARALLEL_CALLS
 
 
 def translate_events(events, client, model, source="the spoken language", target="English",
@@ -340,7 +330,7 @@ def translate_events(events, client, model, source="the spoken language", target
                 last = e
             except Exception as e:  # provider error: wait it out, or give up
                 wait = llm.get_gemini_retry_delay(e, min(60, 5 * 2 ** (attempt - 1)))
-                if attempt == retries or not _is_temporary(e) or waited + wait > max_wait:
+                if attempt == retries or not llm.is_temporary_error(e) or waited + wait > max_wait:
                     raise
                 log(f"   ⏳ Translation batch {b // batch + 1} attempt {attempt} failed: {e}. Trying again in {wait}s...")
                 stop.wait(wait) if stop else time.sleep(wait)
@@ -368,7 +358,7 @@ def translate_events(events, client, model, source="the spoken language", target
                 job.result()
         except Exception as e:
             pool.shutdown(cancel_futures=True)
-            if not _is_temporary(e):
+            if not llm.is_temporary_error(e):
                 raise
             # Too much at once for this provider: finish one request at a time.
             log("   ⏳ The AI provider is busy, sending one request at a time...")
