@@ -336,8 +336,19 @@ def test_rate_limit_waits_as_told_then_asks_only_for_missing_lines(monkeypatch):
     assert calls == [[0, 1], [1], [1]] and sleeps == [21]
 
 
+def test_a_busy_model_is_waited_for_until_the_time_is_up(monkeypatch):
+    busy = RuntimeError("503 overloaded")
+    client, calls, sleeps = _scripted(monkeypatch, *[busy] * 5, 9)
+    ev = _translate(client, _events())
+    assert ev[0]["text"] and sleeps == [5, 10, 20, 40, 60]
+    client, calls, sleeps = _scripted(monkeypatch, *[busy] * 9)
+    with pytest.raises(RuntimeError) as caught:
+        _translate(client, _events())
+    assert caught.value is busy and sum(sleeps) == 195
+
+
 @pytest.mark.parametrize("error", [
-    RuntimeError("503 overloaded"), RuntimeError("502 ChatGPT stopped early"),
+    RuntimeError("502 ChatGPT stopped early"),
     httpx.ReadTimeout("The read operation timed out"),
 ])
 def test_temporary_errors_back_off_and_do_not_wait_after_the_last_try(monkeypatch, error):

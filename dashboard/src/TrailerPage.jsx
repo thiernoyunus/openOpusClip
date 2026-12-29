@@ -184,12 +184,14 @@ export default function TrailerPage({ onGoToSettings }) {
         titleOf={(p) => (p.title || 'Trailer').replace(/^Trailer · /, '')}
         detailOf={durationText}
         onOpen={(p) => openTrailer(p.id)}
+        onReopen={(p) => job.reopen(p.id)}
       />
 
       {job.showModal && (
         <ProcessingModal
           {...job.modal}
-          canRetryYouTube={video.mode === 'url'}
+          onOpenSettings={onGoToSettings}
+          canRetryYouTube={!!job.modal.retryFrom || video.mode === 'url'}
           onYouTubeSignIn={() => job.signInToYouTube(submit)}
           onViewClips={() => job.jobId && openTrailer(job.jobId)}
         />

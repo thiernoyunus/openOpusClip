@@ -34,6 +34,7 @@ from pydantic import BaseModel
 from ffmpeg_utils import RUN_LOCK_FILE, ffprobe_json, lock_folder, media_duration, sound_peaks
 import transcription
 from transcription import WHISPER_ALIASES, WHISPER_MODELS
+import failures
 import llm
 import translate as translate_mod
 import chatgpt_auth
@@ -97,6 +98,10 @@ PIPELINE_FAILURE_CODES = frozenset({
     "provider_missing_credentials", "provider_request_error",
     "provider_invalid_json", "provider_invalid_response",
     "provider_rate_limited", "provider_timeout", "provider_error",
+    "provider_busy", "provider_offline", "provider_bad_key", "provider_no_credits",
+    "provider_usage_limit", "provider_model_missing", "provider_too_long",
+    "download_offline", "download_blocked", "video_unavailable",
+    "no_speech", "soniox_bad_key", "soniox_no_credits", "transcription_offline", "app_closed",
     "clip_processing_error",
     "source_unreadable", "reframe_error", "ffmpeg_cut_error",
     "ffmpeg_reframe_error", "ffmpeg_concat_error", "ffmpeg_merge_error",
@@ -340,7 +345,7 @@ def _stopped_snapshot(job_id: str, output_dir: str, snap: dict):
             and not os.path.exists(os.path.join(output_dir, RESUME_FILE)):
         return {**snap, "status": "completed", "retry_spec": None}
     _keep_source_for_retry(job_id, snap)
-    return {**snap, "status": "failed", "failure_code": "process_exit",
+    return {**snap, "status": "failed", "failure_code": "app_closed",
             "logs": ["The app was closed while this project was being made."]}
 
 
@@ -1102,6 +1107,8 @@ def _retry_point(job_id: str, job: dict):
         if "trailer" not in options and "translate" not in options \
                 and glob.glob(os.path.join(glob.escape(output_dir), "*_metadata.json")):
             return "clips"
+        if _retry_has_saved_data(output_dir, job):
+            return None  # retry_job refuses this, so don't offer it
         return "analyze" if _resume_transcript(output_dir, resume) else "transcribe"
     if (spec.get("input_args") or [None])[0] == "-u":
         return "download"
@@ -1534,6 +1541,7 @@ async def get_status(job_id: str):
         "failure_provider": job.get("failure_provider"),
         "failure_model": job.get("failure_model"),
         "failure_exit_code": job.get("failure_exit_code"),
+        "failure": failures.explain_job(job) if job['status'] == 'failed' else None,
         "retry_from": _retry_point(job_id, job) if job['status'] == 'failed' else None,
     }
 
@@ -1853,7 +1861,8 @@ def _more_clips_progress(job_id: str, scratch_dir: str):
     return lines, sorted(sizes)
 
 
-def _more_clips_summary(added: int, planned: int, code: Optional[str], stalled: bool) -> str:
+def _more_clips_summary(added: int, planned: int, code: Optional[str], stalled: bool,
+                        provider: Optional[str] = None) -> str:
     """The last log line of a run, also shown above the clips (App.jsx)."""
     if added and added == planned:
         return f"Added {added} new clip(s)."
@@ -1863,10 +1872,9 @@ def _more_clips_summary(added: int, planned: int, code: Optional[str], stalled: 
         why = " because the disk is full"
     elif code == "provider_invalid_response":
         why = " because the AI found no usable new moments"
-    elif (code or "").startswith("provider_"):
-        why = " because the AI request failed"
     else:
-        why = ""
+        cause = failures.reason(code, provider)
+        why = f". {cause}" if cause else ""
     if added:
         return f"Added {added} new clip(s). {planned - added} more could not be finished{why}."
     return f"No new clips were added{why}. Your existing clips are unchanged."
@@ -1972,7 +1980,7 @@ def _more_clips_worker(job_id: str, ai: "llm.LLMSettings"):
             return
 
         added, planned = _merge_more_clips(job_id, output_dir, meta_path, scratch_dir)
-        _log(_more_clips_summary(added, planned, job.get("failure_code"), stalled))
+        _log(_more_clips_summary(added, planned, job.get("failure_code"), stalled, job.get("failure_provider")))
     except Exception as e:
         full = isinstance(e, OSError) and e.errno == errno.ENOSPC
         _log(f"⚠️ {e}")
@@ -2965,7 +2973,7 @@ async def retranslate_cue(job_id: str, request: Request):
     try:
         text = await asyncio.to_thread(work)
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"{ai.label} could not translate this line: {str(e)[:200]}")
+        raise HTTPException(status_code=502, detail=failures.explain_ai_error(e, ai))
     return {"text": translate_mod.wrap(text)}
 
 
@@ -3133,7 +3141,7 @@ async def enhance_captions(
         return await asyncio.to_thread(lambda: VideoEditor(ai=ai).get_caption_enhancements(req.words))
     except Exception as e:
         print(f"❌ Caption Enhancement Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=failures.explain_ai_error(e, ai))
 
 
 class BrollWord(BaseModel):
@@ -3161,7 +3169,7 @@ async def suggest_broll(
         return {"suggestions": await asyncio.to_thread(lambda: VideoEditor(ai=ai).get_broll_suggestions(words))}
     except Exception as e:
         print(f"❌ B-roll Suggestion Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=failures.explain_ai_error(e, ai))
 
 # --- Clip framing (non-destructive editor, schema: remotion/src/lib/types.ts) ---
 

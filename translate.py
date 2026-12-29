@@ -309,8 +309,9 @@ def translate_events(events, client, model, source="the spoken language", target
         } for i, e in enumerate(chunk)]
         got = {}
         last = None
-        waited = 0
-        for attempt in range(1, retries + 1):
+        waited = attempt = busy = 0
+        while attempt < retries:
+            attempt += 1
             if stop and stop.is_set():
                 raise Stopped("Translation stopped")
             # Each try asks only for the events still missing, so a reply that
@@ -332,16 +333,21 @@ def translate_events(events, client, model, source="the spoken language", target
             except ValueError as e:  # bad JSON: ask again at once
                 last = e
             except Exception as e:  # provider error: wait it out, or give up
-                wait = llm.get_gemini_retry_delay(e, min(60, 5 * 2 ** (attempt - 1)))
+                if llm.classify_provider_error(e) == "provider_busy":
+                    busy += 1  # not a used-up try: a busy spell gets all of max_wait
+                    attempt -= 1
+                wait = llm.get_gemini_retry_delay(e, min(60, 5 * 2 ** max(0, attempt + busy - 1)))
                 if attempt == retries or not llm.is_temporary_error(e) or waited + wait > max_wait:
                     raise
-                log(f"   ⏳ Translation batch {b // batch + 1} attempt {attempt} failed: {e}. Trying again in {wait}s...")
+                log(f"   ⏳ Translation batch {b // batch + 1} attempt {attempt + busy} failed: {e}. Trying again in {wait}s...")
                 stop.wait(wait) if stop else time.sleep(wait)
                 waited += wait
                 continue
             log(f"   ⚠️ Translation batch {b // batch + 1} attempt {attempt} failed: {last}")
         else:
-            raise RuntimeError(f"Translation incomplete after {retries} tries: {last}")
+            error = RuntimeError(f"Translation incomplete after {retries} tries: {last}")
+            error.failure_code = "provider_invalid_response"
+            raise error
         for i, e in enumerate(chunk):
             e["text"] = got.get(b + i, "")
         with lock:

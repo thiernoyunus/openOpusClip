@@ -3,10 +3,17 @@ import { getApiUrl } from '../config';
 import {
   addProject, fillProjectDetails, getProjects, phaseFromLogs, progressFromLogs, thumbFromPayload, updateProject,
 } from './projectHistory';
-import { startFailureLogs } from './startProcessing';
+import { aiHeaders } from './aiSettings';
+import { readErrorMessage } from './readErrorMessage';
+import { readSecret } from './secretBox';
+import { startFailure } from './startProcessing';
 import { submitJob } from './submitJob';
 
 const MAX_POLL_FAILURES = 5;
+const NOT_FOUND = {
+  title: 'This project could not be found',
+  text: 'Its folder may have been moved or deleted. Close the app and open it again. If it is still missing, start again with the original video.',
+};
 
 // null when the server no longer knows the job; throws while it can't be reached.
 async function fetchStatus(id) {
@@ -21,7 +28,7 @@ function cardPatch(data) {
   if (data.status === 'completed') {
     return { status: 'completed', clipCount: data.result?.clips?.length || 0, duration_seconds: data.duration_seconds ?? null };
   }
-  if (data.status === 'failed') return { status: 'error' };
+  if (data.status === 'failed') return { status: 'error', failureTitle: data.failure?.title };
   return {
     progress: progressFromLogs(data.logs, data.status),
     phase: data.logs?.length ? phaseFromLogs(data.logs) : undefined,
@@ -39,6 +46,10 @@ export function useToolJob(isMine, onCompleted) {
   const [showModal, setShowModal] = useState(false);
   const [projects, setAll] = useState(() => getProjects().filter(isMine));
   const setProjects = useCallback((list) => setAll(list.filter(isMine)), [isMine]);
+  const [failure, setFailure] = useState(null);
+  const [retryFrom, setRetryFrom] = useState(null);
+  const [retryBusy, setRetryBusy] = useState(false);
+  const [retryError, setRetryError] = useState(null);
   const [youtubeAuthRequired, setYoutubeAuthRequired] = useState(false);
   const [youtubeAuthBusy, setYoutubeAuthBusy] = useState(false);
   const [youtubeAuthError, setYoutubeAuthError] = useState(null);
@@ -75,13 +86,14 @@ export function useToolJob(isMine, onCompleted) {
       if (data) setProjects(updateProject(jobId, cardPatch(data)));
       else showExpired([jobId]);
       setYoutubeAuthRequired(data?.failure_category === 'youtube_auth_required');
+      setFailure(completed ? null : data ? data.failure : NOT_FOUND);
+      setRetryFrom(completed ? null : data?.retry_from || null);
       setStatus(completed ? 'complete' : 'error');
       if (completed) {
         onCompleted?.(jobId, data);
         return;
       }
-      const reason = data ? data.error || data.logs?.at(-1) || 'Process failed' : 'Job expired or server restarted';
-      setLogs((prev) => [...prev, `Error: ${reason}`]);
+      if (!data) setLogs((prev) => [...prev, 'The server does not know this project.']);
     };
     poll();
     const interval = setInterval(poll, 2000);
@@ -110,6 +122,36 @@ export function useToolJob(isMine, onCompleted) {
     return () => { cancelled = true; clearInterval(interval); };
   }, [resumeIds, showExpired]);
 
+  const clearFailure = () => {
+    setFailure(null);
+    setRetryFrom(null);
+    setRetryError(null);
+    setYoutubeAuthRequired(false);
+  };
+
+  // Rerun the failed job in front from where it stopped, with the AI model and
+  // keys chosen now.
+  const retry = async () => {
+    setRetryBusy(true);
+    setRetryError(null);
+    try {
+      const headers = aiHeaders();
+      const sonioxKey = readSecret('soniox_key_v1');
+      if (sonioxKey) headers['X-Soniox-Key'] = sonioxKey;
+      const res = await fetch(getApiUrl(`/api/jobs/${jobId}/retry`), { method: 'POST', headers });
+      if (!res.ok) throw new Error(await readErrorMessage(res, 'Could not start again. Please try once more.'));
+      clearFailure();
+      setProjects(updateProject(jobId, { status: 'processing', failureTitle: undefined }));
+      setLogs(['Trying again…']);
+      pollFailures.current = 0;
+      setStatus('processing');
+    } catch (e) {
+      setRetryError(e instanceof TypeError ? 'The app is not answering. Close it, open it again and try once more.' : e.message);
+    } finally {
+      setRetryBusy(false);
+    }
+  };
+
   // `source` and `fields` as in submitJob; `card` holds extra fields for the
   // project's card.
   const start = async (source, fields, { sonioxKey, kind, titlePrefix = '', card = {} }) => {
@@ -118,7 +160,7 @@ export function useToolJob(isMine, onCompleted) {
     setJobId(null);
     pollFailures.current = 0;
     setStatus('processing');
-    setYoutubeAuthRequired(false);
+    clearFailure();
     setYoutubeAuthError(null);
     setLogs([source.type === 'file' ? 'Preparing upload…' : 'Starting video…']);
     setShowModal(true);
@@ -140,7 +182,8 @@ export function useToolJob(isMine, onCompleted) {
       setLogs([`Queued ${name}…`]);
     } catch (e) {
       setStatus('error');
-      setLogs(startFailureLogs(e));
+      setFailure(startFailure(e));
+      setLogs([`Error starting job: ${e.message}`]);
     } finally {
       setSubmitting(false);
     }
@@ -150,6 +193,7 @@ export function useToolJob(isMine, onCompleted) {
   // the reason it failed, from the server.
   const reopen = (id) => {
     setJobId(id);
+    clearFailure();
     setLogs([]);
     pollFailures.current = 0;
     setStatus('processing');
@@ -164,7 +208,8 @@ export function useToolJob(isMine, onCompleted) {
     setShowModal(false);
   };
 
-  const signInToYouTube = async (retry) => {
+  // `restart` sends the form again, for a job the server cannot retry.
+  const signInToYouTube = async (restart) => {
     if (!window.openOpusYouTube?.signIn) {
       setYoutubeAuthError('YouTube sign-in is available in the desktop app.');
       return;
@@ -175,7 +220,7 @@ export function useToolJob(isMine, onCompleted) {
       const result = await window.openOpusYouTube.signIn();
       if (!result?.signedIn) throw new Error('No signed-in YouTube session was saved. Sign in, close the window, and try again.');
       setYoutubeAuthRequired(false);
-      await retry();
+      await (retryFrom ? retry() : restart());
     } catch (e) {
       setYoutubeAuthError(e.message || 'YouTube sign-in did not finish.');
     } finally {
@@ -191,6 +236,11 @@ export function useToolJob(isMine, onCompleted) {
       onClose: () => setShowModal(false),
       logs,
       status,
+      failure,
+      retryFrom,
+      retryBusy,
+      retryError,
+      onRetry: retry,
       youtubeAuthRequired,
       youtubeAuthBusy: youtubeAuthBusy || submitting,
       youtubeAuthError,
