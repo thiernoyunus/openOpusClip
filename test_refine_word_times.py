@@ -141,3 +141,26 @@ def test_other_languages_get_the_usual_pass(video):
     german = {**_raw(), "language": "de"}
     tr._finish_word_times(video, german, False)
     assert "rough_times" not in german
+
+
+def test_more_clips_bring_their_exact_times_along(tmp_path):
+    """app.py joins the new clips and the word times around them to the project."""
+    import app
+
+    project, scratch = tmp_path / "job", tmp_path / "job" / "more_12345678"
+    scratch.mkdir(parents=True)
+    words = [{"word": "a", "start": float(i), "end": i + 0.9} for i in range(100)]
+    saved = {"segments": [{"words": words}], "rough_times": "x"}
+    refined = copy.deepcopy(saved)
+    refined["segments"][0]["words"][50].update(start=50.1, end=50.8)
+    old, new = {"start": 1.0, "end": 9.0}, {"start": 48.0, "end": 60.0}
+    meta = project / "v_metadata.json"
+    meta.write_text(json.dumps({"shorts": [old], "transcript": saved}))
+    (scratch / "v_metadata.json").write_text(json.dumps({"shorts": [new], "transcript": refined}))
+    for suffix in (".mp4", "_source.mp4"):
+        (scratch / f"v_clip_1{suffix}").write_bytes(b"x")
+    (scratch / "v_clip_1.framing.json").write_text("{}")
+    app._merge_more_clips("job", str(project), str(meta), str(scratch))
+    data = json.loads(meta.read_text())
+    assert data["shorts"] == [old, new]
+    assert _times(data["transcript"])[49:52] == [(49.0, 49.9), (50.1, 50.8), (51.0, 51.9)]

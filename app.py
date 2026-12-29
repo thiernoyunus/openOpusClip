@@ -31,6 +31,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from ffmpeg_utils import RUN_LOCK_FILE, ffprobe_json, lock_folder, media_duration, sound_peaks
+import transcription
 from transcription import WHISPER_ALIASES, WHISPER_MODELS
 import llm
 import translate as translate_mod
@@ -2429,14 +2430,11 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
         # so a translation problem fails before the clip's source is changed.
         cues = None
         refined = (_load_metadata(output_dir)[1] or {}).get("transcript") or {}
-        # Only the clips' own words have exact times so far: work out the added
-        # ones for the captions while the video below is being cut.
-        refining = threading.Thread(target=transcription.refine_word_times, daemon=True,
-                                    args=(original_path, refined, [(start_sec, end_sec)]))
-        refining.start()
+        # Only the clips' own words have exact times so far. Work out the added
+        # ones first: the cut has to follow them, or it can lose half a word.
+        start_sec, end_sec = transcription.refine_ranges(original_path, refined, [(start_sec, end_sec)])[0]
         translation = _clip_translation(output_dir, clip_index)
         if translation and ai is not None:
-            refining.join()
             try:
                 cues = translate_mod.translate_clip(
                     refined, start_sec, end_sec, llm.make_client(ai), ai.model,
@@ -2494,7 +2492,6 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
         # 4. Record the extension + build caption words for the appended range.
         origin, src_fps = _clip_caption_origin(output_dir, clip_index)
         words = []
-        refining.join()
         ext_record = {
             "start_sec": start_sec,
             "end_sec": end_sec,
