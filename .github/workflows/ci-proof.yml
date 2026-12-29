@@ -49,8 +49,8 @@ jobs:
                   ask("second job, about to be killed"); os._exit(9)
           asyncio.run(main())
           P
-          for v in before after; do echo "== $v"; (cd $v && python ../ask.py $([ $v = after ] && echo x)); done
-          sleep 3; [ "$RUNNER_OS" = macOS ] && { pgrep -fl caffeinate || echo "after the app was killed: no caffeinate left"; } || powercfg /requests
+          for v in before after; do echo "== $v"; (cd $v && python ../ask.py $([ $v = after ] && echo x) || echo "  (killed on purpose)"); done
+          sleep 3; [ "$RUNNER_OS" = macOS ] && { pgrep -fl caffeinate || echo "after the app was killed: no caffeinate left"; } || powercfg /requests | head -5
           cd after && python -m pytest -q test_keep_awake.py | tail -3
   sleep:
     runs-on: macos-15-intel
