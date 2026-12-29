@@ -8,6 +8,14 @@ export interface CaptionBlock {
   text: string;
 }
 
+/** A block of consecutive words (at least one). */
+export const toBlock = (words: CaptionWord[]): CaptionBlock => ({
+  words,
+  startMs: words[0].startMs,
+  endMs: words[words.length - 1].endMs,
+  text: words.map((w) => w.text).join(" "),
+});
+
 export interface GroupingOptions {
   /**
    * HARD ceiling on words per block — the user's "Display words" choice. A block
@@ -15,7 +23,7 @@ export interface GroupingOptions {
    * possible), a phrase that fits stays whole.
    */
   maxWords?: number;
-  /** Char ceiling (also hard). */
+  /** Char limit, checked after a word is added: a block can run one word over. */
   maxChars?: number;
   /** Duration ceiling (ms). */
   maxDurationMs?: number;
@@ -103,9 +111,6 @@ export function groupCaptionsIntoBlocks(
   options: GroupingOptions = {}
 ): CaptionBlock[] {
   const opts = { ...DEFAULTS, ...options };
-  // Guard: maxWords <= 0 would make the foreign-phrase chunk size 0 (infinite
-  // loop) and a 0-word ceiling is meaningless. Clamp to at least 1.
-  if (opts.maxWords <= 0) opts.maxWords = 1;
   if (captions.length === 0) return [];
 
   if (captions.some((w) => w.cue !== undefined)) return groupByCue(captions, opts);
@@ -117,13 +122,7 @@ export function groupCaptionsIntoBlocks(
   let current: CaptionWord[] = [];
 
   const emit = (words: CaptionWord[]) => {
-    if (words.length === 0) return;
-    blocks.push({
-      words: [...words],
-      startMs: words[0].startMs,
-      endMs: words[words.length - 1].endMs,
-      text: words.map((w) => w.text).join(" "),
-    });
+    if (words.length > 0) blocks.push(toBlock(words));
   };
   const flush = () => { emit(current); current = []; };
   const charLen = (ws: CaptionWord[]) =>
@@ -222,13 +221,7 @@ function groupByCue(captions: CaptionWord[], opts: Required<GroupingOptions>): C
     const n = Math.max(1, Math.ceil(run.length / opts.maxWords), Math.ceil(chars / opts.maxChars));
     const size = Math.ceil(run.length / Math.min(n, run.length));
     for (let s = 0; s < run.length; s += size) {
-      const words = run.slice(s, s + size);
-      blocks.push({
-        words,
-        startMs: words[0].startMs,
-        endMs: words[words.length - 1].endMs,
-        text: words.map((w) => w.text).join(" "),
-      });
+      blocks.push(toBlock(run.slice(s, s + size)));
     }
   }
   return blocks;

@@ -3,15 +3,14 @@ import { CopyPlus, Scissors } from 'lucide-react';
 // A "+" tile that lives at the end of the clip grid and triggers a
 // "generate more clips" run. Same 9:16 footprint as a ResultCard thumb so it
 // slots cleanly into the same grid.
-export function GhostClipCard({ onClick, disabled = false }) {
+export function GhostClipCard({ onClick }) {
   return (
     <div className="flex flex-col">
       <button
         type="button"
         onClick={onClick}
-        disabled={disabled}
         aria-label="Generate more clips"
-        className="group relative aspect-[9/16] w-full rounded-xl border-2 border-dashed border-edge bg-surface2/30 text-muted flex flex-col items-center justify-center gap-2.5 transition-colors hover:border-viral/60 hover:bg-viral/[0.06] hover:text-viral disabled:opacity-50 disabled:cursor-not-allowed"
+        className="group relative aspect-[9/16] w-full rounded-xl border-2 border-dashed border-edge bg-surface2/30 text-muted flex flex-col items-center justify-center gap-2.5 transition-colors hover:border-viral/60 hover:bg-viral/[0.06] hover:text-viral"
       >
         <span className="flex items-center justify-center w-11 h-11 rounded-full border-2 border-current">
           <CopyPlus size={20} />

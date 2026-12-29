@@ -117,14 +117,6 @@ test('rejects a linked app or linked runtime instead of following it', async (t)
   assert.equal(fs.readFileSync(outsideCache, 'utf8'), 'fixture');
 });
 
-test('leaves other platforms alone and rejects an invalid app name', async (t) => {
-  const f = fixture(t);
+test('leaves other platforms alone', async () => {
   assert.equal(await config.afterPack({ electronPlatformName: 'win32' }), undefined);
-  await assert.rejects(
-    config.afterPack({
-      ...f.context,
-      packager: { appInfo: { productFilename: '../elsewhere' } },
-    }),
-    /Invalid app name/
-  );
 });

@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
 import { EDITOR_FPS } from './EditorCanvas';
 import { buildFillKeyframes } from './useEditorState';
+import usePlayerFrame from './usePlayerFrame';
 import { outputToSource, clipAtOutputFrame } from '@remotion-src/lib/edl';
 import {
     canvasToSource,
@@ -16,17 +16,7 @@ import {
  * tracked fill. Sits absolutely over the Player inside EditorCanvas.
  */
 export default function TrackerOverlay({ playerRef, framing, dispatch }) {
-    const [outFrame, setOutFrame] = useState(0);
-
-    useEffect(() => {
-        const p = playerRef.current;
-        if (!p) return;
-        // The overlay can mount after the user already seeked — sync first
-        setOutFrame(p.getCurrentFrame());
-        const onFrame = (e) => setOutFrame(e.detail.frame);
-        p.addEventListener('frameupdate', onFrame);
-        return () => p.removeEventListener('frameupdate', onFrame);
-    }, [playerRef]);
+    const outFrame = usePlayerFrame(playerRef);
 
     // Resolve the active clip from the OUTPUT playhead (unambiguous under
     // reorder/duplication), then map to a source frame for face sampling.
@@ -69,7 +59,6 @@ export default function TrackerOverlay({ playerRef, framing, dispatch }) {
         <div
             onClick={handleClick}
             className="absolute inset-0 z-10 cursor-crosshair"
-            data-tracker-overlay
         >
             {markers.map((m) => (
                 <div

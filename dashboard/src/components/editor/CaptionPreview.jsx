@@ -5,7 +5,7 @@ import {
     captionWordSpacing,
     wordGrowth,
     useWordPush,
-    captionOutlineStyle,
+    captionBlockStyle,
 } from '@remotion-src/lib/captionTemplates';
 import { getFontStack, captionFontFaces } from '@remotion-src/lib/fonts';
 
@@ -49,7 +49,7 @@ const TAIL_SECONDS = 1.0; // pause on the full line before the loop restarts
 
 let fontsInjected = false;
 function ensureFonts() {
-    if (fontsInjected || typeof document === 'undefined') return;
+    if (fontsInjected) return;
     const el = document.createElement('style');
     el.id = 'caption-preview-fonts';
     el.textContent = captionFontFaces;
@@ -57,7 +57,7 @@ function ensureFonts() {
     fontsInjected = true;
 }
 
-export default function CaptionPreview({ templateId, animate = false, words = SAMPLE_WORDS }) {
+export default function CaptionPreview({ templateId, animate = false }) {
     useEffect(ensureFonts, []);
     const boxRef = useRef(null);
     const capRef = useRef(null);
@@ -78,8 +78,8 @@ export default function CaptionPreview({ templateId, animate = false, words = SA
     // Animation loop: advance a frame counter over the caption's length, on a
     // loop. Only the selected tile animates, so this rAF is cheap.
     useEffect(() => {
-        if (!animate || !template) { setFrame(FROZEN_FRAME); return; }
-        const totalSec = words.length * WORD_SECONDS + TAIL_SECONDS;
+        if (!animate) { setFrame(FROZEN_FRAME); return; }
+        const totalSec = SAMPLE_WORDS.length * WORD_SECONDS + TAIL_SECONDS;
         let raf, start;
         const tick = (t) => {
             if (start == null) start = t;
@@ -89,12 +89,12 @@ export default function CaptionPreview({ templateId, animate = false, words = SA
         };
         raf = requestAnimationFrame(tick);
         return () => cancelAnimationFrame(raf);
-    }, [animate, template, words.length]);
+    }, [animate]);
 
     // Scale the (wrapped) caption to fit its box. scrollWidth/Height ignore CSS
     // transforms, so the natural layout size is stable across animation frames
-    // (templates animate via transforms) — measuring only when the template,
-    // words, or loaded fonts change avoids per-frame layout thrashing.
+    // (templates animate via transforms) — measuring only when the template
+    // or loaded fonts change avoids per-frame layout thrashing.
     useLayoutEffect(() => {
         const box = boxRef.current, cap = capRef.current;
         if (!box || !cap) return;
@@ -103,35 +103,31 @@ export default function CaptionPreview({ templateId, animate = false, words = SA
         if (!bw || !bh || !cw || !ch) return;
         const next = Math.min(bw / cw, bh / ch, 1) * 0.94;
         setFit((prev) => (Math.abs(prev - next) > 0.005 ? next : prev));
-    }, [templateId, words, fontsReady]);
+    }, [templateId, fontsReady]);
 
-    // Hooks must run before the early return below, so work out growth from
-    // whatever template we have (none -> nothing grows).
     const wordStart = (i) => i * WORD_SECONDS * FPS;
     const activeIndex = animate
-        ? words.reduce((acc, _w, i) => (frame >= wordStart(i) ? i : acc), 0)
-        : Math.floor(words.length / 2); // middle word carries the highlight when settled
-    const pushing = !!template && (template.activeScale ?? 1) > 1;
-    const growth = words.map((_w, i) =>
+        ? SAMPLE_WORDS.reduce((acc, _w, i) => (frame >= wordStart(i) ? i : acc), 0)
+        : Math.floor(SAMPLE_WORDS.length / 2); // middle word carries the highlight when settled
+    const pushing = (template.activeScale ?? 1) > 1;
+    const growth = SAMPLE_WORDS.map((_w, i) =>
         pushing
             ? wordGrowth(template, i === activeIndex, false, animate ? frame : FROZEN_FRAME, animate ? wordStart(i) : 0, FPS)
             : 0
     );
-    const wordPush = useWordPush(words.length, growth, template?.growFrom);
-
-    if (!template) return null;
+    const wordPush = useWordPush(SAMPLE_WORDS.length, growth, template.growFrom);
 
     const style = { ...BASE_STYLE, ...template.defaultStyle, template: template.id };
-    const fontStack = getFontStack(style.fontFamily ?? template.font);
+    const fontStack = getFontStack(style.fontFamily);
     const uppercase = style.uppercase ?? template.uppercase ?? false;
-    const containerStyle = { ...captionOutlineStyle(template, style), ...(template.containerStyle?.(style) ?? {}) };
+    const containerStyle = captionBlockStyle(template, style);
 
-    const spacing = captionWordSpacing(template, words, style, uppercase);
+    const spacing = captionWordSpacing(template, SAMPLE_WORDS, style);
 
 
     // Emphasis word = the longest (drives size-contrast templates like Podcast).
     let emphasisIndex = 0, longest = -1;
-    words.forEach((w, i) => { if (w.length > longest) { longest = w.length; emphasisIndex = i; } });
+    SAMPLE_WORDS.forEach((w, i) => { if (w.length > longest) { longest = w.length; emphasisIndex = i; } });
 
     return (
         <div
@@ -164,7 +160,7 @@ export default function CaptionPreview({ templateId, animate = false, words = SA
                     ...containerStyle,
                 }}
             >
-                {words.map((word, i) => {
+                {SAMPLE_WORDS.map((word, i) => {
                     // Same spacing as the export: room for thick outlines at
                     // rest, and neighbours nudged aside while a word is big.
                     const after = spacing.after[i];

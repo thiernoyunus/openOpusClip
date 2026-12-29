@@ -3,7 +3,7 @@
  * Run: `npm run test:phrase` (from dashboard/).
  */
 import assert from 'node:assert';
-import { retextPhrase, setPhraseEmoji, clearEmojis, spanIndices } from './phraseEdit.js';
+import { applyEnhancements, retextPhrase, setPhraseEmoji, clearEmojis, spanIndices } from './phraseEdit.js';
 
 const words = [
     { text: 'AI', startMs: 0, endMs: 200 },
@@ -74,6 +74,18 @@ assert.strictEqual(retextPhrase(words, [0, 1], '   '), words);
     // Retyping a phrase keeps its phrase emoji on every new word.
     const retyped = retextPhrase(out, [0, 1, 2], 'Money is not real at all');
     assert.ok(retyped.slice(0, 6).every((w) => w.emoji === '💰' && w.emojiSpan === span));
+}
+
+// AI picks land on the words they were made for, even when a phrase was retyped
+// (three words into one here) while the AI was working.
+{
+    const now = retextPhrase(words, [0, 1, 2], "Isn't");
+    const out = applyEnhancements(now, { words, emojis: { 3: '🚀', 4: '🌍' }, highlights: [4] });
+    assert.deepStrictEqual(out.map((w) => w.emoji), [undefined, '🔥', '🌍']); // 🔥 was picked by hand
+    assert.deepStrictEqual(out.map((w) => !!w.highlight), [false, false, true]);
+    // A re-run replaces the earlier AI picks.
+    const again = applyEnhancements(out, { words: out, emojis: {}, highlights: [] });
+    assert.deepStrictEqual(again.map((w) => w.emoji), [undefined, '🔥', undefined]);
 }
 
 console.log('phraseEdit self-check passed');

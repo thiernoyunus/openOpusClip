@@ -98,7 +98,9 @@ Write-Host 'REACHED-END'
     Copy-Tree -Source $src -Destination $dst
     Assert 'copies source contents'      (Test-Path (Join-Path $dst 'keep.txt'))
     Assert 'removes stale destination files' (-not (Test-Path (Join-Path $dst 'stale.txt')))
-    Assert 'creates missing parent dirs'  (Test-Path (Split-Path -Parent $dst))
+    $fresh = Join-Path $tmp 'missing\parent\dst'
+    Copy-Tree -Source $src -Destination $fresh
+    Assert 'creates missing parent dirs'  (Test-Path (Join-Path $fresh 'keep.txt'))
 
     Write-Host "`nGet-FolderSizeMB"
     Assert 'empty folder is 0 MB' ((Get-FolderSizeMB (Join-Path $tmp 'nested\empty-does-not-exist')) -eq 0)

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
-import { deleteProject, getProjects } from './projectHistory.js';
+import { deleteProject, fillProjectDetails, getProjects, phaseFromLogs, stagesFromLogs } from './projectHistory.js';
 
 const key = 'openshorts_projects';
 const originalFetch = globalThis.fetch;
@@ -11,10 +11,7 @@ const projects = [
 ];
 
 beforeEach(() => {
-  const values = new Map([
-    [key, JSON.stringify(projects)],
-    ['openshorts_projects_migrated_v1', '1'],
-  ]);
+  const values = new Map([[key, JSON.stringify(projects)]]);
   globalThis.localStorage = {
     getItem: (name) => values.get(name) ?? null,
     setItem: (name, value) => values.set(name, String(value)),
@@ -88,4 +85,28 @@ test('a folder that exists but could not be removed is never treated as missing'
   await assert.rejects(deleteProject((path) => path, 'clip-1', { onMissing: () => { asked = true; return true; } }));
   assert.equal(asked, false);
   assert.deepEqual(getProjects(), projects);
+});
+
+test('a generate-more run is not credited with the first run\'s finished steps', () => {
+  const run = (...names) => names.flatMap((n) => [`OPENSHORTS_STAGE:${n}:start`, `OPENSHORTS_STAGE:${n}:done`]);
+  const logs = [...run('download', 'transcribe', 'analyze', 'extract', 'finalize'), 'Generating more clips...'];
+  assert.ok(stagesFromLogs(logs).every((r) => r.state === 'pending'));
+  assert.equal(phaseFromLogs([...logs, 'OPENSHORTS_STAGE:analyze:start']), 'Finding the best moments');
+});
+
+test('log lines before the first stage marker do not move the checklist', () => {
+  assert.ok(stagesFromLogs(['Queued best clip ever.mp4...']).every((r) => r.state === 'pending'));
+  assert.ok(stagesFromLogs([], 'complete').every((r) => r.state === 'done'));
+});
+
+test('a trailer made from a link gets the video title and stays a trailer', async () => {
+  // The first one is from before `kind` existed: only its prefix marks it.
+  localStorage.setItem(key, JSON.stringify([{ id: 'old', title: 'Trailer · https://youtu.be/abcdefghijk' }, projects[0]]));
+  globalThis.fetch = async () => Response.json({ title: 'Real title' });
+  for (const id of ['old', 'clip-1']) {
+    await new Promise((done) => {
+      fillProjectDetails(id, { type: 'url', payload: 'https://youtu.be/abcdefghijk' }, done);
+    });
+  }
+  assert.deepEqual(getProjects().map((p) => p.title), ['Trailer · Real title', 'Real title']);
 });

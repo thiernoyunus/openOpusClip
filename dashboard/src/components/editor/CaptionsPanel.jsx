@@ -1,20 +1,24 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Type, Bookmark, Check, Sparkles, Pencil, ArrowLeft, Wand2, Eraser, Loader2 } from 'lucide-react';
 import { defaultSubtitleConfig, saveDefaultCaptionStyle } from './useEditorState';
 import { CAPTION_TEMPLATES, resolveTemplateId, getCaptionTemplate } from '@remotion-src/lib/captionTemplates';
-import { SUBTITLE_FONTS } from '@remotion-src/lib/fonts';
+import { SUBTITLE_FONTS, BUNDLED_CAPTION_FONTS } from '@remotion-src/lib/fonts';
 import { getApiUrl } from '../../config';
 import { aiHeaders, hasAiKey } from '../../lib/aiSettings';
 import CaptionPreview from './CaptionPreview';
 import { DEFAULT_EMOJI_SIZE } from '@remotion-src/compositions/Subtitles';
-import { sourceToOutputAll } from '@remotion-src/lib/edl';
-import { EDITOR_FPS } from './EditorCanvas';
+import { readErrorMessage } from '../../lib/readErrorMessage';
 import { normalizeEmoji } from './emojiCatalog';
+import wordInVideo from './wordInVideo';
 
 const POSITIONS = ['top', 'middle', 'bottom'];
 const HIGHLIGHTS = ['#FFDD00', '#3dd68c', '#FF5C5C', '#5CA8FF', '#00E5FF', '#FFD700', '#FFFFFF'];
 const TEXT_PRESETS = ['#FFFFFF', '#000000', '#FFDD00', '#FF4444', '#00FF88', '#00BBFF', '#FF69B4'];
-const FONT_OPTIONS = Object.keys(SUBTITLE_FONTS);
+// Only fonts every renderer has. A saved project may still use a system font, so
+// that one stays selectable for it.
+const FONT_OPTIONS = Object.keys(SUBTITLE_FONTS).filter((f) => BUNDLED_CAPTION_FONTS.includes(f));
+const fontOptions = (current) =>
+    [...FONT_OPTIONS, ...(current && !FONT_OPTIONS.includes(current) ? [current] : [])].map((f) => ({ v: f, l: f }));
 const WEIGHTS = [
     { v: '', l: 'Default' },
     { v: 300, l: 'Light' },
@@ -189,21 +193,7 @@ function ColorField({ label, value, presets, onChange }) {
 /** Yes/No (or custom-labelled) two-state toggle. */
 function Toggle({ value, onChange, yes = 'Yes', no = 'No' }) {
     return (
-        <div className="grid grid-cols-2 gap-1.5">
-            {[[true, yes], [false, no]].map(([v, l]) => (
-                <button
-                    key={l}
-                    onClick={() => onChange(v)}
-                    className={`px-2 py-1.5 rounded-lg border text-[11px] transition-colors ${
-                        value === v
-                            ? 'bg-viral/15 border-viral/50 text-fg'
-                            : 'bg-surface2/50 border-edge text-muted hover:bg-white/5'
-                    }`}
-                >
-                    {l}
-                </button>
-            ))}
-        </div>
+        <Seg options={[{ value: true, label: yes }, { value: false, label: no }]} value={value} onChange={onChange} />
     );
 }
 
@@ -213,7 +203,7 @@ function Seg({ options, value, onChange }) {
         <div className="grid gap-1.5" style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))` }}>
             {options.map((o) => (
                 <button
-                    key={o.value}
+                    key={o.label}
                     onClick={() => onChange(o.value)}
                     className={`px-2 py-1.5 rounded-lg border text-[11px] capitalize transition-colors ${
                         value === o.value
@@ -248,6 +238,40 @@ function RangeRow({ label, value, min, max, step = 1, fmt, onChange }) {
     );
 }
 
+/** Labeled dropdown; onChange gets the chosen value. */
+function SelectRow({ label, options, onChange, ...rest }) {
+    return (
+        <div>
+            <span className="block text-[11px] text-muted mb-1.5">{label}</span>
+            <select
+                {...rest}
+                onChange={(e) => onChange(e.target.value)}
+                className="w-full bg-surface2 border border-edge rounded-lg px-2 py-1.5 text-xs text-fg focus:outline-none focus:border-white/30 [color-scheme:dark]"
+            >
+                {options.map((o) => (
+                    <option key={o.v} value={o.v}>{o.l}</option>
+                ))}
+            </select>
+        </div>
+    );
+}
+
+/** On/off switch. */
+function Switch({ checked, disabled, onChange }) {
+    return (
+        <label className="relative inline-flex items-center cursor-pointer">
+            <input
+                type="checkbox"
+                checked={checked}
+                disabled={disabled}
+                onChange={(e) => onChange(e.target.checked)}
+                className="sr-only peer"
+            />
+            <div className="w-9 h-5 bg-surface2 border border-edge rounded-full peer peer-checked:bg-viral/70 after:content-[''] after:absolute after:top-[3px] after:left-[3px] after:bg-white after:rounded-full after:h-3.5 after:w-3.5 after:transition-all peer-checked:after:translate-x-4" />
+        </label>
+    );
+}
+
 /**
  * Right-rail Captions tab. Grid mode lets you enable/disable captions and pick a
  * template (classic animations or animated effect styles). The pencil on the active
@@ -256,7 +280,7 @@ function RangeRow({ label, value, min, max, step = 1, fmt, onChange }) {
  * Submagic-style. All edits flow through SET_SUBTITLES so the live preview updates
  * instantly and they persist with Save / are baked into the Export.
  */
-function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setCaptionScope, getCurrentClipId }) {
+function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setCaptionScope, getCurrentClipId, playerRef }) {
     const subs = framing.subtitles || null;
     const customPlaced = subs && typeof subs.x === 'number' && typeof subs.y === 'number';
     const [savedDefault, setSavedDefault] = useState(false);
@@ -268,6 +292,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
         dispatch({
             type: 'SET_SUBTITLES',
             subtitles: { ...subs, style: { ...subs.style, ...patch } },
+            coalesce: `style:${Object.keys(patch)}`,
         });
 
     // Choosing a preset clears any free-drag x/y. Scope decides whether it edits
@@ -307,11 +332,22 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
         dispatch({ type: 'APPLY_CAPTION_PLACEMENT_TO_ALL', placement });
     };
 
+    // The clip under the playhead, followed only while "This clip" shows its position.
+    const [playheadClipId, setPlayheadClipId] = useState(null);
+    useEffect(() => {
+        const p = playerRef.current;
+        if (!p || captionScope !== 'clip') return undefined;
+        const sync = () => setPlayheadClipId(getCurrentClipId());
+        sync();
+        p.addEventListener('frameupdate', sync);
+        return () => p.removeEventListener('frameupdate', sync);
+    }, [playerRef, captionScope, getCurrentClipId]);
+
     // Resolve which position preset shows as active. In clip scope, reflect the
     // clip-at-the-playhead's override (x/y → none lit; else its position, falling
     // back to the global effective position when the clip has no override).
     const scopedClip = captionScope === 'clip'
-        ? (() => { const id = getCurrentClipId?.(); return id ? framing.clips.find((c) => c.id === id) : null; })()
+        ? framing.clips.find((c) => c.id === playheadClipId)
         : null;
     const scopedPlacement = scopedClip?.captionPlacement;
     const scopedCustomPlaced = scopedPlacement && typeof scopedPlacement.x === 'number' && typeof scopedPlacement.y === 'number';
@@ -364,14 +400,10 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
         </div>
     );
 
-    const applyTemplate = (tpl) =>
-        dispatch({
-            type: 'SET_SUBTITLES',
-            subtitles: { ...subs, style: { ...subs.style, ...tpl.defaultStyle } },
-        });
+    const applyTemplate = (tpl) => setStyle(tpl.defaultStyle);
 
     // AI pass: ask the backend for contextual emojis + keyword highlights and
-    // merge them into the active subtitle captions by index. If captions aren't
+    // merge them into the active subtitle captions. If captions aren't
     // enabled yet we enable them first (same default config as the toggle/
     // EditorView.handleEditWord path) so the AI result has somewhere to land.
     const enhanceWithAI = async () => {
@@ -379,15 +411,9 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
         // Only words that are still in the video with their caption showing.
         // Sending cut or hidden words let the AI spend its few emojis on words
         // nobody sees, so the pass looked like it did nothing.
-        const fps = framing.source.fps;
-        const origin = framing.captionsOriginFrame ?? 0;
         const spoken = (base.captions || [])
             .map((w, i) => ({ w, i }))
-            .filter(({ w }) => {
-                if (w.captionHidden) return false;
-                const mid = origin + Math.round(((w.startMs + w.endMs) / 2000) * fps);
-                return sourceToOutputAll(framing, mid, EDITOR_FPS).length > 0;
-            });
+            .filter(({ w }) => !w.captionHidden && wordInVideo(framing, w));
         if (spoken.length === 0) {
             setEnhanceError('No caption words to enhance.');
             return;
@@ -408,10 +434,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                 body: JSON.stringify({ words: spoken.map(({ w }) => w.text) }),
             });
             if (!res.ok) {
-                const txt = await res.text();
-                let detail = txt;
-                try { detail = JSON.parse(txt).detail || txt; } catch { /* keep raw */ }
-                throw new Error(detail || `Request failed (${res.status})`);
+                throw new Error(await readErrorMessage(res, `Request failed (${res.status})`));
             }
             const data = await res.json();
             // Map the AI's positions back to caption indices, and keep only real
@@ -430,7 +453,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                 setEnhanceError('The AI found nothing to add. Try again.');
                 return;
             }
-            dispatch({ type: 'APPLY_CAPTION_ENHANCEMENTS', emojis, highlights, fallback: subs ? undefined : base });
+            dispatch({ type: 'APPLY_CAPTION_ENHANCEMENTS', words: base.captions, emojis, highlights, fallback: subs ? undefined : base });
         } catch (e) {
             setEnhanceError(e.message || 'AI enhancement failed. Try again.');
         } finally {
@@ -480,6 +503,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
         const effUppercase = st.uppercase ?? currentTpl.uppercase ?? false;
         const effShadow = st.shadow ?? 'none';
         const bgOn = (st.bgOpacity ?? 0) > 0;
+        const alwaysBoxed = !!currentTpl.containerStyle;
         return (
             <div className="p-3">
                 <div className="flex items-center gap-2 mb-3">
@@ -495,30 +519,8 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                 <div className="space-y-3">
                     {/* Font + weight */}
                     <div className="grid grid-cols-2 gap-2">
-                        <div>
-                            <span className="block text-[11px] text-muted mb-1.5">Font</span>
-                            <select
-                                value={st.fontFamily}
-                                onChange={(e) => setStyle({ fontFamily: e.target.value })}
-                                className="w-full bg-surface2 border border-edge rounded-lg px-2 py-1.5 text-xs text-fg focus:outline-none focus:border-white/30 [color-scheme:dark] disabled:opacity-50"
-                            >
-                                {FONT_OPTIONS.map((f) => (
-                                    <option key={f} value={f}>{f}</option>
-                                ))}
-                            </select>
-                        </div>
-                        <div>
-                            <span className="block text-[11px] text-muted mb-1.5">Weight</span>
-                            <select
-                                value={st.fontWeight ?? ''}
-                                onChange={(e) => setStyle({ fontWeight: e.target.value ? Number(e.target.value) : undefined })}
-                                className="w-full bg-surface2 border border-edge rounded-lg px-2 py-1.5 text-xs text-fg focus:outline-none focus:border-white/30 [color-scheme:dark]"
-                            >
-                                {WEIGHTS.map((w) => (
-                                    <option key={w.l} value={w.v}>{w.l}</option>
-                                ))}
-                            </select>
-                        </div>
+                        <SelectRow label="Font" options={fontOptions(st.fontFamily)} value={st.fontFamily} onChange={(v) => setStyle({ fontFamily: v })} />
+                        <SelectRow label="Weight" options={WEIGHTS} value={st.fontWeight ?? ''} onChange={(v) => setStyle({ fontWeight: v ? Number(v) : undefined })} />
                     </div>
 
                     {/* Uppercase */}
@@ -528,19 +530,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                     </div>
 
                     {/* Size */}
-                    <div>
-                        <span className="block text-[11px] text-muted mb-1.5">
-                            Size <span className="text-zinc-500 tabular-nums">({st.fontSize})</span>
-                        </span>
-                        <input
-                            type="range"
-                            min={32}
-                            max={96}
-                            value={st.fontSize}
-                            onChange={(e) => setStyle({ fontSize: Number(e.target.value) })}
-                            className="w-full accent-white"
-                        />
-                    </div>
+                    <RangeRow label="Size" value={st.fontSize} min={32} max={96} onChange={(v) => setStyle({ fontSize: v })} />
 
                     {/* Colors */}
                     <ColorField label="Text color" value={st.fontColor} presets={TEXT_PRESETS} onChange={(c) => setStyle({ fontColor: c })} />
@@ -558,6 +548,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                     {placementSection}
 
                     {/* Stroke / outline */}
+                    {!currentTpl.fixedOutline && (
                     <div>
                         <span className="block text-[11px] text-muted mb-1.5">
                             Outline <span className="text-zinc-500 tabular-nums">({st.borderWidth ?? 0}px)</span>
@@ -577,6 +568,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                             />
                         </div>
                     </div>
+                    )}
 
                     {/* Drop shadow */}
                     <div>
@@ -593,15 +585,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                     <div>
                         <div className="flex items-center justify-between mb-1.5">
                             <span className="text-[11px] text-muted">Glow</span>
-                            <label className="relative inline-flex items-center cursor-pointer">
-                                <input
-                                    type="checkbox"
-                                    checked={st.glow === true}
-                                    onChange={(e) => setStyle({ glow: e.target.checked })}
-                                    className="sr-only peer"
-                                />
-                                <div className="w-9 h-5 bg-surface2 border border-edge rounded-full peer peer-checked:bg-viral/70 after:content-[''] after:absolute after:top-[3px] after:left-[3px] after:bg-white after:rounded-full after:h-3.5 after:w-3.5 after:transition-all peer-checked:after:translate-x-4" />
-                            </label>
+                            <Switch checked={st.glow === true} onChange={(on) => setStyle({ glow: on })} />
                         </div>
                         {st.glow && (
                             <div className="space-y-3">
@@ -648,32 +632,15 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
 
                     {/* Animation */}
                     <div className="grid grid-cols-2 gap-3">
-                        <div>
-                            <span className="block text-[11px] text-muted mb-1.5">Caption animation</span>
-                            <select
-                                value={st.captionAnimation ?? 'none'}
-                                onChange={(e) => setStyle({ captionAnimation: e.target.value })}
-                                className="w-full bg-surface2 border border-edge rounded-lg px-2 py-1.5 text-xs text-fg focus:outline-none focus:border-white/30 [color-scheme:dark]"
-                            >
-                                {CAPTION_ANIM_OPTIONS.map((o) => (
-                                    <option key={o.v} value={o.v}>{o.l}</option>
-                                ))}
-                            </select>
-                        </div>
-                        <div>
-                            <span className="block text-[11px] text-muted mb-1.5">Word animation</span>
-                            <select
-                                value={currentTpl.ownWordMotion ? 'none' : st.wordAnimation ?? 'none'}
-                                disabled={currentTpl.ownWordMotion === true}
-                                title={currentTpl.ownWordMotion ? 'This style animates its own words' : undefined}
-                                onChange={(e) => setStyle({ wordAnimation: e.target.value })}
-                                className="w-full bg-surface2 border border-edge rounded-lg px-2 py-1.5 text-xs text-fg focus:outline-none focus:border-white/30 [color-scheme:dark]"
-                            >
-                                {WORD_ANIM_OPTIONS.map((o) => (
-                                    <option key={o.v} value={o.v}>{o.l}</option>
-                                ))}
-                            </select>
-                        </div>
+                        <SelectRow label="Caption animation" options={CAPTION_ANIM_OPTIONS} value={st.captionAnimation ?? 'none'} onChange={(v) => setStyle({ captionAnimation: v })} />
+                        <SelectRow
+                            label="Word animation"
+                            options={WORD_ANIM_OPTIONS}
+                            value={currentTpl.ownWordMotion ? 'none' : st.wordAnimation ?? 'none'}
+                            disabled={currentTpl.ownWordMotion === true}
+                            title={currentTpl.ownWordMotion ? 'This style animates its own words' : undefined}
+                            onChange={(v) => setStyle({ wordAnimation: v })}
+                        />
                     </div>
 
                     {/* Emoji overlays */}
@@ -690,18 +657,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                             />
                         </div>
                         <div className="grid grid-cols-2 gap-3">
-                            <div>
-                                <span className="block text-[11px] text-muted mb-1.5">Emoji motion</span>
-                                <select
-                                    value={st.emojiAnimation ?? 'pop-in'}
-                                    onChange={(e) => setStyle({ emojiAnimation: e.target.value })}
-                                    className="w-full bg-surface2 border border-edge rounded-lg px-2 py-1.5 text-xs text-fg focus:outline-none focus:border-white/30 [color-scheme:dark]"
-                                >
-                                    {EMOJI_ANIM_OPTIONS.map((o) => (
-                                        <option key={o.v} value={o.v}>{o.l}</option>
-                                    ))}
-                                </select>
-                            </div>
+                            <SelectRow label="Emoji motion" options={EMOJI_ANIM_OPTIONS} value={st.emojiAnimation ?? 'pop-in'} onChange={(v) => setStyle({ emojiAnimation: v })} />
                             <RangeRow
                                 label="Emoji size"
                                 value={st.emojiSize ?? DEFAULT_EMOJI_SIZE}
@@ -741,35 +697,32 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                         />
                     ))}
 
-                    {/* Background box */}
+                    {/* Background box. Boxed styles always have one, so only its
+                        color can be changed. */}
                     <div>
                         <div className="flex items-center justify-between mb-1.5">
                             <span className="text-[11px] text-muted">Background box</span>
-                            <label className="relative inline-flex items-center cursor-pointer">
-                                <input
-                                    type="checkbox"
-                                    checked={bgOn}
-                                    onChange={(e) => setStyle({ bgOpacity: e.target.checked ? 0.5 : 0 })}
-                                    className="sr-only peer"
-                                />
-                                <div className="w-9 h-5 bg-surface2 border border-edge rounded-full peer peer-checked:bg-viral/70 after:content-[''] after:absolute after:top-[3px] after:left-[3px] after:bg-white after:rounded-full after:h-3.5 after:w-3.5 after:transition-all peer-checked:after:translate-x-4" />
-                            </label>
+                            {!alwaysBoxed && <Switch checked={bgOn} onChange={(on) => setStyle({ bgOpacity: on ? 0.5 : 0 })} />}
                         </div>
-                        {bgOn && (
+                        {(bgOn || alwaysBoxed) && (
                             <div className="flex items-center gap-3">
                                 <label className="relative w-8 h-8 rounded-lg border border-edge cursor-pointer overflow-hidden shrink-0" title="Background color">
                                     <div className="w-full h-full" style={{ backgroundColor: st.bgColor || '#000000' }} />
                                     <input type="color" value={toHex(st.bgColor)} onChange={(e) => setStyle({ bgColor: e.target.value })} className="absolute inset-0 opacity-0 cursor-pointer" />
                                 </label>
-                                <input
-                                    type="range"
-                                    min={10}
-                                    max={100}
-                                    value={Math.round((st.bgOpacity ?? 0) * 100)}
-                                    onChange={(e) => setStyle({ bgOpacity: Number(e.target.value) / 100 })}
-                                    className="flex-1 accent-white"
-                                />
-                                <span className="text-[10px] text-zinc-500 tabular-nums w-8 text-right">{Math.round((st.bgOpacity ?? 0) * 100)}%</span>
+                                {!alwaysBoxed && (
+                                    <>
+                                        <input
+                                            type="range"
+                                            min={10}
+                                            max={100}
+                                            value={Math.round((st.bgOpacity ?? 0) * 100)}
+                                            onChange={(e) => setStyle({ bgOpacity: Number(e.target.value) / 100 })}
+                                            className="flex-1 accent-white"
+                                        />
+                                        <span className="text-[10px] text-zinc-500 tabular-nums w-8 text-right">{Math.round((st.bgOpacity ?? 0) * 100)}%</span>
+                                    </>
+                                )}
                             </div>
                         )}
                     </div>
@@ -785,21 +738,13 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
         <div className="p-3">
             <div className="flex items-center justify-between mb-3">
                 <h3 className="text-[11px] font-semibold text-fg uppercase tracking-wide">Captions</h3>
-                <label className="relative inline-flex items-center cursor-pointer">
-                    <input
-                        type="checkbox"
-                        checked={!!subs}
-                        disabled={captions.length === 0}
-                        onChange={(e) =>
-                            dispatch({
-                                type: 'SET_SUBTITLES',
-                                subtitles: e.target.checked ? defaultSubtitleConfig(captions) : null,
-                            })
-                        }
-                        className="sr-only peer"
-                    />
-                    <div className="w-9 h-5 bg-surface2 border border-edge rounded-full peer peer-checked:bg-viral/70 after:content-[''] after:absolute after:top-[3px] after:left-[3px] after:bg-white after:rounded-full after:h-3.5 after:w-3.5 after:transition-all peer-checked:after:translate-x-4" />
-                </label>
+                <Switch
+                    checked={!!subs}
+                    disabled={captions.length === 0}
+                    onChange={(on) =>
+                        dispatch({ type: 'SET_SUBTITLES', subtitles: on ? defaultSubtitleConfig(captions) : null })
+                    }
+                />
             </div>
 
             {captions.length === 0 ? (
@@ -811,39 +756,22 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                 </p>
             ) : (
                 <div className="space-y-3">
-                    {/* Effect templates */}
-                    <div>
-                        <span className="flex items-center gap-1 text-[11px] text-muted mb-1.5">
-                            <Sparkles size={11} /> Effects
-                        </span>
-                        <div className="grid grid-cols-3 gap-1.5">
-                            {EFFECT_TEMPLATES.map((t) => (
-                                <TemplateButton
-                                    key={t.id}
-                                    tpl={t}
-                                    active={currentId === t.id}
-                                    onClick={() => applyTemplate(t)}
-                                    onCustomize={() => setCustomizing(true)}
-                                />
-                            ))}
+                    {[[<><Sparkles size={11} /> Effects</>, EFFECT_TEMPLATES], ['Classic', CLASSIC_TEMPLATES]].map(([heading, templates], i) => (
+                        <div key={i}>
+                            <span className="flex items-center gap-1 text-[11px] text-muted mb-1.5">{heading}</span>
+                            <div className="grid grid-cols-3 gap-1.5">
+                                {templates.map((t) => (
+                                    <TemplateButton
+                                        key={t.id}
+                                        tpl={t}
+                                        active={currentId === t.id}
+                                        onClick={() => applyTemplate(t)}
+                                        onCustomize={() => setCustomizing(true)}
+                                    />
+                                ))}
+                            </div>
                         </div>
-                    </div>
-
-                    {/* Classic templates */}
-                    <div>
-                        <span className="block text-[11px] text-muted mb-1.5">Classic</span>
-                        <div className="grid grid-cols-3 gap-1.5">
-                            {CLASSIC_TEMPLATES.map((t) => (
-                                <TemplateButton
-                                    key={t.id}
-                                    tpl={t}
-                                    active={currentId === t.id}
-                                    onClick={() => applyTemplate(t)}
-                                    onCustomize={() => setCustomizing(true)}
-                                />
-                            ))}
-                        </div>
-                    </div>
+                    ))}
 
                     {/* Customize entry */}
                     <button
@@ -886,19 +814,7 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
                     {placementSection}
 
                     {/* Quick size */}
-                    <div>
-                        <span className="block text-[11px] text-muted mb-1.5">
-                            Size <span className="text-zinc-500 tabular-nums">({subs.style.fontSize})</span>
-                        </span>
-                        <input
-                            type="range"
-                            min={32}
-                            max={96}
-                            value={subs.style.fontSize}
-                            onChange={(e) => setStyle({ fontSize: Number(e.target.value) })}
-                            className="w-full accent-white"
-                        />
-                    </div>
+                    <RangeRow label="Size" value={subs.style.fontSize} min={32} max={96} onChange={(v) => setStyle({ fontSize: v })} />
                 </div>
             )}
         </div>

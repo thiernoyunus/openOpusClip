@@ -135,3 +135,27 @@ export function retextPhrase(captions, indices, text) {
     });
     return next;
 }
+
+/**
+ * Merge an AI emoji + keyword pass into the captions as they are now. The picks
+ * (`emojis` by index, `highlights` as indices) point into `words`, the list the
+ * AI was sent. The pass takes seconds and retyping a phrase meanwhile can change
+ * the word count, so words are matched by their timing. A re-run replaces the
+ * previous AI picks; emojis chosen by hand stay.
+ */
+export function applyEnhancements(captions, { words, emojis, highlights }) {
+    const timing = (w) => `${w.startMs}-${w.endMs}`;
+    const sentIndex = new Map(words.map((w, i) => [timing(w), i]));
+    const highlighted = new Set(highlights);
+    return captions.map((w) => {
+        const next = { ...(w.emojiAuto ? withoutEmoji(w) : w) };
+        delete next.highlight;
+        const i = sentIndex.get(timing(w));
+        if (emojis[i] && !next.emoji) {
+            next.emoji = emojis[i];
+            next.emojiAuto = true;
+        }
+        if (highlighted.has(i)) next.highlight = true;
+        return next;
+    });
+}

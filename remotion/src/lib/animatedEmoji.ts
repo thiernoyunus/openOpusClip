@@ -6,26 +6,11 @@ import rows from "./animatedEmojiData.ts";
  * snapshot of which ones exist -- regenerate it with
  * `node scripts/fetch-animated-emoji.mjs`.
  */
-export type AnimatedEmoji = {
-  /** Codepoint slug used in the CDN path, e.g. "1f525". */
-  slug: string;
-  /** The plain emoji character, e.g. "🔥". */
-  char: string;
-  /** Space-separated search words, e.g. "fire burn lit". */
-  search: string;
-  /** Google's own grouping, e.g. "Smileys and emotions". */
-  category: string;
-};
-
-export const ANIMATED_EMOJI: AnimatedEmoji[] = rows.map(
-  ([slug, char, search, category]) => ({ slug, char, search, category })
-);
-
 // Some emoji are written with a trailing variation selector (U+FE0F) and some
 // without, depending on where the character came from. Index both spellings so
 // a pasted "☺" finds the same artwork as "☺️".
 const BY_CHAR = new Map<string, string>();
-for (const { slug, char } of ANIMATED_EMOJI) {
+for (const [slug, char] of rows) {
   BY_CHAR.set(char, slug);
   const bare = char.replace(/️/g, "");
   if (!BY_CHAR.has(bare)) BY_CHAR.set(bare, slug);

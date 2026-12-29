@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -82,15 +81,16 @@ class RetryPreservationTests(unittest.TestCase):
         self.assertEqual(before, {p.name: p.read_bytes() for p in self.folder.iterdir()})
 
         # Rehydrate as a fresh server would, and read the actual saved edit
-        # through the same endpoint the editor uses.
+        # from the address the editor loads it from.
         app.jobs.pop(self.job_id)
 
         async def read_saved_project():
             transport = httpx.ASGITransport(app=app.app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
                 status = await client.get(f"/api/status/{self.job_id}")
-                edit = await client.get(f"/api/clips/{self.job_id}/0/framing")
-                video = await client.get(status.json()["result"]["clips"][0]["video_url"])
+                clip = status.json()["result"]["clips"][0]
+                edit = await client.get(clip["framing_url"])
+                video = await client.get(clip["video_url"])
                 return status, edit, video
 
         video_mount = next(route for route in app.app.routes if getattr(route, "path", None) == "/videos")
@@ -130,6 +130,12 @@ class RetryPreservationTests(unittest.TestCase):
                 self.assertEqual(snapshot.read_text(), content)
                 self.assertTrue(self.queue.empty())
 
+    def test_a_broken_off_download_does_not_block_retry(self):
+        for name in ("Episode.f137.mp4.part", "Episode.f137.mp4.ytdl", "Episode.f140.m4a",
+                     "Episode.f137.mp4.part-Frag12"):
+            (self.folder / name).write_bytes(b"half a video")
+        self.assertFalse(app._retry_has_saved_data(str(self.folder), self.job))
+
     def test_input_named_like_a_clip_is_not_used_as_a_safe_exception(self):
         risky = self.folder / "episode_clip_1.mp4"
         self.source.rename(risky)
@@ -162,7 +168,3 @@ class RetryPreservationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 409)
         self.assertEqual(self.job["status"], "failed")
         self.assertTrue(self.queue.empty())
-
-
-if __name__ == "__main__":
-    unittest.main()

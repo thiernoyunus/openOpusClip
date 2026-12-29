@@ -1,5 +1,5 @@
 import type { FramingConfig } from "./types";
-import { placedRanges, outputDurationFrames } from "./edl.ts";
+import { placedClips, outputDurationFrames } from "./edl.ts";
 
 const FADE = 15; // frames for fade in/out
 const DIP = 5; // frames each side of a cut boundary for the smooth-cut dip
@@ -25,7 +25,7 @@ export const transitionDim = (
   // Dip-to-black only when smooth cuts are on AND the style is dip (default).
   // The 'zoom' cut style is handled by TransitionZoom instead.
   if (t.cutCrossfade && t.cutStyle !== "zoom") {
-    const ranges = placedRanges(framing, fps);
+    const ranges = placedClips(framing, fps);
     for (let i = 1; i < ranges.length; i++) {
       const boundary = ranges[i].outStart;
       const dist = Math.abs(frame - boundary);

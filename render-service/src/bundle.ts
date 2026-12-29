@@ -1,12 +1,12 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
-// import.meta.dirname needs Node >= 20.11 (the Docker image runs Node 18).
-const HERE = path.dirname(fileURLToPath(import.meta.url));
+const CACHE_DIR = path.resolve(import.meta.dirname, "../node_modules/.cache/remotion-bundle");
 
-const CACHE_DIR = path.resolve(HERE, "../node_modules/.cache/remotion-bundle");
+const REMOTION_ROOT = path.resolve(
+  process.env.REMOTION_BUNDLE_PATH || path.join(import.meta.dirname, "../../remotion")
+);
 
 let bundleLocation: string | null = null;
 
@@ -26,8 +26,25 @@ export function sourceKey(remotionRoot: string): string {
   for (const name of ["src", "public", "package.json", "node_modules/.package-lock.json"]) {
     add(path.join(remotionRoot, name));
   }
-  add(path.resolve(HERE, "../node_modules/.package-lock.json"));
+  add(path.resolve(import.meta.dirname, "../node_modules/.package-lock.json"));
   return hash.digest("hex").slice(0, 16);
+}
+
+/** Builds the Remotion project into `outDir`. */
+export async function bundleRemotion(outDir: string): Promise<void> {
+  // Imported on demand: the packaged app ships without the bundler.
+  const { bundle } = await import("@remotion/bundler");
+  const entryPoint = path.join(REMOTION_ROOT, "src", "index.ts");
+  console.log(`[bundle] Bundling Remotion project from: ${entryPoint}`);
+  await bundle({
+    entryPoint,
+    outDir,
+    onProgress: (progress: number) => {
+      if (progress % 10 === 0) {
+        console.log(`[bundle] Progress: ${progress}%`);
+      }
+    },
+  });
 }
 
 /**
@@ -56,13 +73,7 @@ export async function initBundle(): Promise<void> {
     return;
   }
 
-  const remotionRoot = process.env.REMOTION_BUNDLE_PATH
-    ? path.resolve(process.env.REMOTION_BUNDLE_PATH)
-    : path.resolve(HERE, "../../remotion");
-
-  const entryPoint = path.join(remotionRoot, "src", "index.ts");
-
-  const outDir = path.join(CACHE_DIR, sourceKey(remotionRoot));
+  const outDir = path.join(CACHE_DIR, sourceKey(REMOTION_ROOT));
   if (fs.existsSync(outDir)) {
     bundleLocation = outDir;
     console.log(`[bundle] Sources unchanged, reusing bundle at: ${outDir}`);
@@ -71,20 +82,9 @@ export async function initBundle(): Promise<void> {
 
   // Only the current bundle is worth its disk space.
   fs.rmSync(CACHE_DIR, { recursive: true, force: true });
-  const { bundle } = await import("@remotion/bundler");
-  console.log(`[bundle] Bundling Remotion project from: ${entryPoint}`);
-
   // Build beside the final name: a bundle cut short must never look finished.
   const partial = `${outDir}.partial`;
-  await bundle({
-    entryPoint,
-    outDir: partial,
-    onProgress: (progress: number) => {
-      if (progress % 10 === 0) {
-        console.log(`[bundle] Progress: ${progress}%`);
-      }
-    },
-  });
+  await bundleRemotion(partial);
   fs.renameSync(partial, outDir);
   bundleLocation = outDir;
 

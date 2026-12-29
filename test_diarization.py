@@ -1,6 +1,6 @@
 """Self-checks for speaker diarization plumbing (Soniox -> trailer prompt).
 
-Run: .venv/bin/python test_diarization.py
+Run: .venv/bin/python -m pytest test_diarization.py
 Covers: speaker labels surviving the token->word merge, segments/sentences
 never spanning two voices, and the speaker-context prompt block picking the
 right conversation shape (monologue / interview / panel) — or vanishing
@@ -124,13 +124,3 @@ def test_prompt_formats_with_and_without_speaker_block():
             target_seconds=60, speaker_context=ctx)
         assert "RULES FOR MOMENTS:" in p
         assert ("SPEAKERS: test block" in p) == bool(ctx)
-
-
-if __name__ == "__main__":
-    test_soniox_speaker_carried_and_segments_split()
-    test_soniox_no_speaker_means_no_field()
-    test_sentences_split_on_speaker_change_and_carry_sp()
-    test_speaker_context_shapes()
-    test_speaker_stats_count_non_ascii_questions()
-    test_prompt_formats_with_and_without_speaker_block()
-    print("✅ all diarization plumbing checks passed")

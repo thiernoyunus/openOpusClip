@@ -1,38 +1,35 @@
-// Enhanced "Encryption" using XOR + Base64 with a Salt
-// This is better than plain Base64 but still client-side.
-const SECRET_KEY = import.meta.env.VITE_ENCRYPTION_KEY || "OpenShorts-Static-Salt-Change-Me";
+// XOR + base64: hides keys from a casual look, not real encryption.
+const SECRET_KEY = import.meta.env?.VITE_ENCRYPTION_KEY || "OpenShorts-Static-Salt-Change-Me";
 const ENCRYPTION_PREFIX = "ENC:";
 
+const mask = (i) => SECRET_KEY.charCodeAt(i % SECRET_KEY.length);
+
+// btoa only takes characters up to U+00FF, so the text is turned into bytes first.
 export const encrypt = (text) => {
   if (!text) return '';
-  try {
-    const xor = text.split('').map((c, i) =>
-      String.fromCharCode(c.charCodeAt(0) ^ SECRET_KEY.charCodeAt(i % SECRET_KEY.length))
-    ).join('');
-    return ENCRYPTION_PREFIX + btoa(xor);
-  } catch (e) {
-    console.error("Encryption failed", e);
-    return text;
-  }
+  const xor = Array.from(new TextEncoder().encode(text), (byte, i) => String.fromCharCode(byte ^ mask(i))).join('');
+  return ENCRYPTION_PREFIX + btoa(xor);
 };
 
 export const decrypt = (text) => {
   if (!text) return '';
-  if (text.startsWith(ENCRYPTION_PREFIX)) {
+  // No prefix: saved before encryption existed.
+  if (!text.startsWith(ENCRYPTION_PREFIX)) return text;
+  try {
+    const bytes = Uint8Array.from(atob(text.slice(ENCRYPTION_PREFIX.length)), (c, i) => c.charCodeAt(0) ^ mask(i));
     try {
-      const raw = text.slice(ENCRYPTION_PREFIX.length);
-      // Check if it's plain base64 or our custom XOR (simple try)
-      const xor = atob(raw);
-      const result = xor.split('').map((c, i) =>
-        String.fromCharCode(c.charCodeAt(0) ^ SECRET_KEY.charCodeAt(i % SECRET_KEY.length))
-      ).join('');
-      return result;
-    } catch (e) {
-      // Fallback if decryption fails (might be old plain text)
-      return '';
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    } catch {
+      // Older values hold one byte per character instead of UTF-8.
+      return Array.from(bytes, (byte) => String.fromCharCode(byte)).join('');
     }
+  } catch {
+    return '';
   }
-  // Backward compatibility: If no prefix, assume old plain text (or return empty if you want to force re-login)
-  // For migration: Return text as is, so it populates the field, and next save will encrypt it.
-  return text;
 };
+
+export const readSecret = (name) => decrypt(localStorage.getItem(name));
+
+export const saveSecret = (name, value) => (value
+  ? localStorage.setItem(name, encrypt(value))
+  : localStorage.removeItem(name));

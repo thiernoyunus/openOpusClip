@@ -52,11 +52,7 @@ export function phoneVideoRect(outW, outH) {
         // Aspect-fill: match the area's height, crop the sides evenly.
         const height = areaH;
         const width = height * aspect;
-        if (width >= areaW) return { left: (areaW - width) / 2, top: 0, width, height };
-        // Even taller than the area (rare): match width, crop top/bottom.
-        const w = areaW;
-        const h = w / aspect;
-        return { left: 0, top: (areaH - h) / 2, width: w, height: h };
+        return { left: (areaW - width) / 2, top: 0, width, height };
     }
     // Aspect-fit: full width, centred in the area above the tab bar.
     const width = areaW;

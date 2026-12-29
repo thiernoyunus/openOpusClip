@@ -1,7 +1,7 @@
 import React from "react";
 import { AbsoluteFill, useCurrentFrame, useVideoConfig } from "remotion";
 import type { FramingConfig } from "../lib/types";
-import { placedRanges } from "../lib/edl";
+import { placedClips } from "../lib/edl";
 
 const PUNCH = 8; // frames each side of a cut boundary for the zoom punch
 const MAX_SCALE = 0.12; // extra scale at the boundary (1.0 -> 1.12)
@@ -26,7 +26,7 @@ export const TransitionZoom: React.FC<{
     return <>{children}</>;
   }
 
-  const ranges = placedRanges(framing, fps);
+  const ranges = placedClips(framing, fps);
   let scale = 1;
   for (let i = 1; i < ranges.length; i++) {
     const boundary = ranges[i].outStart;

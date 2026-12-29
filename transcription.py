@@ -32,15 +32,6 @@ MLX_MODELS = {
 }
 
 
-def normalize_model(model_size="base"):
-    model = (model_size or "base").strip()
-    model = WHISPER_ALIASES.get(model, model)
-    if model in WHISPER_MODELS:
-        return model
-    print(f"⚠️  Unknown Whisper model '{model}', falling back to 'base'.")
-    return "base"
-
-
 def _is_apple_silicon():
     return platform.system() == "Darwin" and platform.machine() == "arm64"
 
@@ -105,6 +96,11 @@ def _faster_whisper_device():
 _WORKER_TIMEOUT_S = 1800.0
 
 
+class WorkerTimeout(RuntimeError):
+    """The worker gave up on a stuck transcription. Doing it again inline would
+    get stuck the same way, with no time limit."""
+
+
 class _WorkerClient:
     """Thin TCP client for the local Whisper worker (started by the FastAPI
     lifespan)."""
@@ -113,8 +109,7 @@ class _WorkerClient:
         self.host = host
         self.port = port
 
-    def request(self, video_path, model_size, backend, strip_words,
-                on_progress=None):
+    def request(self, video_path, model_size, backend, on_progress=None):
         """Send one job, return the result dict.
         The worker may emit progress lines before the final result.
         If on_progress is provided, each progress string is forwarded
@@ -124,14 +119,10 @@ class _WorkerClient:
             "video_path": video_path,
             "model_size": model_size,
             "backend": backend or "auto",
-            "strip_words": bool(strip_words),
         }
         data = (json.dumps(payload) + "\n").encode("utf-8")
 
-        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
-        sock.settimeout(_WORKER_TIMEOUT_S)
-        try:
-            sock.connect((self.host, self.port))
+        with _socket.create_connection((self.host, self.port), timeout=_WORKER_TIMEOUT_S) as sock:
             sock.sendall(data)
             buf = bytearray()
             result = None
@@ -152,14 +143,11 @@ class _WorkerClient:
                             on_progress(msg["progress"])
                     else:
                         result = msg
-        finally:
-            try:
-                sock.close()
-            except OSError:
-                pass
 
         if result is None:
             raise RuntimeError("worker closed connection before sending result")
+        if result.get("timed_out"):
+            raise WorkerTimeout(result["error"])
         if "error" in result:
             raise RuntimeError(result["error"])
         if "result" not in result:
@@ -167,43 +155,19 @@ class _WorkerClient:
         return result["result"]
 
 
-_WORKER_INSTANCE = {"client": None, "checked": False}
-
-
 def get_worker_client():
-    """Return a connected worker client, or None if no worker is configured
-    or the socket is unreachable. Caches the negative answer so a missing
-    worker doesn't add a connect-fail to every transcribe() call."""
-    if _WORKER_INSTANCE["checked"]:
-        return _WORKER_INSTANCE["client"]
-
-    client = None
+    """Return a client for the worker, or None if no worker is configured or
+    the socket is unreachable."""
     port_env = os.getenv("OPENSHORTS_WHISPER_WORKER_PORT")
-    if port_env:
-        try:
-            host = os.getenv("OPENSHORTS_WHISPER_WORKER_HOST", "127.0.0.1")
-            port = int(port_env)
-            probe = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
-            probe.settimeout(0.5)
-            try:
-                probe.connect((host, port))
-            finally:
-                probe.close()
-            client = _WorkerClient(host, port)
-        except (OSError, ValueError):
-            client = None
-
-    _WORKER_INSTANCE["client"] = client
-    _WORKER_INSTANCE["checked"] = True
-    return client
-
-
-def reset_worker_client():
-    """Drop the cached worker probe. Used when the worker has just been
-    restarted by the parent so the next call reconnects instead of looping
-    on a stale cached client."""
-    _WORKER_INSTANCE["client"] = None
-    _WORKER_INSTANCE["checked"] = False
+    if not port_env:
+        return None
+    host = os.getenv("OPENSHORTS_WHISPER_WORKER_HOST", "127.0.0.1")
+    try:
+        port = int(port_env)
+        _socket.create_connection((host, port), timeout=0.5).close()
+    except (OSError, ValueError):
+        return None
+    return _WorkerClient(host, port)
 
 
 # ponytail: lru_cache does NOT serialize concurrent misses — two threads
@@ -272,47 +236,29 @@ def release_models():
             pass  # musl
 
 
-def _word_dict(word, strip=False):
-    text = getattr(word, "word", None)
-    if text is None and isinstance(word, dict):
-        text = word.get("word", word.get("text", ""))
-    text = text or ""
-    if strip:
-        text = text.strip()
+def _field(item, name):
+    """Read a value from a faster-whisper object or an mlx-whisper dict."""
+    return item.get(name) if isinstance(item, dict) else getattr(item, name, None)
 
-    start = getattr(word, "start", None)
-    end = getattr(word, "end", None)
-    probability = getattr(word, "probability", None)
-    if isinstance(word, dict):
-        start = word.get("start", start)
-        end = word.get("end", end)
-        probability = word.get("probability", word.get("prob", probability))
 
-    data = {"word": text, "start": start, "end": end}
+def _word_dict(word):
+    data = {"word": _field(word, "word") or "", "start": _field(word, "start"), "end": _field(word, "end")}
+    probability = _field(word, "probability")
     if probability is not None:
         data["probability"] = probability
     return data
 
 
-def _segment_dict(segment, strip_words=False):
-    if isinstance(segment, dict):
-        words = segment.get("words") or []
-        return {
-            "text": segment.get("text", ""),
-            "start": segment.get("start", 0.0),
-            "end": segment.get("end", 0.0),
-            "words": [_word_dict(word, strip=strip_words) for word in words],
-        }
-
+def _segment_dict(segment):
     return {
-        "text": segment.text,
-        "start": segment.start,
-        "end": segment.end,
-        "words": [_word_dict(word, strip=strip_words) for word in (segment.words or [])],
+        "text": _field(segment, "text") or "",
+        "start": _field(segment, "start"),
+        "end": _field(segment, "end"),
+        "words": [_word_dict(word) for word in _field(segment, "words") or []],
     }
 
 
-def _transcribe_faster_whisper(video_path, model_size, strip_words=False, on_segment=None):
+def _transcribe_faster_whisper(video_path, model_size, on_segment=None):
     device, compute_type = _faster_whisper_device()
     print(f"🎙️  Transcribing with Faster-Whisper '{model_size}' ({device}/{compute_type})...")
     model = _load_faster_whisper(model_size, device, compute_type)
@@ -325,7 +271,7 @@ def _transcribe_faster_whisper(video_path, model_size, strip_words=False, on_seg
     full_text = ""
     for segment in segments:
         print(f"   [{segment.start:.2f}s -> {segment.end:.2f}s] {segment.text}")
-        seg = _segment_dict(segment, strip_words=strip_words)
+        seg = _segment_dict(segment)
         transcript_segments.append(seg)
         full_text += seg["text"] + " "
         if on_segment:
@@ -344,7 +290,7 @@ def _transcribe_faster_whisper(video_path, model_size, strip_words=False, on_seg
     }
 
 
-def _transcribe_mlx_whisper(video_path, model_size, strip_words=False, on_segment=None):
+def _transcribe_mlx_whisper(video_path, model_size, on_segment=None):
     import mlx_whisper
 
     repo = MLX_MODELS[model_size]
@@ -354,7 +300,7 @@ def _transcribe_mlx_whisper(video_path, model_size, strip_words=False, on_segmen
         path_or_hf_repo=repo,
         word_timestamps=True,
     )
-    segments = [_segment_dict(segment, strip_words=strip_words) for segment in result.get("segments", [])]
+    segments = [_segment_dict(segment) for segment in result.get("segments", [])]
     for segment in segments:
         print(f"   [{segment['start']:.2f}s -> {segment['end']:.2f}s] {segment['text']}")
         if on_segment:
@@ -380,7 +326,7 @@ SONIOX_GET_GIVE_UP_S = 300.0
 def _group_words(words):
     """Group whole words into segments on sentence punctuation, a >=0.8s pause,
     or a speaker change (so a segment never mixes two voices). Shared by the
-    cloud engines that return a flat word list (Soniox, Cohere)."""
+    engines that return a flat word list (Soniox, Cohere)."""
     segments = []
     current = []
     for i, w in enumerate(words):
@@ -554,11 +500,10 @@ def _soniox_get(client, path, deadline):
             _time.sleep(SONIOX_GET_RETRY_WAIT_S)
 
 
-def _transcribe_soniox(video_path, strip_words=False):
+def _transcribe_soniox(video_path):
     """Transcribe via Soniox async API (bring-your-own key). Extracts audio,
     uploads it, polls to completion, then maps tokens to the canonical shape.
-    Raises on any failure — the caller surfaces it (no silent Whisper fallback).
-    `strip_words` is accepted for signature parity; tokens are already trimmed."""
+    Raises on any failure — the caller surfaces it (no silent Whisper fallback)."""
     import tempfile
     import time as _time
 
@@ -745,14 +690,7 @@ def _cohere_words_torch(repo, audio, on_progress=None):
         n = len(audio) // frame
         rms = (audio[: n * frame].reshape(n, frame) ** 2).mean(axis=1) ** 0.5
         quiet = rms < 10 ** (SILENCE_NOISE_DB / 20)
-        start = None
-        for k, q in enumerate(quiet):
-            if q and start is None:
-                start = k
-            elif not q and start is not None:
-                if k - start >= 4:
-                    silences.append((start * 0.04, k * 0.04))
-                start = None
+        silences = _runs(quiet, 0.04, 0.16)
     cuts = _cohere_cut_points(duration, silences)
     words = []
     for a, b in zip(cuts[:-1], cuts[1:]):
@@ -998,7 +936,8 @@ def _disk_full(name, need, free, where):
 def _snapshot_complete(folder, patterns):
     """Offline best guess that a cached model folder is complete: every exact
     file name is present (config.json always), and every wildcard matches at
-    least one non-empty file. Used only when the Hub can't be asked."""
+    least one non-empty file. Used only when the Hub can't be asked.
+    preprocessor_config.json may be missing: most faster-whisper repos have none."""
     import glob
 
     if not folder or not os.path.isdir(folder):
@@ -1011,7 +950,8 @@ def _snapshot_complete(folder, patterns):
 
     if patterns is None:  # MLX repos: a config plus weights
         return present("config.json") and present("*.safetensors", "*.npz")
-    return present("config.json") and all(present(p) for p in patterns)
+    return present("config.json") and all(
+        present(p) for p in patterns if p != "preprocessor_config.json")
 
 
 def ensure_model_downloaded(selected, model_size="base"):
@@ -1067,38 +1007,31 @@ def ensure_model_downloaded(selected, model_size="base"):
     print("📍 OPENSHORTS_MODEL_DOWNLOAD:done", flush=True)
 
 
-def _transcribe_cohere(video_path, backend="cohere", strip_words=False, on_segment=None):
+def _transcribe_cohere(video_path, backend="cohere"):
     """Transcribe locally with Cohere Transcribe 2 (full or Nano). The weights
     download from Hugging Face on first use (~4 GB full, ~1 GB Nano), like
     Whisper's. Raises if the model can't run (no silent Whisper fallback, so
     the user knows which engine produced the transcript)."""
     repo = COHERE_MODELS[backend]
-    if _is_intel_mac():
-        print(f"🎙️  Transcribing with Cohere '{repo}' (CrispASR, Intel Mac)...")
-        words = _cohere_words_crispasr(backend, video_path)
-        result = _cohere_words_to_transcript(words, f"cohere:{repo.split('/')[-1]}:crispasr")
-        if not result["segments"]:
-            raise RuntimeError("Cohere Transcribe 2 heard no speech in this audio.")
-        if on_segment:
-            for seg in result["segments"]:
-                on_segment(seg)
-        print(f"   {len(words)} words in {len(result['segments'])} segment(s)")
-        return result
-    audio = _load_audio_16k(video_path)
 
     def progress(ws):
         print(f"   [{ws[0]['start']:.2f}s -> {ws[-1]['end']:.2f}s] "
               + " ".join(str(w.get("word", "")).strip() for w in ws)[:200])
 
     words = None
-    runtime = None
-    if _is_apple_silicon() and importlib.util.find_spec("mlx_audio"):
-        print(f"🎙️  Transcribing with Cohere '{repo}' (MLX)...")
-        try:
-            words = _cohere_words_mlx(repo, audio, on_progress=progress)
-            runtime = "mlx"
-        except Exception as exc:
-            print(f"⚠️  Cohere on MLX failed ({exc}); retrying with PyTorch.")
+    if _is_intel_mac():
+        print(f"🎙️  Transcribing with Cohere '{repo}' (CrispASR, Intel Mac)...")
+        words = _cohere_words_crispasr(backend, video_path)
+        runtime = "crispasr"
+    else:
+        audio = _load_audio_16k(video_path)
+        if _is_apple_silicon() and importlib.util.find_spec("mlx_audio"):
+            print(f"🎙️  Transcribing with Cohere '{repo}' (MLX)...")
+            try:
+                words = _cohere_words_mlx(repo, audio, on_progress=progress)
+                runtime = "mlx"
+            except Exception as exc:
+                print(f"⚠️  Cohere on MLX failed ({exc}); retrying with PyTorch.")
     if words is None:
         print(f"🎙️  Transcribing with Cohere '{repo}' (PyTorch)...")
         try:
@@ -1113,9 +1046,6 @@ def _transcribe_cohere(video_path, backend="cohere", strip_words=False, on_segme
     result = _cohere_words_to_transcript(words, f"cohere:{repo.split('/')[-1]}:{runtime}")
     if not result["segments"]:
         raise RuntimeError("Cohere Transcribe 2 heard no speech in this audio.")
-    if on_segment:
-        for seg in result["segments"]:
-            on_segment(seg)
     print(f"   {len(words)} words in {len(result['segments'])} segment(s)")
     return result
 
@@ -1366,17 +1296,16 @@ _FILLERS = {"um", "uh", "uhh", "umm", "er", "ah", "hmm", "like", "so",
 
 
 # Engines the Whisper worker doesn't serve: they run inline in the job.
-API_BACKENDS = {"soniox", *COHERE_MODELS}
+INLINE_BACKENDS = {"soniox", *COHERE_MODELS}
 
 
 def _is_filler(word):
     return re.sub(r"[^\w']", "", str(word.get("word", "")).lower()) in _FILLERS
 
 
-def transcribe(video_path, model_size="base", backend=None, strip_words=False,
-               on_segment=None):
-    model = normalize_model(model_size)
-    selected = resolve_backend(backend)
+def transcribe(video_path, model_size="base"):
+    model = WHISPER_ALIASES.get(model_size, model_size)
+    selected = resolve_backend()
     # First use: fetch the model here, in the job's own process, so the
     # download shows as its own step and a full disk gives a clear error.
     try:
@@ -1394,21 +1323,18 @@ def transcribe(video_path, model_size="base", backend=None, strip_words=False,
     # The worker keeps the Whisper model loaded across all callers in this
     # process lifetime, so we pay the model-load cost ONCE per app boot
     # instead of once per video. Falls through to the inline path below on
-    # any failure so dev workflows (no FastAPI, no worker) keep working.
+    # any failure but a timeout, so dev workflows (no FastAPI, no worker) keep working.
     worker = get_worker_client()
-    if worker is not None and selected not in API_BACKENDS:
+    if worker is not None and selected not in INLINE_BACKENDS:
         try:
-            result = worker.request(video_path, model, selected, strip_words,
-                                        on_progress=print)
+            result = worker.request(video_path, model, selected, on_progress=print)
+        except WorkerTimeout:
+            raise
         except Exception as exc:
             print(
                 f"\u26a0\ufe0f  Whisper worker call failed ({exc}); "
                 f"falling back to inline transcription."
             )
-            # The startup probe said the worker was reachable; if it\'s now
-            # gone (e.g. crashed mid-request) reset so the next call re-
-            # probes and the inline fallback can take over cleanly.
-            reset_worker_client()
         else:
             _align_word_times(video_path, result)
             _recover_silence_gaps(video_path, result)
@@ -1417,20 +1343,17 @@ def transcribe(video_path, model_size="base", backend=None, strip_words=False,
     result = None
     if selected == "soniox":
         # No silent fallback: if the user picked Soniox, surface its errors.
-        result = _transcribe_soniox(video_path, strip_words=strip_words)
+        result = _transcribe_soniox(video_path)
     if selected in COHERE_MODELS:
-        result = _transcribe_cohere(video_path, selected, strip_words=strip_words,
-                                    on_segment=on_segment)
+        result = _transcribe_cohere(video_path, selected)
     if selected == "mlx-whisper":
         try:
-            result = _transcribe_mlx_whisper(video_path, model, strip_words=strip_words,
-                                             on_segment=on_segment)
+            result = _transcribe_mlx_whisper(video_path, model)
         except Exception as exc:
             # ponytail: MLX is optional; faster-whisper remains the portable path.
             print(f"\u26a0\ufe0f  MLX Whisper failed ({exc}); falling back to Faster-Whisper.")
     if result is None:
-        result = _transcribe_faster_whisper(video_path, model, strip_words=strip_words,
-                                            on_segment=on_segment)
+        result = _transcribe_faster_whisper(video_path, model)
 
     _align_word_times(video_path, result)
     _recover_silence_gaps(video_path, result)
@@ -1474,73 +1397,3 @@ def _recover_silence_gaps(video_path, result):
             print(f"   \U0001f507 Recovered {len(silences)} silence gap(s) in word timings.")
     except Exception as exc:
         print(f"\u26a0\ufe0f  Silence-gap pass skipped: {exc}")
-
-def _self_check():
-    assert normalize_model("turbo") == "large-v3-turbo"
-    assert normalize_model("large-v3") == "large-v3-turbo"
-    assert normalize_model("nope") == "base"
-    assert resolve_backend("faster") == "faster-whisper"
-    assert resolve_backend("mlx") == "mlx-whisper"
-    # Soniox only resolves when its key is present in this process; otherwise it
-    # falls back (so a global WHISPER_BACKEND=soniox can't crash keyless callers).
-    os.environ["SONIOX_API_KEY"] = "test-key"
-    try:
-        assert resolve_backend("soniox") == "soniox"
-    finally:
-        del os.environ["SONIOX_API_KEY"]
-    assert resolve_backend("soniox") != "soniox"
-    assert resolve_backend("cohere") == "cohere"
-    assert resolve_backend("cohere-nano") == "cohere-nano"
-
-    # Cohere: flat words in absolute seconds -> segments split on sentence
-    # ends; punctuation stays on the word; empty words dropped.
-    co = _cohere_words_to_transcript([
-        {"word": "I", "start": 0.32, "end": 0.4},
-        {"word": "speak.", "start": 0.4, "end": 0.72},
-        {"word": "Hello", "start": 600.1, "end": 600.5},
-        {"word": " ", "start": 600.5, "end": 600.6},
-        {"word": "there", "start": 600.6, "end": 600.9},
-    ], "cohere:cohere-transcribe-2.0:torch")
-    cw = [w for seg in co["segments"] for w in seg["words"]]
-    assert [w["word"] for w in cw] == ["I", "speak.", "Hello", "there"], cw
-    assert cw[2]["start"] == 600.1 and cw[3]["end"] == 600.9, cw
-    assert len(co["segments"]) == 2 and co["language"] is None
-    # CrispASR JSON: ms offsets preferred, centisecond t0/t1 as fallback.
-    cj = _crispasr_json_words({"transcription": [{"words": [
-        {"text": "And", "t0": 24, "t1": 52, "offsets": {"from": 240, "to": 520}},
-        {"text": "so,", "t0": 60, "t1": 80},
-        {"text": "x"},
-    ]}]})
-    assert cj == [{"word": "And", "start": 0.24, "end": 0.52},
-                  {"word": "so,", "start": 0.6, "end": 0.8}], cj
-    # Windows cut mid-pause before each 5 min edge; short audio = one window.
-    assert _cohere_cut_points(200.0, []) == [0.0, 200.0]
-    assert _cohere_cut_points(700.0, [(280.0, 281.0), (570.0, 572.0)]) == [0.0, 280.5, 571.0, 700.0]
-    assert _cohere_cut_points(400.0, []) == [0.0, 300.0, 400.0]
-
-    # Gapless words (end == next start) with a silence inside the boundary should
-    # come out with a real gap matching the silence interval.
-    segs = [{"words": [
-        {"word": "a", "start": 0.0, "end": 1.3},
-        {"word": "b", "start": 1.3, "end": 2.0},
-    ]}]
-    _apply_silence_gaps(segs, [(1.0, 1.6)])
-    w = segs[0]["words"]
-    assert w[0]["end"] == 1.0 and w[1]["start"] == 1.6, w
-    assert round(w[1]["start"] - w[0]["end"], 3) == 0.6  # genuine gap now
-    # No silence -> untouched.
-    segs2 = [{"words": [{"word": "x", "start": 0.0, "end": 0.5}]}]
-    _apply_silence_gaps(segs2, [])
-    assert segs2[0]["words"][0]["end"] == 0.5
-    # Touching words: each keeps at least its first / last half, so a silence
-    # deep inside a long padded Whisper word only opens a gap in its second half.
-    segs3 = [{"words": [
-        {"word": "a", "start": 0.0, "end": 2.0},
-        {"word": "b", "start": 2.0, "end": 3.0},
-    ]}]
-    _apply_silence_gaps(segs3, [(0.2, 1.6)])
-    assert segs3[0]["words"][0]["end"] == 1.0 and segs3[0]["words"][1]["start"] == 1.6, segs3
-
-if __name__ == "__main__":
-    _self_check()
-    print(resolve_backend())

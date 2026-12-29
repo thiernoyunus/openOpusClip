@@ -167,3 +167,28 @@ def test_playlists_and_live_generators_keep_the_full_lookup(info):
     ydl = _RecordingYDL()
     assert main._download_reusing_lookup(ydl, URL, info) == "fresh"
     assert ydl.calls == [(URL, True)]
+
+
+def test_failed_lookup_leaves_no_cookie_file(run, monkeypatch, tmp_path):
+    monkeypatch.setattr(main.tempfile, "tempdir", str(tmp_path))
+
+    def private():
+        raise yt_dlp.utils.ExtractorError("Private video", expected=True)
+
+    monkeypatch.delenv("YOUTUBE_COOKIES_FILE", raising=False)
+    monkeypatch.setenv("YOUTUBE_COOKIES", "# Netscape HTTP Cookie File\n")
+    seen = run(private)
+    assert "Private video" in str(seen["error"])
+    assert not list(tmp_path.glob("openshorts_youtube_cookies_*"))
+
+
+def test_error_text_names_a_block_only_when_youtube_said_so():
+    assert "too many requests" not in main._youtube_download_error_message("Private video.")
+    assert "Private video." in main._youtube_download_error_message("Private video.")
+    assert "too many requests" in main._youtube_download_error_message("HTTP Error 429: Too Many Requests")
+
+
+def test_long_titles_in_any_script_fit_a_file_name(tmp_path):
+    name = main.sanitize_filename("日本語" * 40)
+    (tmp_path / f"{name}_clip_12.framing.json.tmp").touch()  # 255 bytes at most
+    assert name and set(name) <= set("日本語")

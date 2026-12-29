@@ -38,7 +38,7 @@ Download your clips, or publish and schedule them to TikTok, Instagram, YouTube 
 
 ## Build it yourself
 
-You'll need Python 3.11, Node.js and FFmpeg. Install with `pip install -r requirements.txt`, then run `npm install` inside `dashboard`, `remotion` and `render-service`. Start everything with `./start-local.sh` and open `http://localhost:5175/#app`. Or run `docker compose up --build`.
+You'll need Python 3.11, Node.js and FFmpeg. Run `scripts/dev-setup.sh` once to install everything. Then start it with `./start-local.sh` and open `http://localhost:5175/#app`. Or run `docker compose up --build`.
 
 ## Credits
 

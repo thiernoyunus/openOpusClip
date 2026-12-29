@@ -20,32 +20,28 @@ function sparseFile(filename, size) {
   return filename;
 }
 
-function event(file, arch, platform = 'mac', target = 'zip') {
-  return { file, arch, packager: { platform: { name: platform } }, target: { name: target } };
+function event(file, platform = 'mac', target = 'zip') {
+  return { file, packager: { platform: { name: platform } }, target: { name: target } };
 }
 
-test('accepts both Mac architectures strictly below 1 GiB', async (t) => {
+test('accepts a Mac ZIP strictly below 1 GiB', async (t) => {
   const root = fixture(t);
-  for (const arch of ['arm64', 'x64']) {
-    const zip = sparseFile(path.join(root, `${arch}.zip`), ONE_GIB - 1);
-    await config.artifactBuildCompleted(event(zip, arch));
-    assert.equal(fs.statSync(zip).size, ONE_GIB - 1);
-  }
+  const zip = sparseFile(path.join(root, 'app.zip'), ONE_GIB - 1);
+  await config.artifactBuildCompleted(event(zip));
+  assert.equal(fs.statSync(zip).size, ONE_GIB - 1);
 });
 
-test('rejects either Mac architecture at or above the exact boundary', async (t) => {
+test('rejects a Mac ZIP at or above the exact boundary', async (t) => {
   const root = fixture(t);
-  for (const arch of ['arm64', 'x64']) {
-    for (const size of [ONE_GIB, ONE_GIB + 1]) {
-      const zip = sparseFile(path.join(root, `${arch}.zip`), size);
-      await assert.rejects(
-        config.artifactBuildCompleted(event(zip, arch)),
-        (error) => error.message.includes(`${arch}.zip`) &&
-          error.message.includes(String(size)) &&
-          error.message.includes('smaller than 1073741824 bytes')
-      );
-      assert.equal(fs.statSync(zip).size, size);
-    }
+  for (const size of [ONE_GIB, ONE_GIB + 1]) {
+    const zip = sparseFile(path.join(root, 'app.zip'), size);
+    await assert.rejects(
+      config.artifactBuildCompleted(event(zip)),
+      (error) => error.message.includes('app.zip') &&
+        error.message.includes(String(size)) &&
+        error.message.includes('smaller than 1073741824 bytes')
+    );
+    assert.equal(fs.statSync(zip).size, size);
   }
 });
 
@@ -53,23 +49,23 @@ test('checks the ZIP before its blockmap can be announced', async (t) => {
   const root = fixture(t);
   const zip = sparseFile(path.join(root, 'openOpusClip-arm64.zip'), ONE_GIB);
   const blockmap = sparseFile(`${zip}.blockmap`, 12);
-  await assert.rejects(config.artifactBuildCompleted(event(blockmap, 'arm64')), /1 GiB/);
+  await assert.rejects(config.artifactBuildCompleted(event(blockmap)), /1 GiB/);
   fs.truncateSync(zip, ONE_GIB - 1);
-  await config.artifactBuildCompleted(event(blockmap, 'arm64'));
+  await config.artifactBuildCompleted(event(blockmap));
   assert.equal(fs.statSync(blockmap).size, 12);
 });
 
 test('fails closed if the Mac ZIP is missing', async (t) => {
   const root = fixture(t);
   await assert.rejects(
-    config.artifactBuildCompleted(event(path.join(root, 'missing.zip.blockmap'), 'x64')),
+    config.artifactBuildCompleted(event(path.join(root, 'missing.zip.blockmap'))),
     { code: 'ENOENT' }
   );
 });
 
 test('does not inspect Windows or non-ZIP Mac artifacts', async () => {
-  await config.artifactBuildCompleted(event('/missing/windows.zip', 'x64', 'windows'));
-  await config.artifactBuildCompleted(event('/missing/macos.dmg', 'arm64', 'mac', 'dmg'));
+  await config.artifactBuildCompleted(event('/missing/windows.zip', 'windows'));
+  await config.artifactBuildCompleted(event('/missing/macos.dmg', 'mac', 'dmg'));
 });
 
 test('the ZIP limit still applies when notarization is deliberately skipped', async (t) => {
@@ -81,7 +77,7 @@ test('the ZIP limit still applies when notarization is deliberately skipped', as
     process.env[key] = '1';
     delete require.cache[require.resolve('./electron-builder')];
     const unsignedConfig = require('./electron-builder');
-    await assert.rejects(unsignedConfig.artifactBuildCompleted(event(zip, 'arm64')), /1 GiB/);
+    await assert.rejects(unsignedConfig.artifactBuildCompleted(event(zip)), /1 GiB/);
   } finally {
     if (previous === undefined) delete process.env[key];
     else process.env[key] = previous;

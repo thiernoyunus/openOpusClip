@@ -24,9 +24,6 @@ module.exports = async function prunePythonBytecode(context) {
   if (context.electronPlatformName !== 'darwin') return;
 
   const name = context.packager.appInfo.productFilename;
-  if (!name || name === '.' || name === '..' || path.basename(name) !== name) {
-    throw new Error('Invalid app name in the packaging context');
-  }
 
   const app = path.join(context.appOutDir, `${name}.app`);
   const contents = path.join(app, 'Contents');
@@ -77,7 +74,6 @@ module.exports = async function prunePythonBytecode(context) {
     const realFile = path.join(realPython, path.relative(python, candidate.filename));
     if (linkTargets.has(realFile) || !isRealFile(candidate.source)) continue;
     const info = fs.lstatSync(candidate.filename);
-    if (!info.isFile() || info.isSymbolicLink()) continue;
     fs.unlinkSync(candidate.filename);
     files += 1;
     bytes += info.size;

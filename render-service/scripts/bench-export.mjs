@@ -50,7 +50,6 @@ const body = {
   clipIndex: 0,
   props: {
     videoUrl: "", durationInFrames: outFrames, fps: 30, width: 1080, height: 1920,
-    hook: null, effects: null,
     sourceVideoUrl: `/videos/${rel}`,
     subtitles: {
       captions, position: "bottom",

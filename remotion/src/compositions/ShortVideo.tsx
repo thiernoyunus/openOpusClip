@@ -1,10 +1,8 @@
 import React from "react";
 import { AbsoluteFill, Freeze, useCurrentFrame, useVideoConfig } from "remotion";
 import { Video, Audio } from "@remotion/media";
-import type { ShortVideoProps } from "../lib/types";
-import { Subtitles } from "./Subtitles";
-import { HookOverlay } from "./HookOverlay";
-import { VideoEffects } from "./VideoEffects";
+import type { FramingConfig, ShortVideoProps } from "../lib/types";
+import { FontLoader, Subtitles } from "./Subtitles";
 import { ReframedVideo } from "./ReframedVideo";
 import { BrollLayer } from "./BrollLayer";
 import { OverlaysLayer } from "./OverlaysLayer";
@@ -14,7 +12,7 @@ import { TransitionOverlay } from "./TransitionOverlay";
 import { TransitionZoom } from "./TransitionZoom";
 import { remapCaptions } from "../lib/edl";
 
-type TextProps = Pick<ShortVideoProps, "framing" | "subtitles" | "hook">;
+type TextProps = Pick<ShortVideoProps, "framing" | "subtitles">;
 
 const CaptionLayer: React.FC<TextProps> = ({ framing, subtitles }) => {
   const { fps } = useVideoConfig();
@@ -31,14 +29,37 @@ const CaptionLayer: React.FC<TextProps> = ({ framing, subtitles }) => {
   return <Subtitles config={remapped ? { ...subtitles, captions: remapped } : subtitles} />;
 };
 
-/** Layers 4-6: everything drawn on top of the (darkened) picture, bottom first. */
+/** Layer 6: music and sound effects. */
+const AddedSound: React.FC<{ framing: FramingConfig }> = ({ framing }) => (
+  <>
+    {/* Background music (legacy single-track field). normalizeFraming
+        migrates this into `audio[]` on load, so in practice this is null
+        once a framing has passed through the editor. */}
+    {framing.music && (
+      <Audio src={framing.music.url} volume={framing.music.volume} loop />
+    )}
+
+    {/* Generic audio track (SFX + music), supersedes `music` */}
+    <AudioLayer framing={framing} />
+  </>
+);
+
+/** Layers 4-5: everything drawn on top of the (darkened) picture, bottom first. */
 const TEXT_LAYERS: Array<React.FC<TextProps>> = [
   // Layer 4: Animated subtitles
   CaptionLayer,
   // Layer 5: Free-positioned text overlays
   ({ framing }) => (framing ? <TextOverlays framing={framing} /> : null),
-  // Layer 6: Hook text overlay
-  ({ hook }) => (hook ? <HookOverlay config={hook} /> : null),
+];
+
+/**
+ * What the fast export has the browser draw: the image overlays, which sit under
+ * the fades (index 0, see UNDER_FADES in render-service/src/fast-slice.ts), and
+ * the text on top.
+ */
+const SHEET_LAYERS: Array<React.FC<TextProps>> = [
+  ({ framing }) => (framing ? <OverlaysLayer framing={framing} /> : null),
+  ...TEXT_LAYERS,
 ];
 
 /**
@@ -50,7 +71,7 @@ const TEXT_LAYERS: Array<React.FC<TextProps>> = [
  * 16:9 source (see ReframedVideo).
  */
 export const ShortVideo: React.FC<Record<string, unknown>> = (rawProps) => {
-  const { videoUrl, sourceVideoUrl, framing, subtitles, hook, effects } =
+  const { videoUrl, sourceVideoUrl, framing, subtitles } =
     rawProps as unknown as ShortVideoProps;
   return (
     <AbsoluteFill style={{ backgroundColor: "#000" }}>
@@ -59,17 +80,15 @@ export const ShortVideo: React.FC<Record<string, unknown>> = (rawProps) => {
           FOOTAGE only — captions/text/overlays (layers 3+) are not scaled. */}
       {framing ? (
         <TransitionZoom framing={framing}>
-          {/* Layer 1: Base video with optional zoom/color effects */}
-          <VideoEffects config={effects}>
-            {sourceVideoUrl ? (
-              <ReframedVideo src={sourceVideoUrl} framing={framing} />
-            ) : (
-              <Video
-                src={videoUrl}
-                style={{ width: "100%", height: "100%", objectFit: "cover" }}
-              />
-            )}
-          </VideoEffects>
+          {/* Layer 1: Base video */}
+          {sourceVideoUrl ? (
+            <ReframedVideo src={sourceVideoUrl} framing={framing} />
+          ) : (
+            <Video
+              src={videoUrl}
+              style={{ width: "100%", height: "100%", objectFit: "cover" }}
+            />
+          )}
 
           {/* Layer 2: B-roll inserts (cover the base during a span). Renders
               legacy `broll[]` only — normalizeFraming migrates it into
@@ -82,30 +101,23 @@ export const ShortVideo: React.FC<Record<string, unknown>> = (rawProps) => {
         </TransitionZoom>
       ) : (
         // No framing: plain base video, no zoom transition / b-roll.
-        <VideoEffects config={effects}>
-          <Video
-            src={videoUrl}
-            style={{ width: "100%", height: "100%", objectFit: "cover" }}
-          />
-        </VideoEffects>
+        <Video
+          src={videoUrl}
+          style={{ width: "100%", height: "100%", objectFit: "cover" }}
+        />
       )}
 
       {/* Layer 3: Transitions (fade in/out, smooth cuts) — darkens picture */}
       {framing && <TransitionOverlay framing={framing} />}
 
+      {/* The caption fonts, which the text overlays use too. */}
+      <FontLoader />
+
       {TEXT_LAYERS.map((Layer, i) => (
-        <Layer key={i} framing={framing} subtitles={subtitles} hook={hook} />
+        <Layer key={i} framing={framing} subtitles={subtitles} />
       ))}
 
-      {/* Layer 7: Background music (legacy single-track field). normalizeFraming
-          migrates this into `audio[]` on load, so in practice this is null
-          once a framing has passed through the editor. */}
-      {framing?.music && (
-        <Audio src={framing.music.url} volume={framing.music.volume} loop />
-      )}
-
-      {/* Layer 7b: generic audio track (SFX + music), supersedes `music` */}
-      {framing && <AudioLayer framing={framing} />}
+      {framing && <AddedSound framing={framing} />}
     </AbsoluteFill>
   );
 };
@@ -118,27 +130,39 @@ export interface OverlaySheetProps extends ShortVideoProps {
     /** The strip of the canvas to show. */
     top: number;
     height: number;
-    /** Index in TEXT_LAYERS; absent = all of them, each in its own element. */
+    /** Index in SHEET_LAYERS; absent = all of them, each in its own element. */
     layer?: number;
   };
+  /** Draw nothing, only play the added music and sounds. */
+  soundOnly?: boolean;
+  /** Which request these props belong to; see `drawnSheet` below. */
+  sheetId?: number;
 }
 
 /**
- * Only the text layers, on a transparent background, for the fast export
+ * Only the images and text, on a transparent background, for the fast export
  * (render-service/src/fast-export.ts). Each frame is a contact sheet: the text of
  * several output frames stacked in one picture, so one screenshot (or one look
  * at the page) covers many of them.
  */
 export const OverlaySheet: React.FC<Record<string, unknown>> = (rawProps) => {
-  const { framing, subtitles, hook, sheet, width, height } =
+  const { framing, subtitles, sheet, soundOnly, sheetId, width, height } =
     rawProps as unknown as OverlaySheetProps;
-  const first = useCurrentFrame() * (sheet?.perSheet ?? 0);
+  const frame = useCurrentFrame();
+  const first = frame * (sheet?.perSheet ?? 0);
   const { durationInFrames } = useVideoConfig();
+  // Remotion can report "ready" just before React has drawn the frame it was
+  // asked for, so the fast export waits for this too.
+  React.useLayoutEffect(() => {
+    (window as unknown as { drawnSheet: string }).drawnSheet = `${sheetId}:${frame}`;
+  });
+  if (soundOnly) return framing ? <AddedSound framing={framing} /> : null;
   if (!sheet) return null;
   const frames =
     sheet.frames ?? Array.from({ length: durationInFrames }, (_, i) => i);
   return (
     <>
+      <FontLoader />
       {frames.slice(first, first + sheet.perSheet).map((f, i) => (
         <div
           key={f}
@@ -154,10 +178,10 @@ export const OverlaySheet: React.FC<Record<string, unknown>> = (rawProps) => {
         >
           <div style={{ position: "absolute", left: 0, top: -sheet.top, width, height }}>
             <Freeze frame={f}>
-              {TEXT_LAYERS.map((Layer, l) =>
+              {SHEET_LAYERS.map((Layer, l) =>
                 sheet.layer === undefined || sheet.layer === l ? (
                   <AbsoluteFill key={l} data-layer={l}>
-                    <Layer framing={framing} subtitles={subtitles} hook={hook} />
+                    <Layer framing={framing} subtitles={subtitles} />
                   </AbsoluteFill>
                 ) : null
               )}

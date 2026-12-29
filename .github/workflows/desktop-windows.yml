@@ -26,7 +26,25 @@ on:
       - 'v*'
 
 jobs:
+  # The shell's own tests take seconds and are written for Mac and Linux, so
+  # they run here and stop the long Windows build from starting when they fail.
+  shell-tests:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+        working-directory: electron
+      - run: npm test
+        working-directory: electron
+
   build:
+    needs: shell-tests
     # Tag builds publish the installer, blockmap, and updater metadata to the
     # GitHub release. The default token is read-only without this permission.
     permissions:
@@ -90,7 +108,7 @@ jobs:
 
       - name: Check desktop shell self-tests
         working-directory: electron
-        run: npm run test:telemetry
+        run: node telemetry.selfcheck.js
 
       - name: Package the installer
         working-directory: electron

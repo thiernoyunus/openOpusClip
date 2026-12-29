@@ -12,7 +12,7 @@ import { createClock, cueAt, useActiveCue, useClockTime } from './playClock';
 import ExportPanel from './ExportPanel';
 import { SUBTITLE_PRESETS, lineStyle, fontPxFor } from './subtitleStyles';
 import {
-  RULES, cps, issues, wrap, splitCue, mergeCues, newUid, fmtTime, parseTime, plain,
+  RULES, cps, issues, wrap, splitCue, mergeCues, newUid, fmtTime, parseTime, plain, findPattern, replaceText,
 } from './subtitleRules';
 
 const HISTORY_MAX = 100;
@@ -75,7 +75,7 @@ const SubtitleRow = memo(function SubtitleRow({ c, i, active, current, editing, 
         <TimeBox value={c.end} onCommit={(t) => actions.current.setTime(i, 'end', t)} />
         <div className="flex-1" />
         <Tip text="Reading speed, characters per second (20 or less is comfortable)"><span className={`cursor-help ${speed > RULES.maxCps ? 'text-amber-400' : ''}`}>{Math.round(speed)} cps</span></Tip>
-        {probs.length > 0 && <Tip text={probs.map((p) => p.label).join(', ')}><span className="ml-1 inline-flex cursor-help"><AlertTriangle size={12} className="text-amber-400" /></span></Tip>}
+        {probs.length > 0 && <Tip text={probs.join(', ')}><span className="ml-1 inline-flex cursor-help"><AlertTriangle size={12} className="text-amber-400" /></span></Tip>}
       </div>
       {c.source && <div dir={srcRtl ? 'rtl' : 'auto'} className="mt-1 text-xs text-zinc-500 leading-relaxed">{c.source}</div>}
       {editing ? (
@@ -111,7 +111,7 @@ const SubtitleRow = memo(function SubtitleRow({ c, i, active, current, editing, 
       )}
       {active && (
         <div className="mt-1.5 flex items-center gap-0.5 text-muted">
-          <span className="text-[10px] mr-auto">{lines.map((l) => l.length).join(' · ')} chars{probs.length ? ` · ${probs.map((p) => p.label).join(', ')}` : ''}</span>
+          <span className="text-[10px] mr-auto">{lines.map((l) => l.length).join(' · ')} chars{probs.length ? ` · ${probs.join(', ')}` : ''}</span>
           <IconBtn title="Translate again" tip="Translate again: ask the AI for a fresh translation of this line" busy={busy} onClick={() => actions.current.askAi(i, '')}><Sparkles size={14} /></IconBtn>
           <IconBtn title="Make it shorter" tip="Make it shorter: the AI rewrites it with fewer words, same meaning" busy={busy} onClick={() => actions.current.askAi(i, 'Make it noticeably shorter so it is easy to read, keep the meaning.')}><Minimize2 size={14} /></IconBtn>
           <IconBtn title="Re-break the lines" tip="Re-break the lines: split the text into two even lines" onClick={() => actions.current.updateCue(i, { text: wrap(c.text) })}><span className="text-[10px] font-semibold">¶</span></IconBtn>
@@ -215,9 +215,12 @@ export default function TranslateEditor({ jobId, onClose }) {
   }, [jobId]);
   // Back / Export wait for the save. If it fails, stay so nothing is lost
   // unless the person chooses to leave anyway.
-  const saveOrAsk = useCallback(async () => (
-    (await saveNow()) || window.confirm('Your latest changes could not be saved. Leave without them?')
-  ), [saveNow]);
+  const saveOrAsk = useCallback(async () => {
+    if (await saveNow()) return true;
+    if (!window.confirm('Your latest changes could not be saved. Leave without them?')) return false;
+    dirty.current = false; // or the beforeunload check below keeps the page open
+    return true;
+  }, [saveNow]);
   const scheduleSave = useCallback(() => {
     dirty.current = true;
     setSaveState('pending');
@@ -377,10 +380,13 @@ export default function TranslateEditor({ jobId, onClose }) {
   const setTime = (i, key, t) => {
     const c = cues[i];
     if (!Number.isFinite(t) || t < 0) return;
-    const patch = { [key]: +t.toFixed(3) };
     if (key === 'start' && t >= c.end) return;
     if (key === 'end' && t <= c.start) return;
-    updateCue(i, patch);
+    const moved = { ...c, [key]: +t.toFixed(3) };
+    // A typed time can move a subtitle past its neighbours.
+    const next = cues.map((x, k) => (k === i ? moved : x)).sort((a, b) => a.start - b.start);
+    commit(next);
+    setSelected(next.indexOf(moved));
   };
   const askAi = async (i, instruction) => {
     const asked = cues[i];
@@ -411,15 +417,17 @@ export default function TranslateEditor({ jobId, onClose }) {
   };
   const replaceAll = () => {
     if (!find) return;
-    const re = new RegExp(find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
-    const next = cues.map((c) => (re.test(c.text) ? { ...c, text: wrap(c.text.replace(re, replace)) } : c));
-    commit(next);
+    commit(cues.map((c) => {
+      const text = replaceText(c.text, find, replace);
+      return text === c.text ? c : { ...c, text };
+    }));
   };
 
   const problemCount = useMemo(() => cues.filter((c) => issuesOf(c).length).length, [cues]);
-  const findCount = useMemo(() => (find ? cues.filter((c) => c.text.toLowerCase().includes(find.toLowerCase())).length : 0), [cues, find]);
+  const findRe = useMemo(() => (find ? findPattern(find) : null), [find]);
+  const findCount = useMemo(() => (findRe ? cues.filter((c) => findRe.test(c.text)).length : 0), [cues, findRe]);
   const rows = useMemo(() => cues.map((c, i) => ({ c, i })).filter(({ c }) => !onlyProblems || issuesOf(c).length)
-    .filter(({ c }) => !find || c.text.toLowerCase().includes(find.toLowerCase()) || (c.source || '').includes(find)), [cues, onlyProblems, find]);
+    .filter(({ c }) => !findRe || findRe.test(c.text) || findRe.test(c.source || '')), [cues, onlyProblems, findRe]);
 
   // The latest handlers behind one stable object, so an unchanged row can skip
   // re-rendering.
@@ -461,8 +469,8 @@ export default function TranslateEditor({ jobId, onClose }) {
           <div className="text-[11px] text-muted">{data.source_language && data.source_language !== 'auto' ? `${data.source_language} → ` : ''}{data.target_language} · {cues.length} subtitles</div>
         </div>
         <div className="flex-1" />
-        <Tip text="Undo (Ctrl/Cmd+Z)" side="bottom"><button onClick={undo} disabled={!hist.past} aria-label="Undo" className="p-1.5 rounded-lg hover:bg-white/5 text-muted hover:text-fg disabled:opacity-30"><Undo2 size={16} /></button></Tip>
-        <Tip text="Redo (Shift+Ctrl/Cmd+Z)" side="bottom"><button onClick={redo} disabled={!hist.future} aria-label="Redo" className="p-1.5 rounded-lg hover:bg-white/5 text-muted hover:text-fg disabled:opacity-30"><Redo2 size={16} /></button></Tip>
+        <Tip text="Undo (Ctrl/Cmd+Z)" side="bottom"><span className="inline-flex"><button onClick={undo} disabled={!hist.past} aria-label="Undo" className="p-1.5 rounded-lg hover:bg-white/5 text-muted hover:text-fg disabled:opacity-30 disabled:pointer-events-none"><Undo2 size={16} /></button></span></Tip>
+        <Tip text="Redo (Shift+Ctrl/Cmd+Z)" side="bottom"><span className="inline-flex"><button onClick={redo} disabled={!hist.future} aria-label="Redo" className="p-1.5 rounded-lg hover:bg-white/5 text-muted hover:text-fg disabled:opacity-30 disabled:pointer-events-none"><Redo2 size={16} /></button></span></Tip>
         <span className="text-[11px] text-muted w-16 text-right">
           {saveState === 'saved' ? <span className="inline-flex items-center gap-1"><Check size={12} /> Saved</span> : saveState === 'error' ? <span className="text-red-400">Not saved</span> : 'Saving…'}
         </span>

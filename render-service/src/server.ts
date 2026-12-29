@@ -1,25 +1,11 @@
+import { randomUUID } from "node:crypto";
 import express from "express";
-import { v4 as uuidv4 } from "uuid";
 import { z } from "zod";
 import { initBundle } from "./bundle.js";
-import { executeRender } from "./render-worker.js";
-
-// --- Render status types ---
-
-export type RenderStatus = "queued" | "rendering" | "done" | "error";
-
-export interface RenderJob {
-  renderId: string;
-  jobId: string;
-  clipIndex: number;
-  status: RenderStatus;
-  progress: number;
-  outputUrl?: string;
-  error?: string;
-}
+import { executeRender, OUTPUT_DIR, type RenderJob } from "./render-worker.js";
 
 // In-memory render job map
-export const renderJobs = new Map<string, RenderJob>();
+const renderJobs = new Map<string, RenderJob>();
 
 // --- Render queue ---
 // Each render spins up headless Chrome × RENDER_CONCURRENCY tabs, so unlimited
@@ -55,7 +41,8 @@ function drainRenderQueue(): void {
 // --- Request validation schema ---
 
 const renderRequestSchema = z.object({
-  jobId: z.string().min(1),
+  // Names a folder under OUTPUT_DIR, so it must be a plain name.
+  jobId: z.string().regex(/^(?!\.{1,2}$)[^/\\]+$/),
   clipIndex: z.number().int().min(0),
   props: z.object({
     videoUrl: z.string(),
@@ -64,8 +51,6 @@ const renderRequestSchema = z.object({
     width: z.number().int().positive(),
     height: z.number().int().positive(),
     subtitles: z.any().nullable().optional(),
-    hook: z.any().nullable().optional(),
-    effects: z.any().nullable().optional(),
     sourceVideoUrl: z.string().nullable().optional(),
     framing: z.any().nullable().optional(),
   }),
@@ -77,7 +62,9 @@ const app = express();
 app.use(express.json({ limit: "10mb" }));
 
 const PORT = parseInt(process.env.PORT || "3100", 10);
-const OUTPUT_DIR = process.env.OUTPUT_DIR || "/output";
+// Loopback only by default: there is no login, and /output serves the user's
+// videos. Docker sets 0.0.0.0 so the backend container can reach it.
+const HOST = process.env.HOST || "127.0.0.1";
 
 // Serve video files from the shared output volume so Remotion can access them via HTTP.
 // The CORS header is required: @remotion/media decodes video with WebCodecs, which
@@ -119,7 +106,7 @@ app.post("/render", (req, res) => {
   }
 
   const { jobId, clipIndex, props } = parsed.data;
-  const renderId = uuidv4();
+  const renderId = randomUUID();
 
   const job: RenderJob = {
     renderId,
@@ -140,7 +127,7 @@ app.post("/render", (req, res) => {
   const resolveUrl = (url: string): string => {
     const match = url.match(/\/videos\/([^/]+)\/(.+)$/);
     if (!match) return url;
-    const resolved = `http://localhost:${PORT}/output/${match[1]}/${match[2]}`;
+    const resolved = `http://127.0.0.1:${PORT}/output/${match[1]}/${match[2]}`;
     console.log(`[render] Resolved video URL: ${url} -> ${resolved}`);
     return resolved;
   };
@@ -152,60 +139,29 @@ app.post("/render", (req, res) => {
   // Nested framing assets (music, b-roll) are also stored as relative
   // /videos/... URLs and must be absolutized for the SSR renderer, otherwise
   // they resolve against the wrong host and are silently dropped on export.
-  const resolvedFraming = props.framing
-    ? {
-        ...props.framing,
-        music:
-          props.framing.music &&
-          typeof props.framing.music === "object" &&
-          typeof props.framing.music.url === "string"
-            ? { ...props.framing.music, url: resolveUrl(props.framing.music.url) }
-            : props.framing.music,
-        broll: Array.isArray(props.framing.broll)
-          ? props.framing.broll.map((b: { url?: unknown }) =>
-              b && typeof b.url === "string" ? { ...b, url: resolveUrl(b.url) } : b
-            )
-          : props.framing.broll,
-        // Generic tracks (supersede music/broll) carry the same relative URLs.
-        overlays: Array.isArray(props.framing.overlays)
-          ? props.framing.overlays.map((o: { url?: unknown }) =>
-              o && typeof o.url === "string" ? { ...o, url: resolveUrl(o.url) } : o
-            )
-          : props.framing.overlays,
-        audio: Array.isArray(props.framing.audio)
-          ? props.framing.audio.map((a: { url?: unknown }) =>
-              a && typeof a.url === "string" ? { ...a, url: resolveUrl(a.url) } : a
-            )
-          : props.framing.audio,
-      }
-    : props.framing;
+  const fixUrl = <T extends { url?: unknown } | null | undefined>(item: T): T =>
+    typeof item?.url === "string" ? { ...item, url: resolveUrl(item.url) } : item;
+  const fixUrls = (items: unknown) => (Array.isArray(items) ? items.map(fixUrl) : items);
+  const framing = props.framing && {
+    ...props.framing,
+    music: fixUrl(props.framing.music),
+    broll: fixUrls(props.framing.broll),
+    // Generic tracks (supersede music/broll) carry the same relative URLs.
+    overlays: fixUrls(props.framing.overlays),
+    audio: fixUrls(props.framing.audio),
+  };
 
   // Queued render — runs in background when a slot frees up (MAX_RENDER_JOBS)
   enqueueRender(() =>
-    executeRender({
-      renderId,
-      jobId,
-      clipIndex,
-      props: {
-        videoUrl: resolvedVideoUrl,
-        durationInFrames: props.durationInFrames,
-        fps: props.fps,
-        width: props.width,
-        height: props.height,
-        subtitles: props.subtitles ?? null,
-        hook: props.hook ?? null,
-        effects: props.effects ?? null,
-        sourceVideoUrl: resolvedSourceVideoUrl,
-        framing: resolvedFraming ?? null,
-      },
-    }).catch((err) => {
-      console.error(`[render] Unhandled error for ${renderId}:`, err);
-      const existingJob = renderJobs.get(renderId);
-      if (existingJob) {
-        existingJob.status = "error";
-        existingJob.error =
-          err instanceof Error ? err.message : "Unknown error";
-      }
+    executeRender(job, {
+      videoUrl: resolvedVideoUrl,
+      durationInFrames: props.durationInFrames,
+      fps: props.fps,
+      width: props.width,
+      height: props.height,
+      subtitles: props.subtitles ?? null,
+      sourceVideoUrl: resolvedSourceVideoUrl,
+      framing: framing ?? null,
     })
   );
 
@@ -222,22 +178,8 @@ app.get("/render/:renderId", (req, res) => {
     return;
   }
 
-  const response: Record<string, unknown> = {
-    renderId: job.renderId,
-    status: job.status,
-  };
-
-  if (job.progress !== undefined) {
-    response.progress = job.progress;
-  }
-  if (job.outputUrl) {
-    response.outputUrl = job.outputUrl;
-  }
-  if (job.error) {
-    response.error = job.error;
-  }
-
-  res.json(response);
+  const { status, progress, outputUrl, error } = job;
+  res.json({ renderId, status, progress, outputUrl, error });
 });
 
 // --- Start server ---
@@ -247,8 +189,8 @@ async function main() {
   await initBundle();
   console.log("[render-service] Bundle ready.");
 
-  app.listen(PORT, () => {
-    console.log(`[render-service] Listening on port ${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`[render-service] Listening on ${HOST}:${PORT}`);
   });
 }
 

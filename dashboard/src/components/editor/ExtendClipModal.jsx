@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, AlertCircle, Plus, Minus, X } from 'lucide-react';
 import { getApiUrl } from '../../config';
+import { fmtTime } from '../translate/subtitleRules';
+import useEscape from './useEscape';
 
-const fmt = (t) => {
-    const s = Math.max(0, Math.round(t));
-    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+/** m:ss.t — the steppers move by half a second. */
+const fmtTenths = (sec) => {
+    const tenths = Math.round(sec * 10);
+    return `${fmtTime(tenths / 10, false)}.${tenths % 10}`;
 };
 
 const MAX_LEN = 120;
@@ -20,7 +23,7 @@ function Stepper({ label, value, edge, onStep }) {
             >
                 <Minus size={12} />
             </button>
-            <span className="text-sm text-fg tabular-nums w-14 text-center">{fmt(value)}</span>
+            <span className="text-sm text-fg tabular-nums w-16 text-center">{fmtTenths(value)}</span>
             <button
                 type="button"
                 onClick={() => onStep(edge, 0.5)}
@@ -46,7 +49,13 @@ export default function ExtendClipModal({ jobId, initialSec, usedRanges = [], on
     const [bounds, setBounds] = useState(null); // { start, end } fine-tuned seconds
     const videoRef = useRef(null);
     const listRef = useRef(null);
+    const dialogRef = useRef(null);
     const draggingRef = useRef(false); // mousedown on a segment -> drag extends the selection
+
+    useEscape(onClose);
+    // Take focus from the button that opened this, so keys reach the dialog and
+    // not the editor's shortcuts behind it.
+    useEffect(() => dialogRef.current.focus(), []);
 
     const originalUrl = getApiUrl(`/videos/${jobId}/original.mp4`);
 
@@ -161,9 +170,12 @@ export default function ExtendClipModal({ jobId, initialSec, usedRanges = [], on
         <div
             className="fixed inset-0 z-[100] bg-black/70 flex items-center justify-center px-4"
             onMouseDown={onClose}
+            onKeyDown={(e) => e.stopPropagation()}
         >
             <div
-                className="w-[900px] max-w-[calc(100vw-32px)] h-[600px] max-h-[calc(100vh-64px)] rounded-xl border border-edge bg-surface shadow-2xl flex flex-col overflow-hidden"
+                ref={dialogRef}
+                tabIndex={-1}
+                className="outline-none w-[900px] max-w-[calc(100vw-32px)] h-[600px] max-h-[calc(100vh-64px)] rounded-xl border border-edge bg-surface shadow-2xl flex flex-col overflow-hidden"
                 onMouseDown={(e) => e.stopPropagation()}
             >
                 <div className="flex items-center justify-between h-12 px-4 border-b border-edge shrink-0">
@@ -228,7 +240,7 @@ export default function ExtendClipModal({ jobId, initialSec, usedRanges = [], on
                                                 inSel ? 'bg-lime-300/20 border border-lime-300/40' : 'hover:bg-white/5 border border-transparent'
                                             }`}
                                         >
-                                            <span className="text-[10px] tabular-nums text-zinc-600 mr-2">[{fmt(seg.start)}]</span>
+                                            <span className="text-[10px] tabular-nums text-zinc-600 mr-2">[{fmtTime(seg.start, false)}]</span>
                                             {/* Opus-style orientation: white = already in the short, gray = not yet used; selecting brightens it */}
                                             <span className={`ph-mask text-xs ${inSel || used ? 'text-zinc-100' : 'text-zinc-500'}`}>
                                                 {seg.words.map((w) => w.text).join(' ')}

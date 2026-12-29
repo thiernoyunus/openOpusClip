@@ -5,8 +5,12 @@ import {
     MousePointer2, Undo2, Redo2, Magnet, Lock, Unlock, MoveHorizontal,
 } from 'lucide-react';
 import { getApiUrl } from '../../config';
+import { readJson, writeJson } from '../../lib/storage';
 import { EDITOR_FPS } from './EditorCanvas';
 import { useFilmstrip, useWaveform } from './useMediaStrips';
+import usePlayerFrame, { usePlayer } from './usePlayerFrame';
+import { LAYOUT_LABEL } from './useEditorState';
+import { dragPatch, MIN_AUDIO_LEN } from './timelineDrag';
 import {
     placedClips, outputToSource, clipAtOutputFrame, sourceRangeToOutputRuns,
 } from '@remotion-src/lib/edl';
@@ -24,8 +28,6 @@ import {
 const FILM_COUNT = 96; // thumbnails captured across the whole source
 const WAVE_BUCKETS = 1600; // waveform peaks across the whole source
 const MIN_CLIP_LEN = 2; // source frames — mirrors the reducer
-const MIN_ITEM_LEN = 2; // source frames — min length for a text/b-roll block
-const MIN_AUDIO_LEN = 2; // OUTPUT frames — min length for an audio block
 const SNAP_PX = 8; // snap when a dragged edge is within this many pixels of a candidate
 const MIN_PPS = 8;
 const MAX_PPS = 600;
@@ -37,7 +39,6 @@ const RULER_H = 26;
 const LANE_PAD = 12; // breathing room before frame 0
 const RIGHT_PAD = 64;
 const ROW_GAP = 4;
-const LAYOUT_LABEL = { fill: 'Fill', fit: 'Fit', split: 'Split', three: 'Three', four: 'Four', screenshare: 'Screen', gameplay: 'Gameplay' };
 
 // Palette (CapCut-like dark theme).
 const C = {
@@ -58,80 +59,10 @@ const clampPps = (z) => Math.max(MIN_PPS, Math.min(MAX_PPS, z));
 const ppsToSlider = (z) => Math.log(z / MIN_PPS) / Math.log(MAX_PPS / MIN_PPS);
 const sliderToPps = (v) => MIN_PPS * Math.pow(MAX_PPS / MIN_PPS, v);
 
-const readPref = (key, fallback) => {
-    try {
-        const v = localStorage.getItem(key);
-        return v == null ? fallback : JSON.parse(v);
-    } catch {
-        return fallback;
-    }
-};
-const writePref = (key, v) => {
-    try { localStorage.setItem(key, JSON.stringify(v)); } catch { /* ignore */ }
-};
-
 /** Resolve relative asset paths so waveform/filmstrip fetches work. */
-const mediaUrl = (url) => {
-    if (!url) return url;
-    if (/^https?:\/\//i.test(url) || url.startsWith('blob:') || url.startsWith('data:')) return url;
-    return getApiUrl(url);
-};
+const mediaUrl = (url) => url && getApiUrl(url);
 
 const isTyping = (t) => t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
-
-/**
- * Apply an in-progress drag to one source-anchored track item (text overlay /
- * b-roll), returning its patched { startFrame, endFrame } in SOURCE frames. The
- * dragged output delta is converted back to source via outputToSource at the
- * item's first output window, so the block follows the cursor on the OUTPUT axis
- * while staying anchored to content. Mirrors the clamp math used at commit.
- */
-function itemDragPatch(framing, item, drag, fps) {
-    const wins = sourceRangeToOutputRuns(framing, item.startFrame, item.endFrame, fps);
-    if (wins.length === 0) return { startFrame: item.startFrame, endFrame: item.endFrame };
-    const w = wins[0];
-    const d = drag.deltaOut || 0;
-    const dur = framing.source.durationFrames;
-    if (drag.kind === 'item-trim') {
-        if (drag.edge === 'in') {
-            let ns = outputToSource(framing, Math.max(0, w.outStart + d), fps);
-            ns = Math.max(0, Math.min(ns, item.endFrame - MIN_ITEM_LEN));
-            return { startFrame: ns, endFrame: item.endFrame };
-        }
-        let ne = outputToSource(framing, Math.max(0, w.outEnd + d), fps);
-        ne = Math.min(dur, Math.max(ne, item.startFrame + MIN_ITEM_LEN));
-        return { startFrame: item.startFrame, endFrame: ne };
-    }
-    // item-move: shift both edges by the same source delta, preserving length.
-    const len = item.endFrame - item.startFrame;
-    const nsStart = outputToSource(framing, Math.max(0, w.outStart + d), fps);
-    let start = item.startFrame + (nsStart - w.srcStart);
-    start = Math.max(0, Math.min(start, dur - len));
-    return { startFrame: start, endFrame: start + len };
-}
-
-/**
- * Apply an in-progress drag to one OUTPUT-anchored item (audio block, or an
- * overlay with anchor:'output'), returning its patched { startFrame, endFrame }
- * in OUTPUT frames. Left-trim outward is additionally clamped by how much
- * trimmed-off content actually exists (trimBefore): you can only reveal audio
- * that was previously trimmed away, not invent earlier content.
- */
-function audioDragPatch(item, drag, totalOut) {
-    const d = drag.deltaOut || 0;
-    if (drag.kind === 'item-trim') {
-        if (drag.edge === 'in') {
-            const contentStart = drag.lane === 'audio' ? item.startFrame - (item.trimBefore || 0) : 0;
-            const ns = Math.max(0, contentStart, Math.min(item.startFrame + d, item.endFrame - MIN_AUDIO_LEN));
-            return { startFrame: ns, endFrame: item.endFrame };
-        }
-        const ne = Math.min(totalOut, Math.max(item.endFrame + d, item.startFrame + MIN_AUDIO_LEN));
-        return { startFrame: item.startFrame, endFrame: ne };
-    }
-    const len = item.endFrame - item.startFrame;
-    const start = Math.max(0, Math.min(item.startFrame + d, totalOut - len));
-    return { startFrame: start, endFrame: start + len };
-}
 
 /**
  * Nearest snap candidate to any of the dragged edges, within SNAP_PX. Returns
@@ -166,7 +97,7 @@ function buildSnapCandidates(framing, fps, excludeId) {
         set.add(p.outStart);
         set.add(p.outStart + p.outDuration);
     }
-    for (const item of [...(framing.textOverlays || []), ...(framing.broll || []), ...(framing.overlays || [])]) {
+    for (const item of [...(framing.textOverlays || []), ...(framing.overlays || [])]) {
         if (item.id === excludeId) continue;
         if (item.anchor === 'output') {
             set.add(item.startFrame);
@@ -239,7 +170,7 @@ function applyDrag(clips, drag, totalSrc) {
  * Bottom-anchored waveform as one SVG path (cheap to draw, crisp at any zoom).
  * `peaks` are 0..1. Stretches to fill its box.
  */
-const Wave = React.memo(function Wave({ peaks, color = C.wave, className = '' }) {
+const Wave = React.memo(function Wave({ peaks, color = C.wave }) {
     const d = useMemo(() => {
         if (!peaks || peaks.length === 0) return '';
         let s = '';
@@ -252,7 +183,7 @@ const Wave = React.memo(function Wave({ peaks, color = C.wave, className = '' })
     if (!d) return null;
     return (
         <svg
-            className={`absolute inset-0 w-full h-full pointer-events-none ${className}`}
+            className="absolute inset-0 w-full h-full pointer-events-none"
             viewBox={`0 0 ${peaks.length} 100`}
             preserveAspectRatio="none"
             aria-hidden="true"
@@ -348,7 +279,8 @@ const ClipBlock = React.memo(function ClipBlock({
  * The original audio under one main-track clip (A1). Linked to the clip:
  * clicking selects that clip.
  */
-const SourceAudioBlock = React.memo(function SourceAudioBlock({ clipId, left, width, peaks, muted, selected, locked, onBodyDown }) {
+const SourceAudioBlock = React.memo(function SourceAudioBlock({ clipId, left, width, peaks: allPeaks, s0, s1, muted, selected, locked, onBodyDown }) {
+    const peaks = useMemo(() => fracSlice(allPeaks || [], s0, s1), [allPeaks, s0, s1]);
     return (
         <div
             onPointerDown={locked ? undefined : (e) => onBodyDown(clipId, e)}
@@ -368,7 +300,7 @@ const SourceAudioBlock = React.memo(function SourceAudioBlock({ clipId, left, wi
 });
 
 /**
- * One source-anchored item (text overlay / b-roll / overlay). The FIRST window
+ * One text or media overlay. The FIRST window
  * carries the drag/trim handles; later windows are faded echoes (no interaction).
  */
 const LaneBlock = React.memo(function LaneBlock({
@@ -464,23 +396,20 @@ const AudioBlock = React.memo(function AudioBlock({
  * `variant="head"` is the handle drawn in the sticky ruler.
  */
 const Playhead = React.memo(function Playhead({ playerRef, pxPerFrame, scrollRef, variant }) {
-    const [frame, setFrame] = useState(0);
-    useEffect(() => {
-        const p = playerRef.current;
-        if (!p) return undefined;
-        const onF = (e) => setFrame(e.detail.frame);
-        p.addEventListener('frameupdate', onF);
-        return () => p.removeEventListener('frameupdate', onF);
-    }, [playerRef]);
+    const frame = usePlayerFrame(playerRef);
+    // Read from a ref below: following the needle on a zoom would undo the
+    // zoom's own anchoring.
+    const pxPerFrameRef = useRef(pxPerFrame);
+    useEffect(() => { pxPerFrameRef.current = pxPerFrame; }, [pxPerFrame]);
 
     useEffect(() => {
         if (variant !== 'line') return;
         const el = scrollRef.current;
         if (!el) return;
-        const x = LANE_PAD + frame * pxPerFrame;
+        const x = LANE_PAD + frame * pxPerFrameRef.current;
         if (x < el.scrollLeft + 40) el.scrollLeft = Math.max(0, x - 40);
         else if (x > el.scrollLeft + el.clientWidth - 56) el.scrollLeft = x - el.clientWidth + 56;
-    }, [frame, pxPerFrame, scrollRef, variant]);
+    }, [frame, scrollRef, variant]);
 
     const left = LANE_PAD + frame * pxPerFrame;
     if (variant === 'head') {
@@ -507,7 +436,7 @@ const TrimIcon = ({ side }) => (
 );
 
 /** Small square icon button used in the toolbar and track heads. */
-const IconBtn = ({ onClick, disabled, active, title, children, danger, className = '' }) => (
+const IconBtn = ({ onClick, disabled, active, title, children, danger }) => (
     <button
         type="button"
         onClick={onClick}
@@ -523,7 +452,7 @@ const IconBtn = ({ onClick, disabled, active, title, children, danger, className
                     : danger
                         ? 'text-zinc-400 hover:text-red-400 hover:bg-white/5'
                         : 'text-zinc-400 hover:text-white hover:bg-white/5'
-        } ${className}`}
+        }`}
     >
         {children}
     </button>
@@ -549,10 +478,10 @@ export default function EditorTimeline({
     const [collapsed, setCollapsed] = useState(false);
     const [tool, setTool] = useState('select'); // 'select' | 'blade'
     const [bladeX, setBladeX] = useState(null); // px in content coords while the blade hovers
-    const [snapOn, setSnapOn] = useState(() => readPref('editorTimelineSnap', true));
+    const [snapOn, setSnapOn] = useState(() => readJson('editorTimelineSnap', true));
     const [locked, setLocked] = useState(() => new Set());
     const [timelineHeight, setTimelineHeight] = useState(() => {
-        const v = Number(readPref('editorTimelineHeight', DEFAULT_TL_HEIGHT));
+        const v = Number(readJson('editorTimelineHeight', DEFAULT_TL_HEIGHT));
         return clampHeight(Number.isFinite(v) && v ? v : DEFAULT_TL_HEIGHT);
     });
     const scrollRef = useRef(null);
@@ -573,7 +502,7 @@ export default function EditorTimeline({
     const totalSrc = framing.source.durationFrames;
     const pxPerFrame = pxPerSec / fps;
 
-    useEffect(() => writePref('editorTimelineSnap', snapOn), [snapOn]);
+    useEffect(() => writeJson('editorTimelineSnap', snapOn), [snapOn]);
 
     const resolvedSource = mediaUrl(sourceUrl);
     const thumbs = useFilmstrip(resolvedSource, FILM_COUNT);
@@ -650,12 +579,15 @@ export default function EditorTimeline({
     }, []);
 
     // --- Player sync (throttled readout; the needle has its own subscription) ---
+    const player = usePlayer(playerRef);
     useEffect(() => {
-        const p = playerRef.current;
+        const p = player;
         if (!p) return undefined;
+        setOutFrame(p.getCurrentFrame());
+        setPlaying(p.isPlaying());
         const onF = (e) => {
             const now = performance.now();
-            if (p.isPlaying?.() && now - outTickRef.current < 100) return;
+            if (p.isPlaying() && now - outTickRef.current < 100) return;
             outTickRef.current = now;
             setOutFrame(e.detail.frame);
         };
@@ -669,7 +601,7 @@ export default function EditorTimeline({
             p.removeEventListener('play', onPlay);
             p.removeEventListener('pause', onPause);
         };
-    }, [playerRef]);
+    }, [player]);
 
     const seekToOut = useCallback((out) => {
         const p = playerRef.current;
@@ -692,6 +624,16 @@ export default function EditorTimeline({
         const x = clientX - rect.left + el.scrollLeft - LANE_PAD;
         return Math.max(0, Math.min(Math.round(x / pxPerFrame), totalOut - 1));
     }, [pxPerFrame, totalOut]);
+
+    const itemsOf = useCallback(
+        (lane) => ({ audio: framing.audio, text: framing.textOverlays, overlay: framing.overlays }[lane] || []),
+        [framing.audio, framing.textOverlays, framing.overlays]
+    );
+    // The original audio is part of the main clips, so locking V1 locks A1 too.
+    const isLaneLocked = useCallback(
+        (lane) => locked.has(lane) || (lane === 'source' && locked.has('main')),
+        [locked]
+    );
 
     // --- Split / delete / duplicate ---
     const playClip = clipAtOutputFrame(framing, outFrame, fps);
@@ -758,42 +700,26 @@ export default function EditorTimeline({
     }, [playerRef, outFrame, selectedItem, framing, locked, fps, dispatch, seekToOut]);
 
     const selectedId = selectedIds[0] ?? null;
-    const canDeleteClip = selectedId && !locked.has('main') && framing.clips.length > 1 && framing.clips.some((c) => c.id === selectedId);
-    const canDeleteItem = selectedItem && (selectedItem.lane === 'audio' || selectedItem.lane === 'overlay') && !locked.has(selectedItem.lane);
+    const itemSelected = !!selectedItem && itemsOf(selectedItem.lane).some((x) => x.id === selectedItem.id);
+    const canDeleteItem = itemSelected && !locked.has(selectedItem.lane);
+    const canDeleteClip = !itemSelected && selectedId && !locked.has('main') && framing.clips.length > 1 && framing.clips.some((c) => c.id === selectedId);
     const canDelete = canDeleteItem || canDeleteClip;
     const canDuplicate = !!selectedId && !locked.has('main') && framing.clips.some((c) => c.id === selectedId);
 
     const handleDelete = useCallback(() => {
-        if (selectedItem && locked.has(selectedItem.lane)) return;
-        if (selectedItem?.lane === 'audio') {
-            dispatch({ type: 'REMOVE_AUDIO', id: selectedItem.id });
+        if (canDeleteItem) {
+            const type = { audio: 'REMOVE_AUDIO', overlay: 'REMOVE_OVERLAY', text: 'REMOVE_TEXT_OVERLAY' }[selectedItem.lane];
+            dispatch({ type, id: selectedItem.id });
             setSelectedItem(null);
-            return;
+        } else if (canDeleteClip) {
+            dispatch({ type: 'DELETE_CLIP', id: selectedId });
         }
-        if (selectedItem?.lane === 'overlay') {
-            dispatch({ type: 'REMOVE_OVERLAY', id: selectedItem.id });
-            setSelectedItem(null);
-            return;
-        }
-        if (selectedId && !locked.has('main') && framing.clips.length > 1) dispatch({ type: 'DELETE_CLIP', id: selectedId });
-    }, [selectedItem, selectedId, framing.clips.length, dispatch, locked]);
+    }, [canDeleteItem, canDeleteClip, selectedItem, selectedId, dispatch]);
 
     const duplicateClip = useCallback((id) => {
         const idx = framing.clips.findIndex((c) => c.id === id);
         if (idx === -1) return;
-        const c = framing.clips[idx];
-        dispatch({
-            type: 'INSERT_CLIP',
-            afterIndex: idx,
-            clip: {
-                sourceStart: c.sourceStart,
-                sourceEnd: c.sourceEnd,
-                layout: c.layout,
-                trackedFaceIds: [...c.trackedFaceIds],
-                cameraKeyframes: c.cameraKeyframes,
-                manualCrop: c.manualCrop,
-            },
-        });
+        dispatch({ type: 'INSERT_CLIP', afterIndex: idx, clip: framing.clips[idx] });
     }, [framing.clips, dispatch]);
 
     // --- Mute (real: drives the exported audio) ---
@@ -852,49 +778,47 @@ export default function EditorTimeline({
     }, [bladeFrameAt, audioItems, dispatch, splitMainAt]);
 
     // --- Drag (trim / reorder) + ruler scrub ---
-    const onBodyDown = useCallback((id, e) => {
-        if (e.button !== 0) return;
-        const nd = { kind: 'pending', id, startX: e.clientX };
+    const updateDrag = useCallback((nd) => {
         dragRef.current = nd;
         setDrag(nd);
-        try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
     }, []);
+    const beginDrag = useCallback((e, nd) => {
+        updateDrag(nd);
+        try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+    }, [updateDrag]);
 
+    const onBodyDown = useCallback((id, e) => {
+        if (e.button !== 0) return;
+        beginDrag(e, { kind: 'pending', id, startX: e.clientX });
+    }, [beginDrag]);
+
+    // Read the framing from a ref so this keeps one identity: a new one after
+    // every edit would re-render every clip block.
+    const framingRef = useRef(framing);
+    useLayoutEffect(() => { framingRef.current = framing; }, [framing]);
     const onTrimDown = useCallback((id, edge, e) => {
         e.stopPropagation();
         if (e.button !== 0) return;
-        const nd = { kind: 'trim', id, edge, startX: e.clientX, deltaSrc: 0, snapFrames: buildSnapCandidates(framing, fps, id), snapX: null };
-        dragRef.current = nd;
-        setDrag(nd);
-        try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
-    }, [framing, fps]);
+        beginDrag(e, { kind: 'trim', id, edge, startX: e.clientX, deltaSrc: 0, snapFrames: buildSnapCandidates(framingRef.current, fps, id), snapX: null });
+    }, [fps, beginDrag]);
 
     const rulerDown = useCallback((e) => {
         if (e.button !== 0) return;
         seekToOut(outFrameAtClientX(e.clientX));
-        const nd = { kind: 'scrub' };
-        dragRef.current = nd;
-        setDrag(nd);
-        try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
-    }, [seekToOut, outFrameAtClientX]);
+        beginDrag(e, { kind: 'scrub' });
+    }, [seekToOut, outFrameAtClientX, beginDrag]);
 
     const onItemBodyDown = useCallback((lane, itemId, e) => {
         if (e.button !== 0) return;
         e.stopPropagation();
-        const nd = { kind: 'item-pending', lane, itemId, startX: e.clientX, deltaOut: 0, snapFrames: buildSnapCandidates(framing, fps, itemId), snapX: null };
-        dragRef.current = nd;
-        setDrag(nd);
-        try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
-    }, [framing, fps]);
+        beginDrag(e, { kind: 'item-pending', lane, itemId, startX: e.clientX, deltaOut: 0, snapFrames: buildSnapCandidates(framing, fps, itemId), snapX: null });
+    }, [framing, fps, beginDrag]);
 
     const onItemTrimDown = useCallback((lane, itemId, edge, e) => {
         e.stopPropagation();
         if (e.button !== 0) return;
-        const nd = { kind: 'item-trim', lane, itemId, edge, startX: e.clientX, deltaOut: 0, snapFrames: buildSnapCandidates(framing, fps, itemId), snapX: null };
-        dragRef.current = nd;
-        setDrag(nd);
-        try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
-    }, [framing, fps]);
+        beginDrag(e, { kind: 'item-trim', lane, itemId, edge, startX: e.clientX, deltaOut: 0, snapFrames: buildSnapCandidates(framing, fps, itemId), snapX: null });
+    }, [framing, fps, beginDrag]);
 
     const onPointerMove = useCallback((e) => {
         const d = dragRef.current;
@@ -912,28 +836,16 @@ export default function EditorTimeline({
             if (!wantSnap || !dd.snapFrames) return { deltaOut, snapX: null };
             const playhead = Math.round(playerRef.current?.getCurrentFrame() ?? 0);
             const candidates = [...dd.snapFrames, playhead];
+            const item = itemsOf(dd.lane).find((x) => x.id === dd.itemId);
             let edges = null;
-            if (dd.lane === 'audio') {
-                const item = (framing.audio || []).find((a) => a.id === dd.itemId);
-                if (item) {
-                    const p = audioDragPatch(item, { ...dd, deltaOut }, totalOut);
-                    edges = dd.kind === 'item-trim' ? [dd.edge === 'in' ? p.startFrame : p.endFrame] : [p.startFrame, p.endFrame];
-                }
-            } else {
-                const list = dd.lane === 'text' ? framing.textOverlays : dd.lane === 'overlay' ? framing.overlays : framing.broll;
-                const item = (list || []).find((x) => x.id === dd.itemId);
-                if (item && item.anchor === 'output') {
-                    const p = audioDragPatch(item, { ...dd, deltaOut }, totalOut);
-                    edges = dd.kind === 'item-trim' ? [dd.edge === 'in' ? p.startFrame : p.endFrame] : [p.startFrame, p.endFrame];
-                } else if (item) {
-                    const p = itemDragPatch(framing, item, { ...dd, deltaOut }, fps);
+            if (item) {
+                const p = dragPatch(framing, item, { ...dd, deltaOut }, fps, totalOut);
+                let win = [p.startFrame, p.endFrame];
+                if (dd.lane !== 'audio' && item.anchor !== 'output') {
                     const wins = sourceRangeToOutputRuns(framing, p.startFrame, p.endFrame, fps);
-                    if (wins.length) {
-                        const a = wins[0].outStart;
-                        const b = wins[wins.length - 1].outEnd;
-                        edges = dd.kind === 'item-trim' ? [dd.edge === 'in' ? a : b] : [a, b];
-                    }
+                    win = wins.length ? [wins[0].outStart, wins[wins.length - 1].outEnd] : null;
                 }
+                edges = win && dd.kind === 'item-trim' ? [dd.edge === 'in' ? win[0] : win[1]] : win;
             }
             if (!edges) return { deltaOut, snapX: null };
             const best = bestSnap(edges, candidates, pxPerFrame);
@@ -947,16 +859,12 @@ export default function EditorTimeline({
             const dxi = e.clientX - d.startX;
             if (d.kind === 'item-pending' && Math.abs(dxi) < 4) return;
             const snapped = snapItem(d, Math.round(dxi / pxPerFrame));
-            const nd = { ...d, kind: 'item-move', deltaOut: snapped.deltaOut, snapX: snapped.snapX };
-            dragRef.current = nd;
-            setDrag(nd);
+            updateDrag({ ...d, kind: 'item-move', deltaOut: snapped.deltaOut, snapX: snapped.snapX });
             return;
         }
         if (d.kind === 'item-trim') {
             const snapped = snapItem(d, Math.round((e.clientX - d.startX) / pxPerFrame));
-            const nd = { ...d, deltaOut: snapped.deltaOut, snapX: snapped.snapX };
-            dragRef.current = nd;
-            setDrag(nd);
+            updateDrag({ ...d, deltaOut: snapped.deltaOut, snapX: snapped.snapX });
             return;
         }
         const dx = e.clientX - d.startX;
@@ -976,9 +884,7 @@ export default function EditorTimeline({
                     }
                 }
             }
-            const nd = { ...d, deltaSrc, snapX };
-            dragRef.current = nd;
-            setDrag(nd);
+            updateDrag({ ...d, deltaSrc, snapX });
         } else if (d.kind === 'pending' || d.kind === 'move') {
             if (d.kind === 'pending' && Math.abs(dx) < 4) return;
             const el = scrollRef.current;
@@ -986,11 +892,9 @@ export default function EditorTimeline({
             const x = e.clientX - rect.left + el.scrollLeft - LANE_PAD;
             const real = placedClips(framing, fps).filter((p) => p.clip.id !== d.id);
             const toIndex = real.filter((p) => (p.outStart + p.outDuration / 2) * pxPerFrame < x).length;
-            const nd = { ...d, kind: 'move', toIndex };
-            dragRef.current = nd;
-            setDrag(nd);
+            updateDrag({ ...d, kind: 'move', toIndex });
         }
-    }, [tool, bladeFrameAt, snapOn, pxPerFrame, srcFps, fps, framing, seekToOut, outFrameAtClientX, totalOut, totalSrc, playerRef]);
+    }, [tool, bladeFrameAt, snapOn, pxPerFrame, srcFps, fps, framing, itemsOf, updateDrag, seekToOut, outFrameAtClientX, totalOut, totalSrc, playerRef]);
 
     const endDrag = useCallback((e) => {
         const d = dragRef.current;
@@ -998,33 +902,17 @@ export default function EditorTimeline({
         setDrag(null);
         if (!d) return;
         if (d.kind === 'item-move' || d.kind === 'item-trim') {
-            if (d.lane === 'audio') {
-                // Trimming the LEFT edge also advances trimBefore so the sound
-                // stays put instead of sliding (CapCut behaviour).
-                const item = (framing.audio || []).find((a) => a.id === d.itemId);
-                if (item) {
-                    const p = audioDragPatch(item, d, totalOut);
-                    if (p.startFrame !== item.startFrame || p.endFrame !== item.endFrame) {
-                        const patch = { startFrame: p.startFrame, endFrame: p.endFrame };
-                        if (d.kind === 'item-trim' && d.edge === 'in') {
-                            patch.trimBefore = Math.max(0, (item.trimBefore || 0) + (p.startFrame - item.startFrame));
-                        }
-                        dispatch({ type: 'UPDATE_AUDIO', id: d.itemId, patch });
-                    }
-                }
-                return;
+            const item = itemsOf(d.lane).find((x) => x.id === d.itemId);
+            if (!item) return;
+            const patch = dragPatch(framing, item, d, fps, totalOut);
+            if (patch.startFrame === item.startFrame && patch.endFrame === item.endFrame) return;
+            // Trimming the LEFT edge of audio also advances trimBefore so the
+            // sound stays put instead of sliding (CapCut behaviour).
+            if (d.lane === 'audio' && d.kind === 'item-trim' && d.edge === 'in') {
+                patch.trimBefore = Math.max(0, (item.trimBefore || 0) + (patch.startFrame - item.startFrame));
             }
-            const list = d.lane === 'text' ? framing.textOverlays : d.lane === 'overlay' ? framing.overlays : framing.broll;
-            const item = (list || []).find((x) => x.id === d.itemId);
-            if (item) {
-                const patch = item.anchor === 'output'
-                    ? audioDragPatch(item, d, totalOut)
-                    : itemDragPatch(framing, item, d, fps);
-                if (patch.startFrame !== item.startFrame || patch.endFrame !== item.endFrame) {
-                    const type = d.lane === 'text' ? 'UPDATE_TEXT_OVERLAY' : d.lane === 'overlay' ? 'UPDATE_OVERLAY' : 'UPDATE_BROLL';
-                    dispatch({ type, id: d.itemId, patch });
-                }
-            }
+            const type = { audio: 'UPDATE_AUDIO', text: 'UPDATE_TEXT_OVERLAY', overlay: 'UPDATE_OVERLAY' }[d.lane];
+            dispatch({ type, id: d.itemId, patch });
             return;
         }
         if (d.kind === 'item-pending') {
@@ -1050,13 +938,13 @@ export default function EditorTimeline({
             const p = placedClips(framing, fps).find((pp) => pp.clip.id === d.id);
             if (p) seekToOut(Math.max(p.outStart, Math.min(f, p.outStart + p.outDuration - 1)));
         }
-    }, [framing, fps, dispatch, onSelect, seekToOut, onSelectTrackItem, totalOut, outFrameAtClientX]);
+    }, [framing, itemsOf, fps, dispatch, onSelect, seekToOut, onSelectTrackItem, totalOut, outFrameAtClientX]);
 
     // Click on empty lane space: deselect the lane item and move the playhead.
     const onLaneBackgroundDown = useCallback((laneId, e) => {
         if (e.button !== 0) return;
         if (tool === 'blade') {
-            if (locked.has(laneId)) return;
+            if (isLaneLocked(laneId)) return;
             e.stopPropagation();
             e.preventDefault();
             bladeCut(laneId, e);
@@ -1065,7 +953,7 @@ export default function EditorTimeline({
         if (e.target !== e.currentTarget) return;
         setSelectedItem(null);
         seekToOut(outFrameAtClientX(e.clientX));
-    }, [tool, locked, bladeCut, seekToOut, outFrameAtClientX]);
+    }, [tool, isLaneLocked, bladeCut, seekToOut, outFrameAtClientX]);
 
     // --- Resizable timeline height ---
     const onResizeDown = useCallback((e) => {
@@ -1090,7 +978,7 @@ export default function EditorTimeline({
         resizeRef.current = null;
         if (bodyRef.current) bodyRef.current.style.transition = '';
         setTimelineHeight(r.latest);
-        writePref('editorTimelineHeight', r.latest);
+        writeJson('editorTimelineHeight', r.latest);
     }, []);
 
     // Remember whether the last click was inside the timeline, so Delete only
@@ -1142,30 +1030,22 @@ export default function EditorTimeline({
     const draggingId = drag && (drag.kind === 'move' || drag.kind === 'trim') ? drag.id : null;
 
     // --- Lane items placed on the output axis ---
-    const patchedFrames = (item) =>
-        drag && drag.itemId === item.id && (drag.kind === 'item-move' || drag.kind === 'item-trim')
-            ? itemDragPatch(framing, item, drag, fps)
+    const liveFrames = (item, lane) =>
+        drag && drag.itemId === item.id && drag.lane === lane && (drag.kind === 'item-move' || drag.kind === 'item-trim')
+            ? dragPatch(framing, item, drag, fps, totalOut)
             : item;
-    const laneWindows = (items) =>
-        items.flatMap((item) => {
-            if (item.anchor === 'output') {
-                const eff = drag && drag.itemId === item.id && (drag.kind === 'item-move' || drag.kind === 'item-trim')
-                    ? audioDragPatch(item, drag, totalOut)
-                    : item;
-                return [{ item, w: { outStart: eff.startFrame, outEnd: eff.endFrame }, wi: 0 }];
-            }
-            const eff = patchedFrames(item);
-            return sourceRangeToOutputRuns(framing, eff.startFrame, eff.endFrame, fps).map((w, wi) => ({ item, w, wi }));
+    const laneWindows = (lane) =>
+        itemsOf(lane).flatMap((item) => {
+            const { startFrame, endFrame } = liveFrames(item, lane);
+            if (item.anchor === 'output') return [{ item, w: { outStart: startFrame, outEnd: endFrame }, wi: 0 }];
+            return sourceRangeToOutputRuns(framing, startFrame, endFrame, fps).map((w, wi) => ({ item, w, wi }));
         });
-    const textWindows = laneWindows(framing.textOverlays || []);
-    const brollWindows = laneWindows(framing.broll || []);
-    const overlayWindows = laneWindows(framing.overlays || []);
+    const textWindows = laneWindows('text');
+    const overlayWindows = laneWindows('overlay');
     const transitionsOn = !!(framing.transitions?.cutCrossfade || framing.transitions?.cutStyle);
 
     const audioBlocks = audioItems.map((item) => {
-        const eff = drag && drag.itemId === item.id && drag.lane === 'audio' && (drag.kind === 'item-move' || drag.kind === 'item-trim')
-            ? audioDragPatch(item, drag, totalOut)
-            : item;
+        const eff = liveFrames(item, 'audio');
         const name = item.url ? decodeURIComponent(item.url.split('/').pop() || '') : '';
         const len = eff.endFrame - eff.startFrame;
         return {
@@ -1184,10 +1064,7 @@ export default function EditorTimeline({
     // --- Tracks (top → bottom, CapCut order: text, overlays, main, audio) ---
     const tracks = [];
     if (textWindows.length) tracks.push({ id: 'text', badge: 'T1', label: 'Text', h: 30 });
-    const vTracks = [];
-    if (overlayWindows.length) vTracks.push({ id: 'overlay', label: 'Overlays', h: 34 });
-    if (brollWindows.length) vTracks.push({ id: 'broll', label: 'B-roll', h: 34 });
-    vTracks.forEach((t, i) => tracks.push({ ...t, badge: `V${vTracks.length - i + 1}` }));
+    if (overlayWindows.length) tracks.push({ id: 'overlay', badge: 'V2', label: 'Overlays', h: 34 });
     tracks.push({ id: 'main', badge: 'V1', label: 'Main', h: 62 });
     tracks.push({ id: 'source', badge: 'A1', label: 'Audio', h: 38, mute: true });
     // Like CapCut, the extra audio track only appears once something is on it.
@@ -1203,20 +1080,19 @@ export default function EditorTimeline({
     const blockWidth = (w) => Math.max(12, (w.outEnd - w.outStart) * pxPerFrame);
 
     const renderLane = (t) => {
-        const isLocked = locked.has(t.id);
+        const isLocked = isLaneLocked(t.id);
         switch (t.id) {
             case 'text':
-            case 'overlay':
-            case 'broll': {
-                const wins = t.id === 'text' ? textWindows : t.id === 'overlay' ? overlayWindows : brollWindows;
+            case 'overlay': {
+                const wins = t.id === 'text' ? textWindows : overlayWindows;
                 return wins.map(({ item, w, wi }) => (
                     <LaneBlock
                         key={`${item.id}-${wi}`}
                         lane={t.id}
                         itemId={item.id}
-                        label={t.id === 'text' ? (item.text || 'Text') : t.id === 'overlay' && item.kind === 'image' ? 'Image' : 'B-roll'}
+                        label={t.id === 'text' ? (item.text || 'Text') : item.kind === 'image' ? 'Image' : 'B-roll'}
                         maskLabel={t.id === 'text'}
-                        Icon={t.id === 'text' ? Type : t.id === 'overlay' && item.kind === 'image' ? ImageIcon : Clapperboard}
+                        Icon={t.id === 'text' ? Type : item.kind === 'image' ? ImageIcon : Clapperboard}
                         color={t.id === 'text' ? C.text : C.overlay}
                         left={LANE_PAD + w.outStart * pxPerFrame}
                         width={blockWidth(w)}
@@ -1278,7 +1154,9 @@ export default function EditorTimeline({
                         clipId={p.clip.id}
                         left={LANE_PAD + p.outStart * pxPerFrame}
                         width={Math.max(12, p.outDuration * pxPerFrame)}
-                        peaks={fracSlice(peaks || [], p.clip.sourceStart / totalSrc, p.clip.sourceEnd / totalSrc)}
+                        peaks={peaks}
+                        s0={p.clip.sourceStart / totalSrc}
+                        s1={p.clip.sourceEnd / totalSrc}
                         muted={sourceMuted}
                         selected={selectedIds.includes(p.clip.id)}
                         locked={isLocked}
@@ -1422,7 +1300,7 @@ export default function EditorTimeline({
                         <MoveHorizontal size={15} />
                     </IconBtn>
                     <span className="mx-1.5 h-4 w-px bg-white/10" />
-                    <IconBtn title={collapsed ? 'Show timeline' : 'Hide timeline'} active={false} onClick={() => setCollapsed((v) => !v)}>
+                    <IconBtn title={collapsed ? 'Show timeline' : 'Hide timeline'} onClick={() => setCollapsed((v) => !v)}>
                         <PanelBottomClose size={15} className={collapsed ? 'rotate-180' : ''} />
                     </IconBtn>
                 </div>
@@ -1471,17 +1349,15 @@ export default function EditorTimeline({
                                             {muteState[t.id] ? <VolumeX size={12} /> : <Volume2 size={12} />}
                                         </button>
                                     )}
-                                    {(
-                                        <button
-                                            type="button"
-                                            onClick={() => toggleLock(t.id)}
-                                            title={isLocked ? 'Unlock track' : 'Lock track (stops accidental edits)'}
-                                            aria-pressed={isLocked}
-                                            className={`w-5 h-5 rounded flex items-center justify-center hover:bg-white/10 ${isLocked ? 'text-amber-300' : 'text-zinc-500 hover:text-white'}`}
-                                        >
-                                            {isLocked ? <Lock size={11} /> : <Unlock size={11} />}
-                                        </button>
-                                    )}
+                                    <button
+                                        type="button"
+                                        onClick={() => toggleLock(t.id)}
+                                        title={isLocked ? 'Unlock track' : 'Lock track (stops accidental edits)'}
+                                        aria-pressed={isLocked}
+                                        className={`w-5 h-5 rounded flex items-center justify-center hover:bg-white/10 ${isLocked ? 'text-amber-300' : 'text-zinc-500 hover:text-white'}`}
+                                    >
+                                        {isLocked ? <Lock size={11} /> : <Unlock size={11} />}
+                                    </button>
                                 </div>
                             );
                         })}
@@ -1534,7 +1410,7 @@ export default function EditorTimeline({
                                     onPointerDown={(e) => onLaneBackgroundDown(t.id, e)}
                                 >
                                     {renderLane(t)}
-                                    {locked.has(t.id) && (
+                                    {isLaneLocked(t.id) && (
                                         <div
                                             className="absolute inset-0 z-[35] pointer-events-none"
                                             style={{ backgroundImage: 'repeating-linear-gradient(135deg, rgba(0,0,0,0.35) 0 6px, transparent 6px 12px)' }}

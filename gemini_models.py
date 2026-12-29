@@ -1,7 +1,5 @@
 """Shared Gemini model choices for the UI and backend request boundary."""
 
-import os
-import re
 from datetime import date
 
 
@@ -31,23 +29,13 @@ GEMINI_PRICING = {
 }
 
 
-def get_gemini_model(model_name=None):
-    """Return a well-formed model id from an explicit value or the environment."""
-    selected = model_name
-    if selected is None:
-        selected = os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
-    selected = str(selected).strip() or DEFAULT_GEMINI_MODEL
-    # The dashboard lists Google's live models, so any well-formed id is allowed;
-    # GEMINI_MODELS is only the recommended/fallback list.
-    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", selected):
-        raise ValueError(f"Unsupported Gemini model '{selected[:60]}'.")
-    return selected
-
-
-def get_gemini_pricing(model_name=None, as_of=None):
-    """Return the effective paid-tier input/output rates for a model and date."""
+def get_gemini_pricing(model_name, as_of=None):
+    """Return the effective paid-tier input/output rates for a model and date,
+    or None for a model without a known price."""
     pricing_date = as_of or date.today()
-    schedule = GEMINI_PRICING.get(model_name, GEMINI_PRICING[DEFAULT_GEMINI_MODEL])
+    schedule = GEMINI_PRICING.get(model_name)
+    if schedule is None:
+        return None
     for effective_date, rates in reversed(schedule):
         if pricing_date >= effective_date:
             return rates

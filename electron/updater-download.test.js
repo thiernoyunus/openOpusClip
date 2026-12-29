@@ -30,7 +30,7 @@ test('only one update attempt runs, and failures appear after its progress windo
   Object.assign(app, { isPackaged: false, getPath: () => '/tmp/update-test', getVersion: () => '1.0.24',
     quit() {}, requestSingleInstanceLock: () => true, setName() {}, whenReady: async () => {} });
   const autoUpdater = new EventEmitter();
-  Object.assign(autoUpdater, { setFeedURL() {}, checkForUpdates() { checks++; return Promise.resolve(); },
+  Object.assign(autoUpdater, { checkForUpdates() { checks++; return Promise.resolve(); },
     downloadUpdate() { downloads++; return new Promise((_resolve, reject) => { rejectDownload = reject; }); } });
   const originalLoad = Module._load;
   const originalResources = process.resourcesPath;
@@ -81,4 +81,9 @@ test('only one update attempt runs, and failures appear after its progress windo
   assert.equal(captured.filter(([event]) => event === 'desktop_updater_failed').length, 1);
   check();
   assert.equal(checks, 1, 'a new check is allowed after the error is dismissed');
+
+  autoUpdater.emit('error', new Error('offline'));
+  await tick();
+  assert.equal(errors.length, 2, 'a check the person asked for must say that it failed');
+  assert.match(errors[1].title, /Could not check for updates/);
 });

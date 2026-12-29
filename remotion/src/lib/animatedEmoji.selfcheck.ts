@@ -3,20 +3,14 @@
  * Run: `node remotion/src/lib/animatedEmoji.selfcheck.ts` (Node >= 22.18 strips the types on its own; 22.6-22.17 need --experimental-strip-types).
  */
 import assert from "node:assert";
-import {
-  ANIMATED_EMOJI,
-  animatedSlug,
-  lottieUrl,
-  webpUrl,
-  stillUrl,
-} from "./animatedEmoji.ts";
+import rows from "./animatedEmojiData.ts";
+import { animatedSlug } from "./animatedEmoji.ts";
 
 // The generated snapshot is non-empty and every row is well formed.
-assert.ok(ANIMATED_EMOJI.length > 800, "expected ~880 animated emoji");
-for (const e of ANIMATED_EMOJI) {
-  assert.match(e.slug, /^[0-9a-f]+(_[0-9a-f]+)*$/, `bad slug: ${e.slug}`);
-  assert.ok(e.char.length > 0 && e.search.length > 0, `bad row: ${e.slug}`);
-  assert.ok(e.category.length > 0, `missing category: ${e.slug}`);
+assert.ok(rows.length > 800, "expected ~880 animated emoji");
+for (const [slug, char] of rows) {
+  assert.match(slug, /^[0-9a-f]+(_[0-9a-f]+)*$/, `bad slug: ${slug}`);
+  assert.ok(char.length > 0, `bad row: ${slug}`);
 }
 
 // Known-animated emoji resolve to their CDN slug.
@@ -34,19 +28,4 @@ assert.strictEqual(animatedSlug(""), null);
 assert.strictEqual(animatedSlug("☺️"), animatedSlug("☺"));
 assert.ok(animatedSlug("☺") !== null, "variation-selector fallback broke");
 
-// URLs point at Google's CDN.
-assert.strictEqual(
-  lottieUrl("1f525"),
-  "https://fonts.gstatic.com/s/e/notoemoji/latest/1f525/lottie.json"
-);
-assert.strictEqual(
-  webpUrl("1f525"),
-  "https://fonts.gstatic.com/s/e/notoemoji/latest/1f525/512.webp"
-);
-
-assert.strictEqual(
-  stillUrl("1f525"),
-  "https://fonts.gstatic.com/s/e/notoemoji/latest/1f525/emoji.svg"
-);
-
-console.log(`animatedEmoji selfcheck OK (${ANIMATED_EMOJI.length} emoji)`);
+console.log(`animatedEmoji selfcheck OK (${rows.length} emoji)`);

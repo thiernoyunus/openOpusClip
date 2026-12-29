@@ -24,7 +24,6 @@ async function openApp(initialProjects = projects, { fastPolling = false } = {})
   const context = await browser.newContext({
     storageState: { cookies: [], origins: [{ origin: base.origin, localStorage: [
       { name: key, value: JSON.stringify(initialProjects) },
-      { name: 'openshorts_projects_migrated_v1', value: '1' },
     ] }] },
   });
   const state = { status: {}, deletion: {}, calls: [], acceptDeletion: true };

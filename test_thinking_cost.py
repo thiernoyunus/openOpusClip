@@ -22,3 +22,8 @@ def test_gemini_thinking_is_priced_as_output():
 ])
 def test_output_tokens_without_a_separate_count(usage, expected):
     assert llm.output_tokens(usage) == expected
+
+
+def test_a_gemini_model_without_a_known_price_has_no_estimate():
+    usage = SimpleNamespace(prompt_token_count=1000, candidates_token_count=200, thoughts_token_count=0)
+    assert llm.estimate_cost("gemini-3.1-pro-preview", usage) == (None, None, None, "unknown")

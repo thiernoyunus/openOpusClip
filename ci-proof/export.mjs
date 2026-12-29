@@ -15,6 +15,8 @@ execFileSync(bin('ffmpeg'), ['-v', 'error', '-y',
   '-map', '[v]', '-map', '[a]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16',
   '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv', '-c:a', 'aac', '-b:a', '192k', path.join(job, 'src.mp4')], { stdio: 'inherit' });
 
+execFileSync(bin('ffmpeg'), ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=f=523:d=7:r=44100', '-af', 'tremolo=f=5', path.join(job, 'music.mp3')]);
+execFileSync(bin('ffmpeg'), ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=s=400x300', '-frames:v', '1', path.join(job, 'pic.png')]);
 const words = 'this is a real export with captions on screen the whole time'.split(' ');
 const body = (layouts, { style = {}, hook = false } = {}) => {
   const per = N / layouts.length;
@@ -43,6 +45,12 @@ const CLIPS = {
   'moving camera': body(['pan']),
   'cuts between layouts': body(['fill', 'split', 'fit', 'pan'], { hook: true }),
 };
+// #280: what the fast way learned.
+const edit = (layouts, change, opt) => { const b = body(layouts, opt); change(b.props); return b; };
+CLIPS['music'] = edit(['fill'], (p) => { p.framing.music = { url: '/videos/job/music.mp3', volume: 0.3, originalVolume: 0.8 }; });
+CLIPS['image on top'] = edit(['fill', 'fit'], (p) => { p.framing.overlays = [{ id: 'o', kind: 'image', url: '/videos/job/pic.png', startFrame: 60, endFrame: 300, x: 0.3, y: 0.2, w: 0.4, h: 0.2 }]; });
+CLIPS['square'] = edit(['pan'], (p) => { p.height = 1080; });
+CLIPS['landscape'] = edit(['fill'], (p) => { p.width = 1920; p.height = 1080; });
 const temps = () => fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('openshorts-render-'));
 
 const render = async (b, during) => {
@@ -102,6 +110,29 @@ await session({}, async (a) => {
     back[n] = await render(b, during);
     const l = a.log().slice(from);
     check(`${n}: old way took over`, /fast export not possible|normal export: blend/.test(l) && facts(back[n].file).frames === N, `${back[n].s.toFixed(1)} s; ${(l.match(/not possible[^\n]*\n?[^\n]*|normal export:[^\n]*/) || [''])[0].slice(0, 200)}`);
+  }
+  // #281: exporting again.
+  const again = (change) => { const b = structuredClone(CLIPS['music']); change(b.props); return b; };
+  const base = await render(CLIPS['music']);
+  check('nothing changed: at once', base.s < 3, base.s.toFixed(1) + ' s');
+  say(`\n### Export again, music clip\n| Change | Again | In full | Similarity mean / worst |\n|---|---|---|---|\n| nothing | ${base.s.toFixed(1)} s | ${fast['music'].s.toFixed(1)} s | same file |`);
+  for (const [n, change] of [
+    ['one word', (p) => { p.subtitles.captions[50].text = 'Zebra!'; }],
+    ['volume', (p) => { p.subtitles.captions[50].text = 'Zebra!'; p.framing.music.originalVolume = 0.4; }],
+    ['end trimmed', (p) => { p.framing.clips[0].sourceEnd -= 45; p.durationInFrames -= 45; }],
+  ]) {
+    const from = a.log().length;
+    const q = await render(again(change));
+    const l = a.log().slice(from);
+    const m = l.match(/(\d+) of (\d+) frames made/);
+    const note = path.join(path.dirname(q.file), 'remotion_0.reuse.json');
+    const quick = path.join(keep, 'quick.mp4');
+    fs.copyFileSync(q.file, quick);
+    fs.rmSync(note);
+    const f = await render(again(change));
+    const s = ssim(quick, f.file), x = facts(quick), y = facts(f.file);
+    say(`| ${n} (${m?.[0]}) | ${q.s.toFixed(1)} s | ${f.s.toFixed(1)} s | ${s.mean.toFixed(4)} / ${s.min.toFixed(4)} |`);
+    check(`again, ${n}: copied most, same result`, m && +m[1] < +m[2] * 0.7 && !/could not/.test(l) && x.frames === y.frames && Math.abs(x.a - y.a) < 0.05 && s.min > 0.97, JSON.stringify([m?.[0], x, y, s]) + (l.match(/could not[^\n]*\n?[^\n]*/) || [''])[0]);
   }
   await wait(1000);
   check('no temporary folders left', temps().length === 0, temps().join());

@@ -1,47 +1,41 @@
-import { useRef, useState, useCallback, useEffect } from 'react';
+import { useRef, useState, useCallback } from 'react';
 import { X } from 'lucide-react';
-import { centerCrop } from '@remotion-src/lib/reframe';
+import useEscape from './useEscape';
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
 /**
- * Manual reframe window (Opus parity: crop icon / double-click → precise
- * framing). Shows the 16:9 SOURCE at a chosen frame with a draggable, resizable
- * crop rect locked to a target aspect — working directly in source coordinates,
- * so no inverse-crop math is needed.
+ * Manual reframe window (Opus parity: precise framing). Shows the 16:9 SOURCE
+ * at a chosen frame with a draggable, resizable crop rect locked to a target
+ * aspect — working directly in source coordinates, so no inverse-crop math is
+ * needed.
  *
- * Two modes, same component:
- * - Whole-clip (default): aspect 9:16, initial = the clip's manualCrop.
- * - Per-tile: pass `aspect` (the panel's crop aspect), `initialCrop` (the tile's
- *   current crop), `previewSec` (the live playhead), and `onReset` (clear tile).
+ * `aspect` is the pixel aspect (w/h) of the area being cropped for, `previewSec`
+ * the source moment to show, and `onReset` (null = nothing to reset) goes back
+ * to automatic framing.
  */
 export default function ManualCropModal({
     sourceUrl,
     source,
-    segment,
     onApply,
     onClose,
-    aspect = 9 / 16,
-    initialCrop = null,
-    previewSec = null,
-    title = 'Manual reframe',
-    subtitle = null,
-    aspectLabel = '9:16',
-    applyLabel = 'Apply crop',
-    onReset = null,
+    aspect,
+    initialCrop,
+    previewSec,
+    title,
+    subtitle,
+    aspectLabel,
+    onReset,
 }) {
-    const outputAspect = aspect; // crop rect pixel aspect (w/h)
     const containerRef = useRef(null);
     const dragRef = useRef(null); // {mode: 'move'|'resize', startX, startY, startCrop}
-    const [crop, setCrop] = useState(
-        initialCrop || segment.manualCrop || centerCrop(outputAspect, source.width, source.height)
-    );
+    const [crop, setCrop] = useState(initialCrop);
 
     const srcAspect = source.width / source.height;
     // Normalized width implied by a normalized height, preserving pixel aspect
     const widthForHeight = useCallback(
-        (h) => (h * source.height * outputAspect) / source.width,
-        [source.height, source.width, outputAspect]
+        (h) => (h * source.height * aspect) / source.width,
+        [source.height, source.width, aspect]
     );
 
     const startDrag = (e, mode) => {
@@ -79,7 +73,7 @@ export default function ManualCropModal({
             let w = widthForHeight(h);
             if (start.x + w > 1) {
                 w = 1 - start.x;
-                h = (w * source.width) / outputAspect / source.height;
+                h = (w * source.width) / aspect / source.height;
             }
             setCrop({ ...start, w, h });
         }
@@ -89,24 +83,15 @@ export default function ManualCropModal({
         dragRef.current = null;
     };
 
-    useEffect(() => {
-        const onKey = (e) => {
-            if (e.key === 'Escape') {
-                e.stopPropagation();
-                onClose();
-            }
-        };
-        window.addEventListener('keydown', onKey, true);
-        return () => window.removeEventListener('keydown', onKey, true);
-    }, [onClose]);
+    useEscape(onClose);
 
     return (
-        <div className="fixed inset-0 z-[140] bg-black/80 backdrop-blur-sm flex items-center justify-center p-6 animate-[fadeIn_0.15s_ease-out]">
+        <div className="fixed inset-0 z-[140] bg-black/80 backdrop-blur-sm flex items-center justify-center p-6 animate-[fadeIn_0.15s_ease-out]" onKeyDown={(e) => e.stopPropagation()}>
             <div className="bg-surface border border-edge rounded-2xl p-5 w-full max-w-3xl shadow-2xl" onClick={(e) => e.stopPropagation()}>
                 <div className="flex items-start justify-between mb-4">
                     <div>
                         <h3 className="ph-mask text-sm font-medium text-fg">{title}</h3>
-                        {subtitle && <p className="ph-mask text-xs text-muted mt-0.5 max-w-md leading-snug">{subtitle}</p>}
+                        <p className="ph-mask text-xs text-muted mt-0.5 max-w-md leading-snug">{subtitle}</p>
                     </div>
                     <button onClick={onClose} className="w-8 h-8 rounded-md flex items-center justify-center text-muted hover:text-fg hover:bg-white/5 shrink-0" aria-label="Close">
                         <X size={16} />
@@ -122,7 +107,7 @@ export default function ManualCropModal({
                     onPointerLeave={endDrag}
                 >
                     <video
-                        src={`${sourceUrl}#t=${(previewSec != null ? previewSec : (segment.sourceStart ?? segment.startFrame ?? 0) / source.fps).toFixed(2)}`}
+                        src={`${sourceUrl}#t=${previewSec.toFixed(2)}`}
                         preload="auto"
                         muted
                         playsInline
@@ -171,7 +156,7 @@ export default function ManualCropModal({
                         })}
                         className="px-3.5 py-2 rounded-lg text-xs font-medium bg-fg text-[#18181b] hover:bg-white transition-colors"
                     >
-                        {applyLabel}
+                        Apply crop
                     </button>
                 </div>
             </div>

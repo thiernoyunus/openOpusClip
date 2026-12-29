@@ -8,25 +8,18 @@
 // real record. Move this server-side if it ever has to follow the user
 // between machines.
 
+import { readJson, writeJson } from './storage.js';
+
 const KEY = 'openshorts_clip_state';
 const MAX_JOBS = 50;
 
 function readAll() {
-  try {
-    const raw = localStorage.getItem(KEY);
-    const obj = raw ? JSON.parse(raw) : {};
-    return obj && typeof obj === 'object' ? obj : {};
-  } catch {
-    return {};
-  }
+  const obj = readJson(KEY, {});
+  return obj && typeof obj === 'object' ? obj : {};
 }
 
 function write(all) {
-  try {
-    localStorage.setItem(KEY, JSON.stringify(Object.fromEntries(Object.entries(all).slice(-MAX_JOBS))));
-  } catch {
-    // localStorage full or unavailable — ignore
-  }
+  writeJson(KEY, Object.fromEntries(Object.entries(all).slice(-MAX_JOBS)));
 }
 
 /** Clip indexes on one of a job's lists ('scheduled' | 'picked'), ascending. */

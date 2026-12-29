@@ -1,5 +1,6 @@
 import React from 'react';
 import { Type, Plus, Trash2, Clock } from 'lucide-react';
+import { newUid } from '../translate/subtitleRules';
 
 const SIZES = ['S', 'M', 'L'];
 const COLORS = ['#FFFFFF', '#FFDD00', '#3dd68c', '#FF5C5C', '#000000'];
@@ -19,7 +20,7 @@ function TextPanel({ framing, dispatch, getCurrentSourceFrame }) {
         dispatch({
             type: 'ADD_TEXT_OVERLAY',
             overlay: {
-                id: `txt-${start}-${overlays.length}`,
+                id: newUid(),
                 text: 'Your text',
                 startFrame: start,
                 endFrame: end,
@@ -32,7 +33,19 @@ function TextPanel({ framing, dispatch, getCurrentSourceFrame }) {
         });
     };
 
-    const update = (id, patch) => dispatch({ type: 'UPDATE_TEXT_OVERLAY', id, patch });
+    const update = (id, patch) => dispatch({ type: 'UPDATE_TEXT_OVERLAY', id, patch, coalesce: `text:${id}:${Object.keys(patch)}` });
+    // Setting an edge past the other one moves the text there at its current
+    // length: a reversed range would never be drawn.
+    const setStart = (o) => {
+        const start = getCurrentSourceFrame();
+        const end = o.endFrame > start ? o.endFrame : Math.min(start + o.endFrame - o.startFrame, framing.source.durationFrames);
+        update(o.id, { startFrame: start, endFrame: end });
+    };
+    const setEnd = (o) => {
+        const end = Math.max(1, getCurrentSourceFrame());
+        const start = o.startFrame < end ? o.startFrame : Math.max(0, end - (o.endFrame - o.startFrame));
+        update(o.id, { startFrame: start, endFrame: end });
+    };
     const fmt = (f) => `${((f - (framing.clipInFrame ?? 0)) / srcFps).toFixed(1)}s`;
 
     return (
@@ -120,13 +133,13 @@ function TextPanel({ framing, dispatch, getCurrentSourceFrame }) {
                                 <Clock size={11} />
                                 <span>{fmt(o.startFrame)} → {fmt(o.endFrame)}</span>
                                 <button
-                                    onClick={() => update(o.id, { startFrame: getCurrentSourceFrame() })}
+                                    onClick={() => setStart(o)}
                                     className="ml-auto px-1.5 py-0.5 rounded bg-surface2 border border-edge hover:bg-white/5"
                                 >
                                     Set start
                                 </button>
                                 <button
-                                    onClick={() => update(o.id, { endFrame: getCurrentSourceFrame() })}
+                                    onClick={() => setEnd(o)}
                                     className="px-1.5 py-0.5 rounded bg-surface2 border border-edge hover:bg-white/5"
                                 >
                                     Set end

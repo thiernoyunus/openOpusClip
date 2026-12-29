@@ -5,8 +5,11 @@ import {
 } from 'lucide-react';
 import { getApiUrl } from '../../config';
 import { aiHeaders, hasAiKey } from '../../lib/aiSettings';
+import { readErrorMessage } from '../../lib/readErrorMessage';
+import { newUid } from '../translate/subtitleRules';
 import { outputDurationFrames } from '@remotion-src/lib/edl';
 import { EDITOR_FPS } from './EditorCanvas';
+import wordInVideo from './wordInVideo';
 
 const MAX_OVERLAY = 10;
 const MAX_AUDIO = 10;
@@ -42,26 +45,11 @@ function probeMediaDuration(tag, url) {
     });
 }
 
-async function readErrorMessage(res, fallback) {
-    try {
-        const data = await res.json();
-        if (data?.detail) {
-            return typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
-        }
-    } catch {
-        /* ignore */
-    }
-    return fallback;
-}
-
 // Module-scope so it's a stable component (not re-created each render).
 const AssetIcon = ({ kind, ...props }) => {
     const Cmp = kind === 'audio' ? Music : kind === 'image' ? ImageIcon : Clapperboard;
     return <Cmp {...props} />;
 };
-
-let _seq = 0;
-const newId = (p) => `${p}-${Date.now().toString(36)}-${(_seq++).toString(36)}`;
 
 const nameOf = (url) => {
     try {
@@ -79,7 +67,7 @@ const FILTERS = [
 ];
 
 /**
- * Unified Media panel (merges the old B-Roll + Audio tabs). One library lists
+ * Unified Media panel. One library lists
  * every uploaded asset — images/video live on framing.overlays[], audio on
  * framing.audio[] — behind All/Images/Videos/Audio filters. Selecting an asset
  * swaps the panel to that asset's own controls (placement for visual overlays,
@@ -113,6 +101,8 @@ function MediaPanel({ framing, dispatch, jobId, clipIndex, getCurrentSourceFrame
 
     // Pexels stock + AI b-roll (video only)
     const [key, setKey] = useState(() => localStorage.getItem('pexels_key') || '');
+    const [keyDraft, setKeyDraft] = useState('');
+    const [editingKey, setEditingKey] = useState(!key);
     const [query, setQuery] = useState('');
     const [results, setResults] = useState([]);
     const [loading, setLoading] = useState(false);
@@ -123,15 +113,21 @@ function MediaPanel({ framing, dispatch, jobId, clipIndex, getCurrentSourceFrame
     const overlaysAtCap = overlays.length >= MAX_OVERLAY;
     const audioAtCap = audio.length >= MAX_AUDIO;
 
-    const saveKey = (v) => {
-        setKey(v);
-        localStorage.setItem('pexels_key', v);
+    const saveKey = (e) => {
+        e.preventDefault();
+        const next = keyDraft.trim();
+        if (!next) return;
+        setKey(next);
+        localStorage.setItem('pexels_key', next);
+        setKeyDraft('');
+        setEditingKey(false);
+        setError(null);
     };
 
     const addOverlay = (kind, url, startFrame, endFrame) => {
         const start = Math.max(0, Math.min(startFrame, Math.max(0, srcDuration - 1)));
         const end = Math.max(start + 1, Math.min(endFrame, srcDuration));
-        const id = newId('ov');
+        const id = newUid();
         dispatch({
             type: 'ADD_OVERLAY',
             item: { id, kind, url, startFrame: start, endFrame: end, anchor: 'source', x: 0.5, y: 0.5, w: 1, h: 1, volume: 0, z: 0 },
@@ -143,7 +139,7 @@ function MediaPanel({ framing, dispatch, jobId, clipIndex, getCurrentSourceFrame
         const totalOut = Math.max(1, outputDurationFrames(framing, EDITOR_FPS));
         const startFrame = Math.max(0, Math.min(Math.round(playerRef?.current?.getCurrentFrame?.() ?? 0), totalOut - 1));
         const endFrame = Math.min(startFrame + Math.round(dur * EDITOR_FPS), totalOut);
-        const id = newId('audio');
+        const id = newUid();
         dispatch({
             type: 'ADD_AUDIO',
             item: { id, role: 'sfx', url, startFrame, endFrame: Math.max(endFrame, startFrame + 1), trimBefore: 0, volume: 0.8, loop: false, fadeInSec: 0, fadeOutSec: 0 },
@@ -161,20 +157,15 @@ function MediaPanel({ framing, dispatch, jobId, clipIndex, getCurrentSourceFrame
         }
         // Guess the track by extension and reject a full one BEFORE uploading —
         // the /asset endpoint writes accepted files to disk with no cleanup path,
-        // so a post-upload cap check would orphan the file. The server-side kind
-        // check below stays as defense-in-depth for extensionless/misnamed files.
+        // so a post-upload cap check would orphan the file.
         const ext = (file.name.match(/\.[^.]+$/) || [''])[0].toLowerCase();
         const looksAudio = AUDIO_EXTENSIONS.includes(ext);
         if (looksAudio && audioAtCap) {
             setUploadError(`Maximum ${MAX_AUDIO} audio items reached.`);
             return;
         }
-        if (!looksAudio && ext && overlaysAtCap) {
+        if (!looksAudio && overlaysAtCap) {
             setUploadError(`Maximum ${MAX_OVERLAY} visual items reached.`);
-            return;
-        }
-        if (audioAtCap && overlaysAtCap) {
-            setUploadError('Media limit reached — remove an item first.');
             return;
         }
         setUploading(true);
@@ -187,16 +178,12 @@ function MediaPanel({ framing, dispatch, jobId, clipIndex, getCurrentSourceFrame
             const { url, kind } = await res.json();
 
             if (kind === 'audio') {
-                if (audioAtCap) { setUploadError(`Maximum ${MAX_AUDIO} audio items reached.`); return; }
                 const dur = (await probeMediaDuration('audio', getApiUrl(url))) || 3;
                 setSelected({ track: 'audio', id: addAudio(url, dur) });
-            } else if (kind === 'video' || kind === 'image') {
-                if (overlaysAtCap) { setUploadError(`Maximum ${MAX_OVERLAY} visual items reached.`); return; }
+            } else {
                 const start = getCurrentSourceFrame();
                 const dur = kind === 'video' ? (await probeMediaDuration('video', getApiUrl(url))) || 4 : 4;
                 setSelected({ track: 'overlay', id: addOverlay(kind, url, start, start + Math.round(dur * srcFps)) });
-            } else {
-                setUploadError(`Unsupported file type: ${kind || 'unknown'}.`);
             }
         } catch (err) {
             setUploadError(err.message || 'Upload failed');
@@ -218,7 +205,7 @@ function MediaPanel({ framing, dispatch, jobId, clipIndex, getCurrentSourceFrame
         await uploadFile(e.dataTransfer?.files?.[0]);
     };
 
-    // --- Pexels stock video (unchanged behavior from the old B-Roll panel) ---
+    // --- Pexels stock video ---
     const searchPexels = async (q, perPage = 12) => {
         const res = await fetch(
             `https://api.pexels.com/videos/search?query=${encodeURIComponent(q)}&orientation=portrait&per_page=${perPage}`,
@@ -259,6 +246,11 @@ function MediaPanel({ framing, dispatch, jobId, clipIndex, getCurrentSourceFrame
             setAiError('Set your AI provider key in Settings');
             return;
         }
+        const words = captions.filter((w) => wordInVideo(framing, w));
+        if (words.length === 0) {
+            setAiError('No spoken words left in this clip');
+            return;
+        }
         setAiLoading(true);
         setAiError(null);
         try {
@@ -268,7 +260,7 @@ function MediaPanel({ framing, dispatch, jobId, clipIndex, getCurrentSourceFrame
                     'Content-Type': 'application/json',
                     ...aiHeaders(),
                 },
-                body: JSON.stringify({ words: captions.map((w) => ({ text: w.text, startMs: w.startMs })) }),
+                body: JSON.stringify({ words: words.map((w) => ({ text: w.text, startMs: w.startMs })) }),
             });
             if (!res.ok) throw new Error(await readErrorMessage(res, `Suggestion failed (${res.status})`));
             const { suggestions = [] } = await res.json();
@@ -370,20 +362,20 @@ function MediaPanel({ framing, dispatch, jobId, clipIndex, getCurrentSourceFrame
                                 Volume <span className="text-zinc-500 tabular-nums">({Math.round((item.volume ?? 0.8) * 100)}%)</span>
                             </span>
                             <input type="range" min={0} max={1} step={0.01} value={item.volume ?? 0.8}
-                                onChange={(e) => dispatch({ type: 'UPDATE_AUDIO', id: item.id, patch: { volume: Number(e.target.value) } })}
+                                onChange={(e) => dispatch({ type: 'UPDATE_AUDIO', id: item.id, patch: { volume: Number(e.target.value) }, coalesce: `volume:${item.id}` })}
                                 className="w-full accent-white" />
                         </div>
                         <div className="flex gap-2">
                             <label className="flex-1">
                                 <span className="block text-[11px] text-muted mb-1">Fade in (s)</span>
                                 <input type="number" min={0} max={5} step={0.1} value={item.fadeInSec ?? 0}
-                                    onChange={(e) => dispatch({ type: 'UPDATE_AUDIO', id: item.id, patch: { fadeInSec: Math.max(0, Math.min(5, Number(e.target.value) || 0)) } })}
+                                    onChange={(e) => dispatch({ type: 'UPDATE_AUDIO', id: item.id, patch: { fadeInSec: Math.max(0, Math.min(5, Number(e.target.value) || 0)) }, coalesce: `fadeInSec:${item.id}` })}
                                     className="w-full bg-surface2 border border-edge rounded-lg px-2 py-1 text-xs text-fg focus:outline-none focus:border-white/30" />
                             </label>
                             <label className="flex-1">
                                 <span className="block text-[11px] text-muted mb-1">Fade out (s)</span>
                                 <input type="number" min={0} max={5} step={0.1} value={item.fadeOutSec ?? 0}
-                                    onChange={(e) => dispatch({ type: 'UPDATE_AUDIO', id: item.id, patch: { fadeOutSec: Math.max(0, Math.min(5, Number(e.target.value) || 0)) } })}
+                                    onChange={(e) => dispatch({ type: 'UPDATE_AUDIO', id: item.id, patch: { fadeOutSec: Math.max(0, Math.min(5, Number(e.target.value) || 0)) }, coalesce: `fadeOutSec:${item.id}` })}
                                     className="w-full bg-surface2 border border-edge rounded-lg px-2 py-1 text-xs text-fg focus:outline-none focus:border-white/30" />
                             </label>
                         </div>
@@ -475,21 +467,31 @@ function MediaPanel({ framing, dispatch, jobId, clipIndex, getCurrentSourceFrame
                     Original audio <span className="text-zinc-500 tabular-nums">({Math.round(sourceVolume * 100)}%)</span>
                 </span>
                 <input type="range" min={0} max={1} step={0.01} value={sourceVolume}
-                    onChange={(e) => dispatch({ type: 'SET_SOURCE_VOLUME', volume: Number(e.target.value) })}
+                    onChange={(e) => dispatch({ type: 'SET_SOURCE_VOLUME', volume: Number(e.target.value), coalesce: 'sourceVolume' })}
                     className="w-full accent-white" />
             </div>
 
             {/* Stock video (Pexels) + AI b-roll */}
             <div className="mt-4 pt-3 border-t border-edge">
                 <p className="text-[10px] text-muted uppercase tracking-wide mb-2">Stock video (Pexels)</p>
-                {!key ? (
+                {editingKey ? (
                     <>
                         <div className="flex items-start gap-1.5 text-[11px] text-muted mb-2">
                             <KeyRound size={12} className="mt-0.5 shrink-0" />
                             Optional free Pexels key for stock video. Get one at pexels.com/api.
                         </div>
-                        <input type="password" data-posthog-sensitive="true" placeholder="Pexels API key" onChange={(e) => saveKey(e.target.value.trim())}
-                            className="w-full bg-surface2 border border-edge rounded-lg px-2 py-1.5 text-xs text-fg focus:outline-none focus:border-white/30" />
+                        <form onSubmit={saveKey} className="flex gap-1.5">
+                            <input type="password" data-posthog-sensitive="true" placeholder="Pexels API key" value={keyDraft} onChange={(e) => setKeyDraft(e.target.value)}
+                                className="flex-1 min-w-0 bg-surface2 border border-edge rounded-lg px-2 py-1.5 text-xs text-fg focus:outline-none focus:border-white/30" />
+                            <button type="submit" disabled={!keyDraft.trim()} className="px-2.5 rounded-lg bg-surface2 border border-edge text-xs text-fg hover:bg-white/5 disabled:opacity-40">
+                                Save
+                            </button>
+                            {key && (
+                                <button type="button" onClick={() => { setKeyDraft(''); setEditingKey(false); }} className="px-1 text-xs text-muted hover:text-fg">
+                                    Cancel
+                                </button>
+                            )}
+                        </form>
                     </>
                 ) : (
                     <>
@@ -521,6 +523,9 @@ function MediaPanel({ framing, dispatch, jobId, clipIndex, getCurrentSourceFrame
                                 </button>
                             ))}
                         </div>
+                        <button type="button" onClick={() => setEditingKey(true)} className="mt-2 text-[10px] text-muted hover:text-fg underline">
+                            Change Pexels key
+                        </button>
                     </>
                 )}
             </div>

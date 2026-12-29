@@ -16,10 +16,7 @@ ENV/
 .pytest_cache/
 
 # Node
-node_modules/
-remotion/node_modules/
-render-service/node_modules/
-dashboard/node_modules/
+**/node_modules
 
 # IDE
 .idea/
@@ -35,7 +32,7 @@ dashboard/node_modules/
 *.gif
 videos/
 
-# Model files (downloaded at build time)
+# Model files (downloaded on first use)
 *.pt
 
 # Docker
@@ -44,12 +41,18 @@ docker-compose.yml
 .dockerignore
 
 # Docs
-README.md
 *.md
 
+# Secrets and sign-in tokens
+**/.env
+.openopusclip/
+electron/certs/
 
-
-
-
-
-
+# Projects, caches and desktop builds
+output/
+uploads/
+.cache/
+.config/
+desktop-stage*/
+.desktop-build-cache/
+electron/dist/

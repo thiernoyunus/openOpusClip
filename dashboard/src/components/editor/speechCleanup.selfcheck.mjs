@@ -3,8 +3,8 @@
  * Run: `npm run test:cleanup` (from dashboard/).
  */
 import assert from 'node:assert';
-import { findFillers, summarizeFillers, detectFillerCuts, detectPauseCuts } from './speechCleanup.js';
-import { restoreRangeToClips } from './clipRestore.js';
+import { findFillers, summarizeFillers, detectFillerCuts, detectPauseCuts, visibleTranscriptPauses } from './speechCleanup.js';
+import { cutRangeFromClips, restoreRangeToClips } from './clipRestore.js';
 
 const w = (text, startMs, endMs) => ({ text, startMs, endMs });
 const words = [
@@ -29,7 +29,7 @@ const words = [
 
 // Only the ticked words become cuts.
 {
-    const framing = { captionsOriginFrame: 0, clipInFrame: 0, clipOutFrame: 60, source: { fps: 30, durationFrames: 60 } };
+    const framing = { captionsOriginFrame: 0, source: { fps: 30, durationFrames: 60 } };
     const cuts = detectFillerCuts(words, framing, new Set(['um', 'uh']));
     assert.strictEqual(cuts.length, 2);
     assert.deepStrictEqual(cuts[0], { startFrame: 0, endFrame: 7 });
@@ -39,15 +39,7 @@ const words = [
 const base = { layout: 'fill', trackedFaceIds: [0], cameraKeyframes: [], manualCrop: null };
 let n = 0;
 const makeId = () => `new-${n++}`;
-const cut = (clips, a, b) => clips.flatMap((c) => {
-    const lo = Math.max(c.sourceStart, a);
-    const hi = Math.min(c.sourceEnd, b);
-    if (hi <= lo) return [c];
-    return [
-        ...(lo > c.sourceStart ? [{ ...c, sourceEnd: lo }] : []),
-        ...(c.sourceEnd > hi ? [{ ...c, sourceStart: hi, id: makeId() }] : []),
-    ];
-});
+const cut = (clips, a, b) => cutRangeFromClips(clips, a, b, makeId);
 {
     const one = [{ ...base, id: 'a', sourceStart: 0, sourceEnd: 300 }];
     const holed = cut(one, 99, 121); // a padded filler cut
@@ -100,15 +92,31 @@ const cut = (clips, a, b) => clips.flatMap((c) => {
 
 // Pause cuts leave ~0.1s of air inside a sentence, ~0.15s after a sentence end.
 {
-    const framing = { clipInFrame: 0, source: { fps: 100, durationFrames: 1000 } };
+    const framing = { captionsOriginFrame: 0, source: { fps: 100, durationFrames: 1000 } };
     const cuts = detectPauseCuts([w('so', 0, 500), w('then', 1500, 1800), w('done.', 1800, 2000), w('Next', 3000, 3300)], framing, 300);
     assert.deepStrictEqual(cuts, [{ startFrame: 55, endFrame: 145 }, { startFrame: 208, endFrame: 293 }]);
 }
 
 // Arabic/Urdu sentence ends get the sentence margin too.
 {
-    const framing = { clipInFrame: 0, source: { fps: 100, durationFrames: 1000 } };
+    const framing = { captionsOriginFrame: 0, source: { fps: 100, durationFrames: 1000 } };
     assert.deepStrictEqual(detectPauseCuts([w('لماذا؟', 0, 500), w('لأن', 1500, 1800)], framing, 300), [{ startFrame: 57, endFrame: 143 }]);
+}
+
+// A gap of exactly the chosen length stays: the setting says "longer than".
+{
+    const framing = { captionsOriginFrame: 0, source: { fps: 100, durationFrames: 1000 } };
+    assert.deepStrictEqual(detectPauseCuts([w('so', 0, 500), w('then', 800, 900)], framing, 300), []);
+}
+
+// An added section starts at frame 200: the footage before it is no pause, and
+// words either side of it are not one phrase.
+{
+    const framing = { captionsOriginFrame: 0, sectionStarts: [200], source: { fps: 30, durationFrames: 500 } };
+    const across = [w('you', 1000, 1100), w('know', 6700, 6900), w('this', 8000, 8200)];
+    assert.deepStrictEqual(visibleTranscriptPauses(across, framing).map((p) => p.index), [1]);
+    assert.strictEqual(detectPauseCuts(across, framing).length, 1);
+    assert.deepStrictEqual(detectFillerCuts(across, framing), []);
 }
 
 console.log('speechCleanup selfcheck: ok');
