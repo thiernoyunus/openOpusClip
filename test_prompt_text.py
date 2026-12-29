@@ -44,19 +44,25 @@ def _json_values(prompt):
     return values
 
 
-def test_prompts_send_arabic_verbatim_and_same_data(monkeypatch):
-    sentences = main._build_sentence_transcript(TRANSCRIPT)
-    words = [[w["word"], round(w["start"], 2), round(w["end"], 2)] for w in WORDS]
-    cases = [
-        (main.get_viral_clips, [TEXT, words]),
-        (main.get_trailer_moments, [sentences]),
-    ]
-    for call, payloads in cases:
-        prompt = _capture_prompt(monkeypatch, call)
-        assert "\\u06" not in prompt
-        sent = _json_values(prompt)
-        for payload in payloads:
-            # What the model reads parses to exactly what the old escaped form did.
-            assert json.loads(json.dumps(payload)) in sent
-        for word in TEXT.split():
-            assert word in prompt
+def test_trailer_prompt_sends_arabic_verbatim_and_same_data(monkeypatch):
+    prompt = _capture_prompt(monkeypatch, main.get_trailer_moments)
+    assert "\\u06" not in prompt
+    # What the model reads parses to exactly what the old escaped form did.
+    assert json.loads(json.dumps(main._build_sentence_transcript(TRANSCRIPT))) in _json_values(prompt)
+
+
+def test_clip_prompt_sends_arabic_as_plain_timed_lines(monkeypatch):
+    monkeypatch.delenv("OPENSHORTS_WORD_PROMPT", raising=False)
+    prompt = _capture_prompt(monkeypatch, main.get_viral_clips)
+    assert "\\u06" not in prompt
+    assert "\n[0.00-1.90] السلام عليكم ورحمة الله.\n[2.00-3.40] كيف حالكم اليوم؟\n" in prompt
+    assert "WORDS_JSON" not in prompt and "word-level" not in prompt
+
+
+def test_old_clip_prompt_can_be_switched_back_on(monkeypatch):
+    monkeypatch.setenv("OPENSHORTS_WORD_PROMPT", "1")
+    prompt = _capture_prompt(monkeypatch, main.get_viral_clips)
+    assert "\\u06" not in prompt
+    sent = _json_values(prompt)
+    assert TEXT in sent
+    assert [[w["word"], round(w["start"], 2), round(w["end"], 2)] for w in WORDS] in sent

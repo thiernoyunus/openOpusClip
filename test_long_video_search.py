@@ -31,8 +31,7 @@ def ask(monkeypatch):
         def generate_content(model, contents, config=None):
             with lock:
                 prompts.append(contents)
-            words = json.JSONDecoder().raw_decode(contents.split("are seconds):\n", 1)[1])[0]
-            reply = answer(words[0][1], contents)
+            reply = answer(float(re.search(r"^\[([\d.]+)-", contents, re.M).group(1)), contents)
             usage = SimpleNamespace(prompt_token_count=100, candidates_token_count=10)
             return SimpleNamespace(text=json.dumps(reply), usage_metadata=usage)
 
