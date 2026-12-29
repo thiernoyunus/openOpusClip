@@ -109,6 +109,11 @@ PY_VERSION="3.11.15"
 PY_TARBALL="cpython-${PY_VERSION}+${PY_RELEASE}-${PY_ARCH}-apple-darwin-install_only.tar.gz"
 PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/${PY_RELEASE}/${PY_TARBALL}"
 
+# Oldest macOS the app promises to run on (mac.minimumSystemVersion in
+# electron/electron-builder.js). MLX 0.32.5 is the last release for macOS 14.
+MIN_MACOS="14"
+MLX_VERSION="0.32.5"
+
 # Static ffmpeg/ffprobe from ffmpeg.martin-riedl.de, pinned to a resolved
 # versioned build (8.1.2) per arch. NOTE: the arm64 and amd64 builds of the same
 # ffmpeg version carry DIFFERENT build ids, so the version segment is per-arch.
@@ -237,7 +242,28 @@ if [[ "${TARGET_ARCH}" == "x64" ]]; then
   PIP_ARGS+=(--constraint "${SCRIPT_DIR}/constraints-macos-x64.txt" --only-binary=:all:)
   info "using macOS x64 pip constraints (see scripts/desktop/constraints-macos-x64.txt)"
 fi
+# MLX (speech recognition on Apple Silicon) publishes one wheel per macOS version,
+# and pip picks the one for the Mac that builds the app. That wheel ends the
+# process on every older macOS. Install the wheel for the oldest macOS we support.
+if [[ "${TARGET_ARCH}" == "arm64" ]]; then
+  MLX_WHEELS="${CACHE}/mlx-${MLX_VERSION}-macos${MIN_MACOS}"
+  if [[ ! -d "${MLX_WHEELS}" ]]; then
+    rm -rf "${MLX_WHEELS}.tmp"
+    "${PYBIN}" -m pip download --no-deps --only-binary=:all: --python-version 3.11 \
+      --platform "macosx_${MIN_MACOS}_0_arm64" -d "${MLX_WHEELS}.tmp" \
+      "mlx==${MLX_VERSION}" "mlx-metal==${MLX_VERSION}"
+    mv "${MLX_WHEELS}.tmp" "${MLX_WHEELS}"
+  fi
+  # --force-reinstall: a reused stage can hold the same version for a newer macOS.
+  "${PYBIN}" -m pip install --no-deps --force-reinstall "${MLX_WHEELS}"/*.whl
+  # Also named below, so the big install keeps this version.
+  PIP_ARGS+=("mlx==${MLX_VERSION}")
+fi
 "${EMULATE[@]}" "${PYBIN}" -m pip install "${PIP_ARGS[@]}"
+
+# Stop here if any native library still needs a newer macOS than we promise.
+"${EMULATE[@]}" "${PYBIN}" "${SCRIPT_DIR}/check-min-macos.py" "${STAGE}/python" "${MIN_MACOS}" "${TARGET_ARCH}" \
+  || die "some native libraries need a newer macOS than ${MIN_MACOS}"
 
 # On Intel, torch and ctranslate2 (Whisper) each bring their own copy of Intel's
 # threading library, which ends the whole process as soon as a job uses both.
