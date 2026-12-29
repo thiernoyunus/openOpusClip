@@ -105,6 +105,13 @@ def test_more_clips_asks_less_where_clips_exist(ask):
     assert "MUST NOT be reused" not in prompts[1]
 
 
+def test_a_repeat_of_an_existing_clip_does_not_push_out_a_new_one(ask):
+    def answer(first, prompt):
+        return [clip(100, 90, 60), clip(140, 50, 40)] if first < 1 else []
+    shorts = ask(answer, exclude_ranges=[[100, 130]])[0]["shorts"]
+    assert [c["start"] for c in shorts] == [140]
+
+
 def test_only_as_many_clips_as_the_disk_holds():
     shorts = [clip(i * 100, length=44) for i in range(40)]  # 125 MB each
     gib = 1024 ** 3

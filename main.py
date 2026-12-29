@@ -2452,7 +2452,11 @@ def get_viral_clips(transcript_result, video_duration, max_retries=3,
             print(f"⚠️ {start / 60:.0f}-{end / 60:.0f} min could not be searched: {errors[-1]}")
         else:
             found.append(future.result())
-    shorts = _best_first([clip for result in found for clip in result['shorts']])
+    shorts = [clip for result in found for clip in result['shorts']]
+    if exclude_ranges:
+        # First, or a repeat of an existing clip could push out a new one near it.
+        shorts, _ = filter_excluded_overlaps(shorts, exclude_ranges)
+    shorts = _best_first(shorts)
     if not shorts:
         if errors:
             raise errors[0]
