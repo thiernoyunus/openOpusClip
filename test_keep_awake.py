@@ -25,7 +25,7 @@ def test_overlapping_jobs_share_one_hold(calls):
 
     async def run():
         slots = keep_awake.Semaphore(2)
-        await asyncio.gather(job(slots, 0.01), job(slots, 0.03), job(slots, 0.01))
+        await asyncio.gather(job(slots, 0.01), job(slots, 0.3), job(slots, 0.01))
     asyncio.run(run())
     assert calls == ["awake", "may sleep"]
 
