@@ -106,7 +106,7 @@ ASPECT_PRESETS = {
 }
 
 GEMINI_PROMPT_TEMPLATE = """
-You are a senior short-form video editor. Read the ENTIRE transcript and word-level timestamps to choose the 3–15 MOST VIRAL moments for TikTok/IG Reels/YouTube Shorts. Each clip must be between {min_len} and {max_len} seconds long.
+You are a senior short-form video editor. Read the ENTIRE transcript and word-level timestamps to choose {clip_goal} for TikTok/IG Reels/YouTube Shorts. Each clip must be between {min_len} and {max_len} seconds long.
 {user_focus}
 ⚠️ FFMPEG TIME CONTRACT — STRICT REQUIREMENTS:
 - Return timestamps in ABSOLUTE SECONDS from the start of the video (usable in: ffmpeg -ss <start> -to <end> -i <input> ...).
@@ -1952,12 +1952,12 @@ class ClipAnalysisError(Exception):
         self.model = _safe_diagnostic_value(model)
         super().__init__(message)
 
-def build_more_clips_prompt(exclude_ranges, base_prompt=""):
+def build_more_clips_prompt(exclude_ranges):
     """Compose the moment_prompt for 'generate more clips'.
 
     Lists the already-used [start, end] ranges (mm:ss for readability + raw
     seconds) and demands NEW, NON-OVERLAPPING moments. The model decides how
-    many strong moments remain — same 3–15 quality bar as a first pass, no padding.
+    many strong moments remain — same quality bar as a first pass, no padding.
     """
     def _fmt(t):
         t = max(0, int(round(t)))
@@ -1966,7 +1966,7 @@ def build_more_clips_prompt(exclude_ranges, base_prompt=""):
     ranges_block = "\n".join(
         f"  - {_fmt(s)}–{_fmt(e)} (seconds {s:.2f}–{e:.2f})" for s, e in exclude_ranges)
 
-    instruction = (
+    return (
         "GENERATE MORE CLIPS — the time ranges below were ALREADY turned into "
         "clips and MUST NOT be reused. Choose only NEW moments that do NOT "
         "overlap any of them:\n"
@@ -1975,10 +1975,6 @@ def build_more_clips_prompt(exclude_ranges, base_prompt=""):
         "Apply the same quality bar as a first pass — if only a few strong "
         "moments remain, return fewer; do NOT pad with weak picks."
     )
-
-    if base_prompt and base_prompt.strip():
-        return f"{base_prompt.strip()}\n\n{instruction}"
-    return instruction
 
 
 def filter_excluded_overlaps(shorts, exclude_ranges, overlap_threshold=0.2):
@@ -2290,26 +2286,93 @@ def _ask_ai_json(ai, client, prompt, parse, goal, max_retries=3, debug_dir=None)
     )
 
 
-def _clips_inside_video(clips_data, duration):
-    """Cut clips off at the end of the video and drop those that start there:
-    one that cannot be cut would fail the whole job. Changes clips_data in place."""
+def _clips_inside_video(clips_data, duration, first=0.0):
+    """Cut clips off at the end of the video and drop those that start there, or
+    before `first` seconds: one that cannot be cut would fail the whole job.
+    Changes clips_data in place."""
     inside = []
     for clip in clips_data['shorts']:
         start, end = max(0.0, clip['start']), min(clip['end'], duration)
-        if end - start >= min(1.0, clip['end'] - clip['start']):
+        if start >= first and end - start >= min(1.0, clip['end'] - clip['start']):
             inside.append({**clip, 'start': start, 'end': end})
         else:
             print(f"⚠️ Dropped a clip outside the video ({clip['start']}s - {clip['end']}s).")
     if not inside:
-        raise ReplyShapeError(f"every clip is outside the {duration:.1f}s video")
+        raise ReplyShapeError(f"every clip is outside {first:.1f}s - {duration:.1f}s")
     clips_data['shorts'] = inside
     return clips_data
 
 
+# Asked for the best clips of a whole long video, a model names about as many as
+# for a short one (8 for 94 minutes). So a long video is searched in parts.
+SEARCH_PART_SECONDS = 20 * 60
+SEARCH_WORKERS = 3
+# One answer about a whole video: more clips than this may not fit in the reply.
+MAX_CLIPS_PER_REPLY = 25
+
+
+def _clip_target(seconds, min_len, max_len):
+    """How many clips to ask for: one per 2 minutes, fewer when clips are long."""
+    return max(3, round(seconds / max(120, min_len + max_len)))
+
+
+def _search_parts(words, duration):
+    """[start, end] of the equal parts a video is searched in, without silent ones."""
+    count = max(1, math.ceil(duration / SEARCH_PART_SECONDS))
+    size = duration / count
+    parts = [(i * size, (i + 1) * size) for i in range(count)]
+    return [(a, b) for a, b in parts if any(a <= w[1] < b for w in words)]
+
+
+def _parse_part(text, first, last):
+    """parse_clip_response for one part, where "nothing good here" is an answer."""
+    value = _decode_first_json(text)
+    if value == [] or isinstance(value, dict) and any(value.get(k) == [] for k in _CLIP_LIST_KEYS):
+        return {'shorts': []}
+    return _clips_inside_video(parse_clip_response(text), last, first)
+
+
+def _clip_score(clip):
+    try:
+        score = float(clip.get('virality_score'))
+    except (TypeError, ValueError):
+        return 0.0
+    return score if math.isfinite(score) else 0.0
+
+
+def _best_first(shorts):
+    """Clips by score, without those that mostly repeat a better one."""
+    kept = []
+    for clip in sorted(shorts, key=_clip_score, reverse=True):
+        if not kept or filter_excluded_overlaps([clip], [(k['start'], k['end']) for k in kept])[0]:
+            kept.append(clip)
+    return kept
+
+
+def _add_costs(costs):
+    """One cost_analysis for several AI calls. An unknown price stays unknown."""
+    costs = [c for c in costs if c]
+    if not costs:
+        return None
+    total = dict(costs[0])
+    for key in ("input_tokens", "output_tokens", "input_cost", "output_cost", "total_cost"):
+        values = [c[key] for c in costs]
+        total[key] = None if None in values else sum(values)
+    for key in ("latency_ms", "attempts_used"):
+        total[key] = max(c[key] for c in costs)
+    return total
+
+
 def get_viral_clips(transcript_result, video_duration, max_retries=3,
                     min_clip_length=15, max_clip_length=60, moment_prompt="",
-                    debug_dir=None):
-    """Ask the selected AI model to identify timestamped viral moments."""
+                    debug_dir=None, exclude_ranges=(), user_request=""):
+    """Ask the selected AI model to identify timestamped viral moments.
+
+    A video over SEARCH_PART_SECONDS is searched part by part, so every part of it
+    gets clips. A user_request ("only the part about X", "give me 3 clips") is
+    about the whole video, so then the model sees all of it at once.
+    exclude_ranges are the [start, end] of clips that exist already.
+    """
     ai, client = _open_ai()
 
     # Extract words as compact [word, start, end] arrays (rounded to 2dp) —
@@ -2324,27 +2387,105 @@ def get_viral_clips(transcript_result, video_duration, max_retries=3,
                 continue
             words.append([word.get('word', ''), round(s, 2), round(e, 2)])
 
-    user_focus = ""
-    if moment_prompt and moment_prompt.strip():
+    user_request = (user_request or "").strip()
+    parts = _search_parts(words, video_duration)
+
+    def ask(client, goal, text, words, parse, ranges):
+        focus = [user_request] if user_request else []
+        if ranges:
+            focus.append(build_more_clips_prompt(ranges))
+        if moment_prompt and moment_prompt.strip():
+            focus.append(moment_prompt.strip())
         user_focus = (
             "\n🎯 USER FOCUS — PRIORITISE moments that match this request "
             "(they must still be genuinely engaging/clippable):\n"
-            f"\"{moment_prompt.strip()}\"\n"
+            "\"" + "\n\n".join(focus) + "\"\n"
+        ) if focus else ""
+        prompt = GEMINI_PROMPT_TEMPLATE.format(
+            clip_goal=goal,
+            video_duration=video_duration,
+            transcript_text=json.dumps(text, ensure_ascii=False),
+            words_json=json.dumps(words, separators=(',', ':'), ensure_ascii=False),
+            min_len=min_clip_length,
+            max_len=max_clip_length,
+            user_focus=user_focus,
         )
+        return _ask_ai_json(ai, client, prompt, parse, "identify clips", max_retries, debug_dir)
 
-    prompt = GEMINI_PROMPT_TEMPLATE.format(
-        video_duration=video_duration,
-        transcript_text=json.dumps(transcript_result['text'], ensure_ascii=False),
-        words_json=json.dumps(words, separators=(',', ':'), ensure_ascii=False),
-        min_len=min_clip_length,
-        max_len=max_clip_length,
-        user_focus=user_focus,
-    )
+    if user_request or len(parts) < 2:
+        most = min(MAX_CLIPS_PER_REPLY, max(15, _clip_target(video_duration, min_clip_length, max_clip_length)))
+        return ask(client, f"the 3–{most} MOST VIRAL moments", transcript_result['text'], words,
+                   lambda text: _clips_inside_video(parse_clip_response(text), video_duration),
+                   exclude_ranges)
 
-    return _ask_ai_json(
-        ai, client, prompt,
-        lambda text: _clips_inside_video(parse_clip_response(text), video_duration),
-        "identify clips", max_retries, debug_dir)
+    print(f"🔎 Searching the video in {len(parts)} parts...")
+
+    def search(part):
+        start, end = part
+        # A moment may run on into the next part.
+        last = min(video_duration, end + max_clip_length)
+        spoken = [w for w in words if w[2] > start and w[1] < last]
+        ranges = [r for r in exclude_ranges if r[1] > start and r[0] < last]
+        made = sum(1 for r in ranges if start <= r[0] < end)
+        target = max(3, _clip_target(end - start, min_clip_length, max_clip_length) - made)
+        goal = (
+            f"about {target} of the best moments. The transcript is ONE PART of a longer video, from "
+            f"{start:.0f} s to {last:.0f} s. Look for them from its start to its end: a strong statement, "
+            "a story, a lesson, a surprising fact or a full answer to a question each make a clip when a "
+            "viewer who has not seen the rest can follow it. Do not repeat a point. If fewer moments are "
+            "good enough, return fewer, or an empty list. Clips of other parts are ranked together with "
+            "these, so score strictly: 80 or more only for the rare moment that could stand out in the "
+            "whole video. Pick them"
+        )
+        result = ask(llm.make_client(ai), goal, " ".join(str(w[0]).strip() for w in spoken), spoken,
+                     lambda text: _parse_part(text, max(0.0, start - 5), last), ranges)
+        print(f"   {start / 60:.0f}-{end / 60:.0f} min: {len(result['shorts'])} clip(s)")
+        return result
+
+    found, errors = [], []
+    # A model on this computer answers one question at a time.
+    with ThreadPoolExecutor(max_workers=1 if llm.is_local(ai) else SEARCH_WORKERS) as pool:
+        futures = [pool.submit(search, part) for part in parts]
+    for (start, end), future in zip(parts, futures):
+        if future.exception():
+            errors.append(future.exception())
+            print(f"⚠️ {start / 60:.0f}-{end / 60:.0f} min could not be searched: {errors[-1]}")
+        else:
+            found.append(future.result())
+    shorts = [clip for result in found for clip in result['shorts']]
+    if exclude_ranges:
+        # First, or a repeat of an existing clip could push out a new one near it.
+        shorts, _ = filter_excluded_overlaps(shorts, exclude_ranges)
+    shorts = _best_first(shorts)
+    if not shorts:
+        if errors:
+            raise errors[0]
+        raise ClipAnalysisError("The AI model found no clips in this video.", 'provider_invalid_response',
+                                provider=ai.provider, model=ai.model)
+    result = {'shorts': shorts}
+    cost = _add_costs([r.get('cost_analysis') for r in found])
+    if cost:
+        result['cost_analysis'] = cost
+    return result
+
+
+# Disk space a clip may take: the editor's source (8 Mbit/s, 6 s longer) and the
+# finished clip (12 Mbit/s), see video_codec_args.
+CLIP_BYTES_PER_SECOND = 2_500_000
+DISK_RESERVE_BYTES = 2 * 1024 ** 3
+ALWAYS_TRY_CLIPS = 8
+
+
+def clips_that_fit(shorts, free_bytes):
+    """The first clips (the best ones) that fit on the disk. A full disk fails
+    the whole job, and a long video can ask for gigabytes."""
+    room = free_bytes - DISK_RESERVE_BYTES
+    for i, clip in enumerate(shorts):
+        room -= (clip['end'] - clip['start'] + 6) * CLIP_BYTES_PER_SECOND
+        if room < 0 and i >= ALWAYS_TRY_CLIPS:
+            return shorts[:i]
+    return shorts
+
 
 def _timed_words(transcript_result):
     """Every transcript word that has timestamps (bad ASR output can lack them)."""
@@ -3509,14 +3650,11 @@ if __name__ == '__main__':
         }]}
     else:
         # 4. Model analysis
-        moment_prompt = args.moment_prompt or ""
-        if exclude_ranges:
-            moment_prompt = build_more_clips_prompt(exclude_ranges, moment_prompt)
+        moment_prompt = ""
         if translate_clips:
             # The clips will be watched in the target language, so their
             # titles, hooks and descriptions should be too.
-            moment_prompt = (moment_prompt + "\n" if moment_prompt else "") + (
-                f"Write every title, hook text and description in {args.target_language}.")
+            moment_prompt = f"Write every title, hook text and description in {args.target_language}."
         try:
             report_stage("analyze", "start")
             clips_data = get_viral_clips(
@@ -3525,6 +3663,8 @@ if __name__ == '__main__':
                 max_clip_length=args.max_clip_length,
                 moment_prompt=moment_prompt,
                 debug_dir=output_dir,
+                exclude_ranges=exclude_ranges,
+                user_request=args.moment_prompt,
             )
         except Exception as e:
             fail_analysis(e, "Clip detection")
@@ -3562,6 +3702,13 @@ if __name__ == '__main__':
         print(f"🔥 Found {len(clips_data['shorts'])} viral clips!")
         if not args.skip_analysis:
             report_stage("analyze", "done")
+        if not saved_clips:
+            found = len(clips_data['shorts'])
+            clips_data['shorts'] = clips_that_fit(clips_data['shorts'], shutil.disk_usage(output_dir).free)
+            if len(clips_data['shorts']) < found:
+                # The app shows this line above the clips (projectHistory.js clipsNotice).
+                print(f"📦 Your disk is nearly full, so only the best {len(clips_data['shorts'])} of {found} clips "
+                      "are made. Free up space, then click Generate more clips.")
 
         # Translated clips: translate each chosen moment now, before the slow
         # cutting and reframing, so a translation problem fails fast.
