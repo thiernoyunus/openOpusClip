@@ -2,7 +2,6 @@
 
 import asyncio
 import contextlib
-import fcntl
 import json
 import os
 import subprocess
@@ -18,6 +17,8 @@ import httpx
 import app
 import ffmpeg_utils
 import main
+
+fcntl = ffmpeg_utils.fcntl  # None on Windows
 
 
 class RetryTestCase(unittest.TestCase):
@@ -368,7 +369,12 @@ class FinishClipsTests(RetryTestCase):
 
 @contextlib.contextmanager
 def fake_windows():
-    """Windows has no fcntl; its msvcrt.locking is played by a lock on the file."""
+    """Windows has no fcntl; its msvcrt.locking is played by a lock on the file.
+    On Windows itself nothing is faked."""
+    if not fcntl:
+        yield
+        return
+
     def locking(handle, _mode, _size):
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
