@@ -187,10 +187,11 @@ WRITE DOWN:
 1. people: everyone who speaks more than a few words: id (short, e.g. "host", "guest", "panelist1"), name (as it should be spelled, or null), role (host | guest | cohost | panelist), why_listen (their most specific credential, in a few words), labels (the speaker labels that are mostly this person, [] if there are none), clue (the sentence number that shows who they are).
 2. kind: "guest" when the episode is built around one or two people brought in as experts, "panel" when a group discusses and nobody is the main expert, "solo" for one voice.
 3. guest: the id of the main guest (null for panel or solo).
-4. topic: what the episode is about, in at most eight words. central_question: the one question it keeps coming back to.
+4. angles: three different trailers this episode could have, best first. An interview about someone's life or work touches ten subjects, and a trailer about all of them is about nothing. An angle is ONE tension that people outside the show would argue about: a contradiction, an accusation, a price someone paid, a belief most people hold that the guest says is wrong. For each: tension (one plain sentence, at most 15 words, that names both sides), opening (the sentence numbers [from, to] of the guest's hardest line on it), story ([from, to] of one thing that really happened and shows it), ending ([from, to] of a question about it and the start of the reply). Take only angles with a real story in them. Judge them by the opening line: would a stranger stop, or shrug? "We need more unity" is a shrug.
+   topic: the tension of the best angle, in at most eight words. central_question: the question that angle leaves open.
 5. skip: every sponsor read or ad, and the housekeeping (subscribe, welcome back, goodbye), as [from, to] sentence numbers. A host praising a product, offer or service with a link or code is an ad, even when it is the guest's.
 6. fixes: names, brands and terms the transcript clearly misheard, as {{"heard": "...", "correct": "..."}}, one word each. Only when you are sure from the title or the context.
-7. candidates: the 35 to 45 strongest lines from the beginning, middle AND end of the episode. For each: from, to (sentence numbers, 1 to 5 sentences in a row that build one point), who (the id of the person speaking), job, why (at most 10 words).
+7. candidates: the 35 to 45 strongest lines from the beginning, middle AND end of the episode. At least 20 of them belong to the best angle, including its opening, story and ending; the rest are the strongest lines on the other two. For each: from, to (sentence numbers, 1 to 5 sentences in a row that build one point), who (the id of the person speaking), job, why (at most 10 words).
 
 JOBS a line can do (find at least two for each, and at least five hooks):
 - hook: the line nobody expects from this person. Bold, specific, about the topic, and clear to a stranger with no setup.
@@ -208,17 +209,17 @@ JOBS a line can do (find at least two for each, and at least five hooks):
 TRANSCRIPT
 {transcript}
 
-Return ONLY valid JSON: an object with the keys people, kind, guest, topic, central_question, skip, fixes, candidates."""
+Return ONLY valid JSON: an object with the keys people, kind, guest, angles, topic, central_question, skip, fixes, candidates."""
 
 RULES = """HOW THE REAL TRAILERS ARE BUILT (measured on five of them)
 1. OPENING, 10 to 20 seconds. The boldest claim, and then the two to four sentences that push it further, straight on, by the same person. One idea that grows, not a string of one-liners. The host may cut in with a short doubt ("Can they really do that?" "Absolutely. And I'll tell you how we know.").
 2. WHO THIS IS, 3 to 8 seconds: a name with a result or years of experience, said by the host, or by the guest in their own words ("I spent fifteen years in...").
 3. ONE STORY OR ONE USEFUL IDEA, 10 to 20 seconds: a real thing that happened, or a rule the viewer can use, told so it makes sense. Include the turn: the doubt, the cost, the admission.
-4. RAPID QUESTIONS, 6 to 15 seconds. The host asks two to four short questions from different places in the episode, back to back, with no answers. This is what makes people need the episode.
-5. THE CUT TO BLACK, 2 to 6 seconds: the biggest question and the first words of the reply ("Number one, incredibly important, is..."), or a short answer that opens a bigger question ("Yes." "Why?").
+4. RAPID QUESTIONS, 6 to 15 seconds. The host asks two to four short questions from different places in the episode, back to back, with no answers. This is what makes people need the episode. Each one presses on the same tension or on the guest ("How do you deal with the haters?"); never a biography question ("when did you decide to go abroad?"), never half a question.
+5. THE CUT TO BLACK, 2 to 6 seconds: the biggest question and the first words of the reply ("Number one, incredibly important, is..."), or a short answer that opens a bigger question ("Yes." "Why?"). The reply must be the one really given to that question, stopped before it says the answer.
 
 RULES
-- ONE TOPIC. Every line is about the topic above. A great line about something else is cut.
+- ONE TOPIC. Every line is about the topic above, and pushes the same tension further. A great line about something else is cut, even a moving one. Test: could you say in one sentence what this trailer is about?
 - FEW THREADS, NOT MANY CLIPS. Parts 1 and 3 each come from ONE place in the episode: take sentences that really followed each other, so it flows like talk. Do not jump to a new subject every line.
 - Read it in order as a script: a stranger with no video must never get lost. A line with "this", "that", "he" or "it" is only allowed when the line before says what is meant.
 - {lead_rule}
@@ -306,6 +307,8 @@ def _span(item, count):
 
 def parse_notes(reply, sentences):
     """Check and tidy the reading notes. Raises ValueError when unusable."""
+    if isinstance(reply, list) and len(reply) == 1:
+        reply = reply[0]  # some models wrap the object in a list
     if not isinstance(reply, dict):
         raise ValueError("the episode notes are not a JSON object")
     count = len(sentences)
@@ -337,6 +340,14 @@ def parse_notes(reply, sentences):
         guest = next((k for k, p in people.items() if p['role'] == 'guest'), '')
     if kind not in ('guest', 'panel', 'solo') or (kind == 'guest' and not guest):
         kind = 'solo' if len(people) == 1 else 'panel'
+    # The best angle's own lines go in front of the editor even when the model
+    # forgot to list them as candidates.
+    angles = [a for a in reply.get('angles') or [] if isinstance(a, dict) and a.get('tension')]
+    for part, job in (('opening', 'hook'), ('story', 'value'), ('ending', 'cliffhanger')) if angles else ():
+        span = _span(angles[0].get(part), count)
+        if span and span[1] - span[0] <= 12 and not skip.intersection(range(span[0], span[1] + 1)):
+            candidates.append({'from': span[0], 'to': span[1], 'who': guest if job != 'cliffhanger' else 'host, then guest',
+                               'job': job, 'why': f'the {part} of the best angle'})
     fixes = {}
     for f in reply.get('fixes') or []:
         heard, correct = (str(f.get(k) or '').strip() for k in ('heard', 'correct')) \
@@ -346,7 +357,7 @@ def parse_notes(reply, sentences):
                 None, norm(heard), norm(correct)).ratio() >= 0.4:
             fixes[norm(heard)] = correct
     return {'people': people, 'kind': kind, 'guest': guest if kind == 'guest' else None,
-            'topic': str(reply.get('topic') or ''), 'question': str(reply.get('central_question') or ''),
+            'topic': str(reply.get('topic') or ''), 'angles': [str(a['tension']) for a in angles], 'question': str(reply.get('central_question') or ''),
             'skip': skip, 'fixes': fixes, 'candidates': candidates}
 
 
@@ -517,6 +528,8 @@ def find_problems(moments, notes, sentences, words, target):
                        "biggest question, or on that question and the first sentence of the reply.")
         elif norm(reply.split()[0]) in ANSWER_OPENERS:
             out.append(f"The ending gives the answer away ({quote(last)}). Stop on the question.")
+        elif len(reply.split()) < 3:
+            out.append(f"The last reply says nothing yet ({quote(last)}). Add its first real words, or end on the question.")
         elif len(reply.split()) > 30:
             out.append("The last reply runs too long. Keep only its first sentence, then cut to black.")
         elif not asked and moments[-2]['who'] == last['who'] and notes['kind'] != 'solo':
@@ -526,7 +539,7 @@ def find_problems(moments, notes, sentences, words, target):
 
     if len(last['text'].split()) < 9 and re.search(r"(great|good|interesting|amazing) question", last['text'].lower()):
         out.append(f"The last line is politeness ({quote(last)}). End on the question, or on a reply that starts to answer it.")
-    host_questions = [m for m in moments if is_question(m['text']) and m['who'] != notes['guest']]
+    host_questions = [m for m in moments if (is_question(m['text']) or m['job'] == 'question') and m['who'] != notes['guest']]
     if notes['kind'] == 'guest' and target >= 50 and len(host_questions) < 3 and sum(
             c['job'] == 'question' for c in notes['candidates']) >= 3:
         out.append(f"Only {len(host_questions)} question(s) from the host. Put two to four short ones back to back near the end.")
@@ -536,10 +549,12 @@ def find_problems(moments, notes, sentences, words, target):
     if unknown and notes['people']:
         out.append(f"Unknown person id: {', '.join(unknown)}. Use the ids in the people list.")
     if notes['kind'] != 'solo':
-        for k in range(n - 2):
-            run = moments[k:k + 3]
-            if who[k] == who[k + 1] == who[k + 2] and not all(is_question(m['text']) for m in run):
-                out.append(f"Moments {k + 1} to {k + 3} are all {who[k]}. Bring in another voice between them.")
+        # Three in a row is how the openings are built, and the host's questions
+        # are stacked on purpose.
+        for k in range(n - 3):
+            run = moments[k:k + 4]
+            if len(set(who[k:k + 4])) == 1 and not all(is_question(m['text']) or m['job'] == 'question' for m in run):
+                out.append(f"Moments {k + 1} to {k + 4} are all {who[k]}. Bring in another voice between them.")
                 break
     if notes['kind'] == 'guest':
         guests = {notes['guest'], *(k for k, p in notes['people'].items() if p['role'] == 'guest')}
@@ -657,7 +672,8 @@ def make_trailer(ask, words, duration, target, lo, hi, title='', notes='', langu
           f"{', with speaker labels' if labelled else ', working out who speaks from the words'})...")
     story = ask(READ_PROMPT.format(brief=brief, label_note=label_note, transcript=as_lines(sentences)),
                 lambda r: parse_notes(r, sentences), "read the episode")
-    print(f"   🗣️  {story['kind']} episode about: {story['topic']}")
+    print(f"   🗣️  {story['kind']} episode. The trailer is about: {story['topic']}"
+          + ''.join(f"\n      angle: {a}" for a in story['angles']))
     print('      ' + _people_text(story).replace('\n', '\n      '))
 
     lead = (LEAD_GUEST.format(guest=story['people'][story['guest']]['name'] or 'The guest')
@@ -703,5 +719,5 @@ def make_trailer(ask, words, duration, target, lo, hi, title='', notes='', langu
         print(f"   ⚠️  Still open: {p}")
     return {'pieces': to_pieces(best, words, story['fixes']), 'script': script_text(best), 'moments': len(best),
             'costs': [r['cost_analysis'] for r in replies if r.get('cost_analysis')],
-            'notes': {k: story[k] for k in ('kind', 'guest', 'topic', 'question', 'people')},
+            'notes': {k: story[k] for k in ('kind', 'guest', 'topic', 'question', 'angles', 'people')},
             'history': history, 'problems': broken}
