@@ -394,8 +394,10 @@ const AudioBlock = React.memo(function AudioBlock({
  * per-frame playback re-renders only these, never the lanes.
  * `variant="line"` is the needle through the tracks (and owns auto-scroll);
  * `variant="head"` is the handle drawn in the sticky ruler.
+ * Not memoized: a new aspect ratio mounts a new player without changing any
+ * prop here, and usePlayerFrame only finds that player when this re-renders.
  */
-const Playhead = React.memo(function Playhead({ playerRef, pxPerFrame, scrollRef, variant }) {
+function Playhead({ playerRef, pxPerFrame, scrollRef, variant }) {
     const frame = usePlayerFrame(playerRef);
     // Read from a ref below: following the needle on a zoom would undo the
     // zoom's own anchoring.
@@ -420,8 +422,8 @@ const Playhead = React.memo(function Playhead({ playerRef, pxPerFrame, scrollRef
             </div>
         );
     }
-    return <div className="absolute top-0 bottom-0 w-px bg-white pointer-events-none z-40 shadow-[0_0_4px_rgba(255,255,255,0.4)]" style={{ left }} />;
-});
+    return <div data-playhead className="absolute top-0 bottom-0 w-px bg-white pointer-events-none z-40 shadow-[0_0_4px_rgba(255,255,255,0.4)]" style={{ left }} />;
+}
 
 /**
  * CapCut's Q / W icons: two brackets meeting at the playhead, the side that
