@@ -45,3 +45,4 @@ jobs:
             (cd wt; python -m pytest -q "$@" 2>&1 | grep -v Warning | tail -60) | tee out.txt; grep -qE "^[0-9]+ passed" out.txt && ! grep -q "failed" out.txt || rc=1
           done
           exit $rc
+# again
