@@ -179,7 +179,7 @@ function App() {
   const showRenderedClip = (clip, videoUrl, editedAt) => setResults((r) => (r?.clips ? {
     ...r,
     clips: r.clips.map((c) => (c.framing_url && c.framing_url === clip.framing_url
-      ? { ...c, video_url: videoUrl, ...(editedAt ? { rendered_edited_at: editedAt } : {}) }
+      ? { ...c, video_url: videoUrl, unmade: false, ...(editedAt ? { rendered_edited_at: editedAt } : {}) }
       : c)),
   } : r));
 
