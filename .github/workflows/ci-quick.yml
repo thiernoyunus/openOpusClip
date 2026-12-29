@@ -1,4 +1,4 @@
-# Temporary: 10WH keep awake. Never merge.
+# Temporary: 10WH model resume. Never merge.
 name: CI quick
 on:
   push:
@@ -6,49 +6,41 @@ on:
 permissions:
   contents: read
 jobs:
-  awake:
+  resume:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest]
+        os: [windows-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with: { ref: main, path: before }
       - uses: actions/checkout@v4
-        with: { ref: claude/project-thread-ev3w7q-awake, path: after }
+        with: { ref: claude/project-thread-ev3w7q-model-resume, path: after }
+      - uses: actions/checkout@v4
+        with: { ref: claude/project-thread-ev3w7q-big-files, path: big }
       - uses: actions/setup-python@v5
         with: { python-version: '3.11' }
-      - run: pip -q install fastapi==0.136.1 httpx==0.28.1 python-multipart python-dotenv google-genai==1.75.0 "Pillow>=11" "numpy<2" pytest
+      - run: pip -q install fastapi==0.136.1 httpx==0.28.1 python-multipart python-dotenv google-genai==1.75.0 "Pillow>=11" "numpy<2" pytest psutil faster-whisper
       - shell: bash
+        env: { PYTHONUTF8: '1', HF_HUB_DISABLE_PROGRESS_BARS: '1' }
         run: |
-          cat > ask.py <<'P'
-          import asyncio, os, subprocess, sys, threading, time
-          sys.path.insert(0, os.getcwd())
-          import app
-          win = os.name == "nt"
-          def ask(label):
-              out = subprocess.run(["powercfg", "/requests"] if win else ["pmset", "-g", "assertions"], capture_output=True, text=True).stdout
-              if win: hit = "python" in out.split("SYSTEM:")[1].split("AWAYMODE:")[0].lower()
-              else: hit = any("caffeinate" in l and "PreventUserIdleSystemSleep" in l for l in out.splitlines())
-              print(f"  {label}: {'kept awake' if hit else 'may fall asleep'}", flush=True)
-              return out
-          async def main():
-              asyncio.create_task(app.process_queue())
-              ask("before the job")
-              app.jobs["j"] = {"status": "queued", "logs": [], "cmd": [sys.executable, "-c", "import time; time.sleep(8)"], "env": dict(os.environ), "output_dir": "."}
-              await app.job_queue.put("j"); await asyncio.sleep(3)
-              out = ask("while the job runs")
-              await app.job_queue.join(); await asyncio.sleep(1)
-              ask("after the job"); print("  job:", app.jobs["j"]["status"])
-              if len(sys.argv) > 1:
-                  print(out)
-                  app.jobs["k"] = {**app.jobs["j"], "status": "queued", "cmd": [sys.executable, "-c", "import time; time.sleep(5)"], "env": dict(os.environ)}
-                  await app.job_queue.put("k"); await asyncio.sleep(3)
-                  ask("second job, about to be killed"); os._exit(9)
-          asyncio.run(main())
+          cat > cut.py <<'P'
+          import os, sys, time, subprocess, psutil, shutil
+          rx = lambda: psutil.net_io_counters().bytes_recv
+          home = os.path.abspath("hf é"); shutil.rmtree(home, ignore_errors=True)
+          wt = os.path.abspath(sys.argv[1]); env = {**os.environ, "HF_HOME": home, "PYTHONPATH": wt}
+          cmd = [sys.executable, "-c", "import transcription as t; t.ensure_model_downloaded('faster-whisper', 'small')"]
+          a, t = rx(), time.time(); p = subprocess.Popen(cmd, env=env, cwd=wt, stdout=subprocess.DEVNULL)
+          while rx() - a < 484e6 * .8 and p.poll() is None: time.sleep(.02)
+          p.kill(); p.wait(); print("  quit after", round((rx() - a) / 1e6), "MB", round(time.time() - t, 1), "s")
+          time.sleep(1); a, t = rx(), time.time()
+          r = subprocess.run(cmd, env=env, cwd=wt, capture_output=True, text=True, encoding="utf-8")
+          print("  retry:", round((rx() - a) / 1e6), "MB", round(time.time() - t, 1), "s, exit", r.returncode); print(r.stdout[-600:], r.stderr[-300:] if r.returncode else "")
+          left = [f for d, _, fs in os.walk(home) for f in fs if "partial" in f or "incomplete" in f]; print("  left behind:", left)
+          print("  offline open:", subprocess.run([sys.executable, "-c", "from faster_whisper import WhisperModel as W; W('small', device='cpu', compute_type='int8'); print('model loads')"], env={**env, "HF_HUB_OFFLINE": "1"}, capture_output=True, text=True).stdout)
           P
-          for v in before after; do echo "== $v"; (cd $v && python ../ask.py $([ $v = after ] && echo x) || echo "  (killed on purpose)"); done
-          sleep 3; [ "$RUNNER_OS" = macOS ] && { pgrep -fl caffeinate || echo "after the app was killed: no caffeinate left"; } || MSYS_NO_PATHCONV=1 powercfg /requests | head -5
-          cd after && python -m pytest -q test_keep_awake.py | tail -3
+          for v in before after; do echo "== $v"; python cut.py $v; done
+          (cd after && python -m pytest -q test_model_resume.py test_model_check.py test_model_leftovers.py | tail -5)
+          (cd big && python -m pytest -q test_local_file.py | tail -5)
