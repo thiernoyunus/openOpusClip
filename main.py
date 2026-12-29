@@ -2929,18 +2929,22 @@ def _cut_command(input_video, start, end, out_path, audio_filter=None):
     ]
 
 
-def _cut_trailer_piece(input_video, piece, fps, out_path):
+def _cut_trailer_piece(input_video, piece, fps, out_path, black=0):
     """ffmpeg command for one piece: exactly piece['frames'] frames, with sound
     of exactly that length. PCM sound, because AAC pads every file a little and
-    that adds up over dozens of pieces."""
+    that adds up over dozens of pieces. `black` adds silent black frames after it."""
     length = piece['frames'] / fps
     # 12ms fades keep the hard joints from clicking.
     sound = (f"apad,atrim=0:{length:.6f},afade=t=in:st=0:d=0.012,"
              f"afade=t=out:st={max(0.0, length - 0.012):.6f}:d=0.012")
+    picture = f'fps={fps},scale=trunc(iw/2)*2:trunc(ih/2)*2'
+    if black:
+        sound += f",apad,atrim=0:{(piece['frames'] + black) / fps:.6f}"
+        picture += f",trim=end_frame={piece['frames']},tpad=stop={black}:color=black"
     return [
         'ffmpeg', '-y', '-ss', f"{max(0.0, piece['start'] - 0.001):.6f}", '-i', input_video,
         '-map', '0:v:0', '-map', '0:a:0?',
-        '-vf', f'fps={fps},scale=trunc(iw/2)*2:trunc(ih/2)*2', '-frames:v', str(piece['frames']),
+        '-vf', picture, '-frames:v', str(piece['frames'] + black),
         *video_codec_args('intermediate', keyframe_interval=15),
         '-af', sound, '-c:a', 'pcm_s16le', '-ar', '48000', out_path,
     ]
@@ -2971,7 +2975,8 @@ def assemble_trailer(input_video, output_dir, video_title, transcript, duration,
 
     def cut(k):
         run_logged_command(
-            _cut_trailer_piece(input_video, pieces[k], fps, piece_paths[k]),
+            _cut_trailer_piece(input_video, pieces[k], fps, piece_paths[k],
+                               black=round(fps * 0.7) if k == len(pieces) - 1 else 0),
             f"Cutting trailer piece {k + 1}/{len(pieces)}", piece_paths[k],
             check=True, failure_stage='extract', failure_code='ffmpeg_cut_error')
 
@@ -3018,12 +3023,12 @@ def assemble_trailer(input_video, output_dir, video_title, transcript, duration,
         'style': DOAC_STYLE,
     }
     # Transitions: HARD cuts between montage moments (the rapid DOAC feel; the
-    # animated captions mask them), and a single fade-to-black at the very end —
-    # the "cut to black" that signals the intro is over (DOAC outro convention).
+    # animated captions mask them). The end is a hard cut too: the last piece
+    # carries its own black, because a fade darkened the last words.
     # No fade-in: open immediately on the most arresting line.
     framing_data['transitions'] = {
         'fadeIn': False,
-        'fadeOut': True,
+        'fadeOut': False,
         'cutCrossfade': False,
     }
     # Smart placement (opt-in): position captions per segment to avoid the

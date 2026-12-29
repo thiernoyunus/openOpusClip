@@ -201,7 +201,8 @@ def test_pieces_stay_in_sync_over_many_cuts(tmp_path):
                                for k in range(60)], fps)
     paths = [str(folder / f's{k}.mov') for k in range(60)]
     for p, path in zip(pieces, paths):
-        subprocess.run(main._cut_trailer_piece(source, p, fps, path), check=True, capture_output=True)
+        black = 20 if p is pieces[-1] else 0  # the hard cut to black at the end
+        subprocess.run(main._cut_trailer_piece(source, p, fps, path, black), check=True, capture_output=True)
     listing, joined = str(folder / 'l.txt'), str(folder / 'out.mp4')
     write_concat_list(listing, paths)
     subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', listing,
@@ -212,7 +213,7 @@ def test_pieces_stay_in_sync_over_many_cuts(tmp_path):
         if not ok:
             break
         bright.append(frame.mean() > 128)
-    assert len(bright) == sum(p['frames'] for p in pieces)
+    assert len(bright) == sum(p['frames'] for p in pieces) + 20 and not any(bright[-20:])
     raw = subprocess.run(['ffmpeg', '-v', 'error', '-i', joined, '-f', 's16le', '-ac', '1', '-ar', '8000', '-'],
                          check=True, capture_output=True).stdout
     loud = np.abs(np.frombuffer(raw, np.int16).astype(float)) > 3000
