@@ -7,7 +7,8 @@ const SETTINGS = '__settings__';
 
 // "AI: Gemini 3.6 Flash ▾": one quiet line to switch the AI model without going
 // to Settings. It changes the same choice as Settings, for the whole app.
-export default function AiModelPicker({ onGoToSettings, className = '' }) {
+// `boxed` makes it look like a button, for beside Try again.
+export default function AiModelPicker({ onGoToSettings, boxed = false, className = '' }) {
   const [, refresh] = useState(0);
   useEffect(() => {
     let mounted = true;
@@ -31,7 +32,7 @@ export default function AiModelPicker({ onGoToSettings, className = '' }) {
   };
 
   return (
-    <div className={`relative w-fit max-w-full flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted hover:text-fg focus-within:text-fg focus-within:ring-1 focus-within:ring-white/25 transition-colors ${className}`}>
+    <div className={`relative w-fit max-w-full flex items-center gap-1 focus-within:ring-1 focus-within:ring-white/25 transition-colors ${boxed ? 'rounded-lg border border-edge px-3 py-2 text-sm text-fg hover:bg-white/5' : 'rounded px-1.5 py-0.5 text-xs text-muted hover:text-fg focus-within:text-fg'} ${className}`}>
       <span className="truncate">AI: {label || 'choose a model'}</span>
       <ChevronDown size={13} className="shrink-0" />
       {/* The real menu lies invisibly over the text, so the line can stay small. */}
