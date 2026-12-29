@@ -116,6 +116,8 @@ export interface OverlaySheetProps extends ShortVideoProps {
     /** Index in TEXT_LAYERS; absent = all of them, each in its own element. */
     layer?: number;
   };
+  /** Which request these props belong to; see `drawnSheet` below. */
+  sheetId?: number;
 }
 
 /**
@@ -125,10 +127,16 @@ export interface OverlaySheetProps extends ShortVideoProps {
  * at the page) covers many of them.
  */
 export const OverlaySheet: React.FC<Record<string, unknown>> = (rawProps) => {
-  const { framing, subtitles, sheet, width, height } =
+  const { framing, subtitles, sheet, sheetId, width, height } =
     rawProps as unknown as OverlaySheetProps;
-  const first = useCurrentFrame() * (sheet?.perSheet ?? 0);
+  const frame = useCurrentFrame();
+  const first = frame * (sheet?.perSheet ?? 0);
   const { durationInFrames } = useVideoConfig();
+  // Remotion can report "ready" just before React has drawn the frame it was
+  // asked for, so the fast export waits for this too.
+  React.useLayoutEffect(() => {
+    (window as unknown as { drawnSheet: string }).drawnSheet = `${sheetId}:${frame}`;
+  });
   if (!sheet) return null;
   const frames =
     sheet.frames ?? Array.from({ length: durationInFrames }, (_, i) => i);

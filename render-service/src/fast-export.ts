@@ -9,7 +9,8 @@ import {
   type OpenGlRenderer,
 } from "@remotion/renderer";
 import { Resources, finished } from "./fast-procs.js";
-import type { FromSlice, Plan, SliceJob, Source, TextLayer, ToSlice } from "./fast-slice.js";
+import { footageWindows, type FromSlice, type Plan, type SliceJob, type Source, type TextLayer, type ToSlice } from "./fast-slice.js";
+import { comparable, frameFingerprints, newFrames, planPieces, type PastExport, type Piece } from "./reuse.js";
 
 /**
  * Fast export: the normal export screenshots a browser for every single frame,
@@ -37,6 +38,8 @@ const MIN_SLICE_FRAMES = 60;
 const MAX_DECODERS = 8;
 /** Threads for each slice's decoder and encoder. */
 const threadsEach = (slices: number) => Math.max(1, Math.ceil(os.availableParallelism() / slices));
+/** With more than this to make new, copying the rest isn't worth the bother. */
+const MAX_REDO = 0.6;
 /** Frames whose text is laid out at once when looking for changes. */
 const LOOK = 30;
 
@@ -92,8 +95,13 @@ export interface FastExportOptions {
   slices: number;
   /** Speed and quality settings for the x264 encoder. */
   encoderArgs: string[];
+  /** Earlier exports of this clip whose unchanged parts may be copied (full paths). */
+  past: PastExport[];
   onProgress: (fraction: number) => void;
 }
+
+/** What a later export needs to know to copy parts of this one. Null = nothing can be. */
+export type Made = Pick<PastExport, "frames" | "keyframes"> | null;
 
 /** Reads the source's facts and turns away anything the browser treats specially. */
 export const checkSource = (probe: any): string | null => {
@@ -210,10 +218,10 @@ declare const window: any;
 declare const document: any;
 declare const BroadcastChannel: any;
 
-const mount = (id: string, props: string, frames: number, fps: number, width: number, height: number) => {
+const mount = (props: string, frames: number, fps: number, width: number, height: number) => {
   window.remotion_setBundleMode({
     type: "composition",
-    compositionName: id,
+    compositionName: "OverlaySheet",
     serializedResolvedPropsWithSchema: props,
     compositionDurationInFrames: frames,
     compositionFps: fps,
@@ -228,9 +236,9 @@ const mount = (id: string, props: string, frames: number, fps: number, width: nu
   });
 };
 
-/** Shows frame `f` of the composition and waits until it is fully drawn. */
-const show = async (f: number, id: string) => {
-  const ready = async () => {
+/** Shows frame `f` of sheet `sheetId` and waits until it is fully drawn. */
+const show = async (f: number, sheetId: number) => {
+  const ready = async (drawn?: string) => {
     do {
       await new Promise<void>((r) => {
         const c = new MessageChannel();
@@ -238,11 +246,11 @@ const show = async (f: number, id: string) => {
         c.port2.postMessage(0);
       });
       if (window.remotion_cancelledError) throw new Error(window.remotion_cancelledError);
-    } while (window.remotion_renderReady !== true);
+    } while (window.remotion_renderReady !== true || (drawn && window.drawnSheet !== drawn));
   };
   await ready();
-  window.remotion_setFrame(f, id, 1);
-  await ready();
+  window.remotion_setFrame(f, "OverlaySheet", 1);
+  await ready(`${sheetId}:${f}`);
   await document.fonts.ready;
 };
 
@@ -251,17 +259,19 @@ const show = async (f: number, id: string) => {
  * from the frame before, and which strip of the canvas does it touch? All text is
  * inline-styled HTML, so equal HTML = equal picture.
  */
-const inspect = () => {
-  const layers: Array<{ frames: number[]; top: number; bottom: number }> = [];
+const inspect = async () => {
+  const layers: Array<{ frames: number[]; prints: string[]; top: number; bottom: number }> = [];
   let blends = false;
   for (const el of document.querySelectorAll("[data-frame] [data-layer]")) {
     const index = Number(el.dataset.layer);
-    const layer = (layers[index] ??= { frames: [], top: 1e9, bottom: -1e9 });
+    const layer = (layers[index] ??= { frames: [], prints: [], top: 1e9, bottom: -1e9 });
     const html: string = el.innerHTML;
     if (html === window.lastHtml[index]) continue;
     window.lastHtml[index] = html;
     const tile = el.closest("[data-frame]");
     layer.frames.push(Number(tile.dataset.frame));
+    const digest = await window.crypto.subtle.digest("SHA-256", new window.TextEncoder().encode(html));
+    layer.prints.push(Array.from(new Uint8Array(digest).subarray(0, 12), (b) => b.toString(16)).join("."));
     blends ||= /mix-blend-mode|backdrop-filter|<canvas|<video/.test(html);
     // Shadows, glows and outlines paint outside the letters' boxes.
     let pad = 24;
@@ -292,12 +302,19 @@ const inspect = () => {
 
 /** `margin`: how much more of the canvas to photograph than where the text was found, in px. */
 type DrawText = (from: number, to: number, margin: number) => Promise<TextLayer[]>;
+interface TextDrawer {
+  draw: DrawText;
+  /** Only finds out what the text of output frames [from, to) is, without drawing it. */
+  look: (from: number, to: number) => Promise<unknown>;
+  /** `[layer][frame]`: fingerprint of the text, of every frame drawn or looked at so far. */
+  prints: string[][];
+}
 
 /**
  * Starts the browser side. What it returns finds the distinct pictures of the
  * text in output frames [from, to) and photographs them.
  */
-const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, props: any, total: number): Promise<DrawText> => {
+const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, props: any, total: number): Promise<TextDrawer> => {
   const { width, height, fps } = o.props;
   const server = await RenderInternals.prepareServer({
     webpackConfigOrServeUrl: o.serveUrl,
@@ -350,21 +367,43 @@ const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, pr
     return { page, client };
   };
 
-  const draw = async ({ page, client }: Awaited<ReturnType<typeof openTab>>, from: number, to: number, margin: number): Promise<TextLayer[]> => {
-    const mountSheet = (sheet: { frames: number[]; perSheet: number; top: number; height: number; layer?: number }) =>
-      page.evaluate(mount, "OverlaySheet", JSON.stringify({ ...props, sheet }), total, fps, width, height);
-    // Pass 1, no screenshots: when does the text change, and where is it? Many
-    // frames at a time, because each new sheet costs a browser repaint.
+  type Tab = Awaited<ReturnType<typeof openTab>>;
+  let sheets = 0;
+  /** Puts up another sheet; returns the id to show() it by. */
+  const mountSheet = async (
+    { page }: Tab, sheet: { frames: number[]; perSheet: number; top: number; height: number; layer?: number }
+  ): Promise<number> => {
+    const sheetId = ++sheets;
+    await page.evaluate(mount, JSON.stringify({ ...props, sheet, sheetId }), total, fps, width, height);
+    return sheetId;
+  };
+
+  const prints: string[][] = [];
+  // Pass 1, no screenshots: when does the text change, and where is it? Many
+  // frames at a time, because each new sheet costs a browser repaint.
+  const look = async (tab: Tab, from: number, to: number) => {
+    const { page } = tab;
     const all = Array.from({ length: to - from }, (_, i) => from + i);
-    await mountSheet({ frames: all, perSheet: LOOK, top: 0, height });
+    const sheetId = await mountSheet(tab, { frames: all, perSheet: LOOK, top: 0, height });
     await page.evaluate("window.lastHtml = []");
-    const found: Array<ReturnType<typeof inspect>> = [];
+    const found: Array<Awaited<ReturnType<typeof inspect>>> = [];
     for (let i = 0; i * LOOK < all.length; i++) {
-      await page.evaluate(show, i, "OverlaySheet");
+      await page.evaluate(show, i, sheetId);
       found.push(await page.evaluate(inspect));
     }
     if (found.some((q) => q.blends)) throw new Error("text that blends with the footage");
+    for (const q of found) {
+      for (const [layer, { frames, prints: seen }] of q.layers.entries()) {
+        // The same until the next change; the first frame always counts as one.
+        frames.forEach((f, i) => (prints[layer] ??= new Array(total)).fill(seen[i], f, to));
+      }
+    }
+    return found;
+  };
 
+  const draw = async (tab: Tab, from: number, to: number, margin: number): Promise<TextLayer[]> => {
+    const { page, client } = tab;
+    const found = await look(tab, from, to);
     // Pass 2: photograph each layer's strip, as many as fit the canvas per shot.
     const layers: TextLayer[] = [];
     for (let layer = 0; layer < found[0].layers.length; layer++) {
@@ -377,9 +416,9 @@ const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, pr
       const strip = bottom - top;
       const perSheet = Math.floor(height / strip);
       const sheets: Uint8Array[] = [];
-      await mountSheet({ frames, perSheet, top, height: strip, layer });
+      const sheetId = await mountSheet(tab, { frames, perSheet, top, height: strip, layer });
       for (let i = 0; i * perSheet < frames.length; i++) {
-        await page.evaluate(show, i, "OverlaySheet");
+        await page.evaluate(show, i, sheetId);
         const { value } = await client.send("Page.captureScreenshot", {
           format: "png",
           captureBeyondViewport: false,
@@ -395,19 +434,58 @@ const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, pr
   };
 
   const tab = await openTab();
+  // Words are placed by measuring them, and the first sheet would do that before
+  // the fonts are in. So load them with a sheet without any text.
+  await tab.page.evaluate(show, 0, await mountSheet(tab, { frames: [], perSheet: 1, top: 0, height }));
   let last: Promise<unknown> = Promise.resolve();
-  return (from, to, margin) => {
-    const drawing = last.then(() => draw(tab, from, to, margin));
+  const inTurn = <T>(work: () => Promise<T>): Promise<T> => {
+    const drawing = last.then(work);
     last = drawing;
     drawing.catch(() => {}); // seen by whoever needs these pictures
     return drawing;
+  };
+  return {
+    prints,
+    look: (from, to) => inTurn(() => look(tab, from, to)),
+    draw: (from, to, margin) => inTurn(() => draw(tab, from, to, margin)),
   };
 };
 
 // ----------------------------------------------------------------- export
 
+/** Pictures in a file, in playing order: when they start, and what they are made of. */
+const readPackets = async (file: string) => {
+  const { stdout } = await RenderInternals.callFf({
+    bin: "ffprobe",
+    args: ["-v", "error", "-select_streams", "v:0", "-show_packets", "-show_data_hash", "MD5",
+      "-show_entries", "packet=pts,flags,data_hash", "-of", "json", file],
+    indent: false,
+    logLevel: "error",
+    binariesDirectory: null,
+    cancelSignal: undefined,
+    options: { maxBuffer: 1e9 },
+  });
+  const packets: Array<{ pts: number; flags: string; data_hash: string }> = JSON.parse(stdout).packets;
+  return packets.sort((a, b) => a.pts - b.pts);
+};
+
+/** A joined file must have every picture on time, and the copied ones to the last byte. */
+export const checkJoin = (
+  now: Array<{ pts: number; data_hash: string }>, before: Array<{ data_hash: string }>, pieces: Piece[], fps: number
+): string | null => {
+  const late = now.findIndex((p, i) => Math.abs(p.pts - now[0].pts - (i * 90000) / fps) > 2);
+  if (late >= 0) return `picture ${late} is not on time`;
+  for (const p of pieces) {
+    if (p.old === undefined) continue;
+    for (let i = 0; i < p.to - p.from; i++) {
+      if (now[p.from + i]?.data_hash !== before[p.old + i]?.data_hash) return `picture ${p.from + i} is not the copied one`;
+    }
+  }
+  return null;
+};
+
 /** Writes the finished MP4, or throws; then nothing usable is left behind. */
-export async function fastExport(o: FastExportOptions): Promise<void> {
+export async function fastExport(o: FastExportOptions): Promise<Made> {
   const res = new Resources();
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openshorts-render-"));
   let lastMove = Date.now();
@@ -422,7 +500,7 @@ export async function fastExport(o: FastExportOptions): Promise<void> {
     o.onProgress(fraction);
   };
   try {
-    await Promise.race([run(res, o, tmp, move), stalled]);
+    return await Promise.race([run(res, o, tmp, move), stalled]);
   } catch (err) {
     await res.close();
     fs.rmSync(o.outputLocation, { force: true });
@@ -435,7 +513,7 @@ export async function fastExport(o: FastExportOptions): Promise<void> {
   }
 }
 
-const run = async (res: Resources, o: FastExportOptions, tmp: string, move: (fraction: number) => void) => {
+const run = async (res: Resources, o: FastExportOptions, tmp: string, move: (fraction: number) => void): Promise<Made> => {
   const started = Date.now();
   const { width: W, height: H, fps } = o.props;
   const src = await readSource(o.sourcePath);
@@ -469,24 +547,62 @@ const run = async (res: Resources, o: FastExportOptions, tmp: string, move: (fra
   // slices than needed: each may have to decode seconds of source it doesn't show.
   const panels = Math.max(...plan.clips.map((c) => c.panels.length));
   const count = Math.max(1, Math.min(o.slices, Math.floor(total / MIN_SLICE_FRAMES), Math.floor(MAX_DECODERS / panels)));
-  const slices = Array.from({ length: count }, (_, i) => ({
-    file: path.join(tmp, `${i}.ts`),
-    from: Math.round((total * i) / count),
-    to: Math.round((total * (i + 1)) / count),
-  }));
-  const drawText = await textDrawer(res, browser, o, props, total);
+  const text = await textDrawer(res, browser, o, props, total);
+  const canCompare = comparable(o.props, plan);
+  const fingerprint = () =>
+    frameFingerprints(plan, plan.clips.map((c) => footageWindows(src, c, fps)), text.prints);
+
+  let pieces: Piece[] = [{ from: 0, to: total }];
+  let frames: string[] | null = null;
+  let from: PastExport | undefined;
+  if (canCompare && o.past.length) {
+    await text.look(0, total);
+    move(0);
+    frames = fingerprint();
+    let least = total * MAX_REDO;
+    for (const past of o.past) {
+      const plan = planPieces(past, frames);
+      const redo = newFrames(plan);
+      if (redo > least) continue;
+      [least, pieces, from] = [redo, plan, past];
+    }
+  }
+  const fresh = pieces.filter((p) => p.old === undefined);
+  const redo = newFrames(fresh);
+  const slices = pieces.flatMap((p) => {
+    const length = p.to - p.from;
+    const parts = p.old !== undefined
+      ? 1
+      : Math.max(1, Math.min(Math.round((length / redo) * count), Math.floor(length / MIN_SLICE_FRAMES)));
+    return Array.from({ length: parts }, (_, i) => ({
+      from: p.from + Math.round((length * i) / parts),
+      to: p.from + Math.round((length * (i + 1)) / parts),
+      old: p.old,
+    }));
+  }).map((s, i) => ({ ...s, file: path.join(tmp, `${i}.ts`) }));
   let done = 0;
-  const tick = () => move(++done / total);
+  const tick = () => move(++done / redo);
   const audio = path.join(tmp, "audio.wav");
-  await Promise.all([
-    writeAudio(res, src, plan, fps, audio),
-    ...slices.map((s) =>
-      runSlice(
+  const waiting = slices.filter((s) => s.old === undefined);
+  const drawSlices = async () => {
+    for (let s = waiting.shift(); s; s = waiting.shift()) {
+      await runSlice(
         res,
         { ...s, src, plan, width: W, height: H, fps, threads: threadsEach(count), encoderArgs: o.encoderArgs },
-        drawText,
+        text.draw,
         tick
-      )
+      );
+    }
+  };
+  await Promise.all([
+    writeAudio(res, src, plan, fps, audio),
+    ...Array.from({ length: count }, drawSlices),
+    ...slices.filter((s) => s.old !== undefined).map((s) =>
+      // Starts at a picture that needs no other; a quarter frame late so rounding can't pick the one before.
+      finished(res.ffmpeg([
+        "-y", "-ss", ((s.old! + 0.25) / fps).toFixed(6), "-i", from!.file,
+        "-map", "0:v:0", "-c", "copy", "-frames:v", String(s.to - s.from), "-f", "mpegts", s.file,
+      ]))
     ),
   ]);
 
@@ -503,7 +619,20 @@ const run = async (res: Resources, o: FastExportOptions, tmp: string, move: (fra
   ]));
   const problem = checkResult(await probeFile(o.outputLocation), total, fps);
   if (problem) throw new Error(problem);
-  console.log(`${LOG} ${total} frames in ${count} slices: ${((Date.now() - started) / 1000).toFixed(1)}s`);
+  const packets = await readPackets(o.outputLocation);
+  if (from) {
+    const wrong = checkJoin(packets, await readPackets(from.file), pieces, fps);
+    if (wrong) throw new Error(wrong);
+  }
+  console.log(
+    `${LOG} ${redo} of ${total} frames made in ${fresh.length === 1 ? "" : `${fresh.length} places, `}${count} slices: ` +
+      `${((Date.now() - started) / 1000).toFixed(1)}s`
+  );
+  if (!canCompare) return null;
+  return {
+    frames: frames ?? fingerprint(),
+    keyframes: packets.flatMap((p, i) => (p.flags.startsWith("K") ? [i] : [])),
+  };
 };
 
 /** What a slice's thread starts from. Under tsx (npm run dev) that needs a small step in between. */
