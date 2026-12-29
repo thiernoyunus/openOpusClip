@@ -15,10 +15,10 @@ import EditorView from './components/editor/EditorView';
 import { getProjects, addProject, updateProject, deleteProject, MISSING_FOLDER_PROMPT, clipsNotice, phaseFromLogs, titleFromPayload, thumbFromPayload, coverFromString, fillProjectDetails, isToolProject, progressFromLogs, repairDarkThumbnails, formatJobDuration } from './lib/projectHistory';
 import ProjectThumb from './components/ProjectThumb';
 import { getClipList, setClipList, addToClipList } from './lib/clipState';
-import { GEMINI_MODEL_STORAGE_KEY, getStoredGeminiModel } from './lib/geminiModels';
+import { getStoredGeminiModel } from './lib/geminiModels';
 import { readSecret, saveSecret } from './lib/secretBox';
 import { submitJob } from './lib/submitJob';
-import { AI_SETTINGS_EVENT, aiHeaders, getAiProvider, hasAiKey, listProviders } from './lib/aiSettings';
+import { AI_SETTINGS_EVENT, aiHeaders, getAiProvider, hasAiKey, listProviders, saveProviderConfig } from './lib/aiSettings';
 import { readErrorMessage } from './lib/readErrorMessage';
 import { getApiUrl } from './config';
 import { captureError, track, trackPageview } from './analytics';
@@ -126,8 +126,7 @@ const pollJob = async (jobId) => {
 
 function App() {
   const [apiKey, setApiKey] = useState(localStorage.getItem('gemini_key') || '');
-  const [geminiModel, setGeminiModel] = useState(getStoredGeminiModel);
-  // Re-render when the AI provider/key changes in Settings (stored outside React).
+  // Re-render when the AI provider, key or model changes (stored outside React).
   const [, setAiSettingsVersion] = useState(0);
   useEffect(() => {
     const bump = () => setAiSettingsVersion((v) => v + 1);
@@ -482,10 +481,6 @@ function App() {
     localStorage.removeItem('gemini_key');
     fetch(getApiUrl('/api/mcp/credentials'), { method: 'DELETE' }).catch(() => {});
   };
-
-  useEffect(() => {
-    localStorage.setItem(GEMINI_MODEL_STORAGE_KEY, geminiModel);
-  }, [geminiModel]);
 
   useEffect(() => {
     saveSecret('zernioKey_v1', zernioKey);
@@ -1271,8 +1266,8 @@ function App() {
               <KeyInput
                 onKeySet={saveGeminiKey}
                 savedKey={apiKey}
-                savedModel={geminiModel}
-                onModelChange={setGeminiModel}
+                savedModel={getStoredGeminiModel()}
+                onModelChange={(model) => saveProviderConfig('gemini', { model })}
               />
 
               <YouTubeAccess
@@ -1466,6 +1461,7 @@ function App() {
                     hasSonioxKey={!!sonioxKey}
                     tool={quickTool}
                     onExitTool={() => setQuickTool(null)}
+                    onGoToSettings={() => setActiveTab('settings')}
                   />
                 </div>
 
