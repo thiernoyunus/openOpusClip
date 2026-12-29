@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15-intel]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -41,6 +41,6 @@ jobs:
           left = [f for d, _, fs in os.walk(home) for f in fs if "partial" in f or "incomplete" in f]; print("  left behind:", left)
           print("  offline open:", subprocess.run([sys.executable, "-c", "from faster_whisper import WhisperModel as W; W('small', device='cpu', compute_type='int8'); print('model loads')"], env={**env, "HF_HUB_OFFLINE": "1"}, capture_output=True, text=True).stdout)
           P
-          for v in before after; do echo "== $v"; python cut.py $v; done
+          for v in after before; do echo "== $v"; python cut.py $v; done
           (cd after && python -m pytest -q test_model_resume.py test_model_check.py test_model_leftovers.py | tail -5)
           (cd big && python -m pytest -q test_local_file.py | tail -5)
