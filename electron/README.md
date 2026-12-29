@@ -49,6 +49,8 @@ This needs BOTH stage folders present (~4.0 GB) plus room for the installers, so
 watch free disk. The two versions are packaged at the same time when at least
 18 GB is free, and one after the other when it is not. `--arch` defaults to the
 machine you're on, and the Intel stage cross-builds from Apple Silicon via Rosetta 2.
+If packaging side by side fails, `npm run package:both:serial` makes the same files
+one after the other, the way releases up to 1.0.28 were made.
 
 > **Do not package the two architectures in separate runs for a release.**
 > Both write the same `dist/latest-mac.yml`, and the second run OVERWRITES the
