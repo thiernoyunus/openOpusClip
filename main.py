@@ -20,7 +20,7 @@ from tqdm import tqdm
 import yt_dlp
 from dotenv import load_dotenv
 import json
-from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, SONIOX_SENTENCE_END, release_models, resolve_backend, transcribe
+from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, SONIOX_SENTENCE_END, refine_ranges, release_models, resolve_backend, transcribe
 from ffmpeg_utils import concat_command, lock_folder, video_codec_args, write_concat_list
 from gemini_models import DEFAULT_GEMINI_MODEL
 import llm
@@ -1823,9 +1823,9 @@ def analyze_framing_range(input_video, start_frame, end_frame, aspect_ratio, out
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-def transcribe_video(video_path, whisper_model="base"):
+def transcribe_video(video_path, whisper_model="base", exact_times=True):
     try:
-        return transcribe(video_path, whisper_model)
+        return transcribe(video_path, whisper_model, exact_times=exact_times)
     finally:
         # The rest of the job is video work: don't hold 1-4 GB of speech
         # models in memory while clips are being tracked and encoded.
@@ -1927,6 +1927,22 @@ def complete_transcript(video_path, transcript):
     full['segments'] = before + transcript['segments'] + after
     full['text'] = ' '.join(s['text'].strip() for s in full['segments'])
     return full
+
+
+def refine_chosen_clips(video_path, transcript, clips):
+    """Line up the words of the chosen clips with the audio, and move each
+    clip's start and end along."""
+    timed = []
+    for clip in clips:
+        try:
+            timed.append((clip, (float(clip['start']), float(clip['end']))))
+        except (KeyError, TypeError, ValueError):
+            pass
+    if transcript.get('rough_times'):
+        moved = refine_ranges(video_path, transcript, [r for _, r in timed])
+        for (clip, _), (start, end) in zip(timed, moved):
+            clip['start'], clip['end'] = start, end
+        release_models()
 
 
 def transcription_diagnostic_context(whisper_model):
@@ -3541,7 +3557,12 @@ if __name__ == '__main__':
                     print(f"⚠️  Could not transcribe only the trimmed part ({exc}); transcribing the whole video.")
                     part = None
             if not part:
-                transcript = transcribe_video(input_video, args.whisper_model)
+                # Clips only need exact word times where a clip is, so those are
+                # worked out after the AI has chosen (refine_chosen_clips).
+                transcript = transcribe_video(
+                    input_video, args.whisper_model,
+                    exact_times=args.mode != 'normal' or args.skip_analysis
+                    or os.getenv('OPENSHORTS_ALL_WORD_TIMES') == '1')
         except Exception as exc:
             report_failure(
                 'transcribe',
@@ -3709,6 +3730,10 @@ if __name__ == '__main__':
                 # The app shows this line above the clips (projectHistory.js clipsNotice).
                 print(f"📦 Your disk is nearly full, so only the best {len(clips_data['shorts'])} of {found} clips "
                       "are made. Free up space, then click Generate more clips.")
+
+        # Not on a retry: its saved clips were already moved to the exact times.
+        if not saved_clips:
+            refine_chosen_clips(input_video, transcript, clips_data['shorts'])
 
         # Translated clips: translate each chosen moment now, before the slow
         # cutting and reframing, so a translation problem fails fast.

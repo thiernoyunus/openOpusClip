@@ -242,3 +242,15 @@ def test_extend_outside_the_written_part_transcribes_first(project, monkeypatch,
     monkeypatch.setattr(app, "_complete_transcript", calls.append)
     app._run_extend_task("t", "job", 0, start, end)
     assert calls == (["job"] if needed else [])
+
+
+def test_extend_cuts_at_the_exact_word_times(project, monkeypatch):
+    (project.parent / "v_clip_1_source.mp4").write_bytes(b"x")
+    monkeypatch.setattr(app, "_probe_media", lambda p: {"width": 10, "height": 10, "fps": 30.0, "audio_rate": 48000, "audio_channels": 2})
+    monkeypatch.setattr(app, "_probe_frame_count", lambda p, fps: 100)
+    monkeypatch.setattr(app.transcription, "refine_ranges", lambda video, transcript, ranges: [(1.9, 8.2)])
+    commands = []
+    monkeypatch.setattr(app.subprocess, "run", lambda cmd, **k: commands.append(cmd) or SimpleNamespace(returncode=1, stdout=b"", stderr=b""))
+    app._run_extend_task("t", "job", 0, 2, 8)
+    cut = commands[0]
+    assert (cut[cut.index("-ss") + 1], cut[cut.index("-to") + 1]) == ("1.9", "8.2")
