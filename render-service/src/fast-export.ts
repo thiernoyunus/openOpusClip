@@ -249,6 +249,28 @@ const mount = (props: string, frames: number, fps: number, width: number, height
   });
 };
 
+/**
+ * For the tab that only plays sound. Remotion waits for the screen's next refresh
+ * (60 a second) at every frame. Nothing is drawn there, so this runs what waits at
+ * once instead. Not for the tab that takes pictures: those need the real wait.
+ */
+export const skipScreenWaits = () => {
+  const next = new MessageChannel();
+  const waiting = new Map<number, (now: number) => void>();
+  let ids = 0;
+  next.port1.onmessage = ({ data: id }) => {
+    const callback = waiting.get(id);
+    waiting.delete(id);
+    callback?.(performance.now());
+  };
+  window.requestAnimationFrame = (callback: (now: number) => void) => {
+    waiting.set(++ids, callback);
+    next.port2.postMessage(ids);
+    return ids;
+  };
+  window.cancelAnimationFrame = (id: number) => void waiting.delete(id);
+};
+
 /** Shows frame `f` of sheet `sheetId` and waits until it is fully drawn. */
 const show = async (f: number, sheetId: number) => {
   const ready = async (drawn?: string) => {
@@ -358,7 +380,7 @@ export const mixIn = (sum: Int32Array, samples: Int16Array, frame: number, fps: 
  */
 const openPages = async (
   res: Resources, browser: any, o: FastExportOptions, props: any, total: number
-): Promise<{ text: TextDrawer; addedSound: () => Promise<Int32Array> }> => {
+): Promise<{ text: TextDrawer; addedSound: (heard: () => void) => Promise<Int32Array> }> => {
   const { width, height, fps } = o.props;
   const server = await RenderInternals.prepareServer({
     webpackConfigOrServeUrl: o.serveUrl,
@@ -403,6 +425,7 @@ const openPages = async (
       JSON.stringify(props),
       sound
     );
+    if (sound) await page.evaluateOnNewDocument(skipScreenWaits);
     await page.goto({ url: `http://localhost:${server.offthreadPort}`, timeout: 30000, options: {} });
     await page.evaluate("document.body.style.background = 'transparent'");
     return page;
@@ -480,7 +503,8 @@ const openPages = async (
     return layers;
   };
 
-  const addedSound = async () => {
+  /** Calls `heard` now and then, as a sign that it is not stuck. */
+  const addedSound = async (heard: () => void) => {
     const page = await openTab(true);
     const sheetId = await mountSheet(page, { soundOnly: true });
     await page.evaluate(`window.showFrame = ${show}`);
@@ -490,6 +514,7 @@ const openPages = async (
         const bytes = Uint8Array.from(Buffer.from(samples, "base64"));
         mixIn(sum, new Int16Array(bytes.buffer), frame, fps);
       }
+      heard();
     }
     return sum;
   };
@@ -645,6 +670,8 @@ const run = async (res: Resources, o: FastExportOptions, tmp: string, move: (fra
   }).map((s, i) => ({ ...s, file: path.join(tmp, `${i}.ts`) }));
   let done = 0;
   const tick = () => move(++done / redo);
+  // The sound can be all there is to do; that is not standing still.
+  const heard = () => move(redo ? done / redo : 0);
   const audio = path.join(tmp, "audio.wav");
   const hasSounds = o.props.framing.music || o.props.framing.audio?.length;
   const waiting = slices.filter((s) => s.old === undefined);
@@ -659,7 +686,7 @@ const run = async (res: Resources, o: FastExportOptions, tmp: string, move: (fra
     }
   };
   await Promise.all([
-    writeAudio(res, src, plan, fps, audio, hasSounds ? addedSound() : null),
+    writeAudio(res, src, plan, fps, audio, hasSounds ? addedSound(heard) : null),
     ...Array.from({ length: count }, drawSlices),
     ...slices.filter((s) => s.old !== undefined).map((s) =>
       // Starts at a picture that needs no other; a quarter frame late so rounding can't pick the one before.
