@@ -1,4 +1,4 @@
-# Temporary: the Python tests of the open 10WH branches on Windows and Mac. Never merge.
+# Temporary: 10WH small-updates check with the real signed app. Never merge.
 name: CI quick
 on:
   push:
@@ -7,42 +7,39 @@ permissions:
   contents: read
 jobs:
   quick:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-15-intel]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
-    defaults: { run: { shell: bash } }
-    env: { PYTHONUTF8: '1' }
+    runs-on: macos-15-intel
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
-      - uses: actions/setup-python@v5
-        with: { python-version: '3.11' }
-      - name: The app's own ffmpeg
+        with: { ref: claude/project-thread-ev3w7q-small-updates }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: cd electron && npm ci --ignore-scripts --no-audit --no-fund 2>&1 | tail -2
+      - name: The real 1.0.28 app
+        env: { GH_TOKEN: '${{ github.token }}' }
         run: |
-          mkdir ffbin
-          if [ "$RUNNER_OS" = Windows ]; then
-            curl -fsSLO https://github.com/GyanD/codexffmpeg/releases/download/8.1.2/ffmpeg-8.1.2-essentials_build.zip
-            python -m zipfile -e ffmpeg-*.zip .; cp ffmpeg-*/bin/*.exe ffbin; cygpath -w "$PWD/ffbin" >> "$GITHUB_PATH"
-          else
-            for t in ffmpeg ffprobe; do curl -fsSL https://ffmpeg.martin-riedl.de/download/macos/amd64/1783018342_8.1.2/$t.zip -o $t.zip; unzip -oq $t.zip -d ffbin; done
-            chmod +x ffbin/*; echo "$PWD/ffbin" >> "$GITHUB_PATH"
-          fi
-      - name: Dependencies
-        run: |
-          git worktree add -q main origin/main
-          c=; [ "$RUNNER_OS" = macOS ] && c="--constraint main/scripts/desktop/constraints-macos-x64.txt"
-          pip install -q -r main/requirements-runtime.txt $c pytest "mcp[cli]>=2.0.0,<3" 2>&1 | tail -3
-      - name: Tests per branch
-        run: |
-          if [ "$RUNNER_OS" = Windows ]; then mkdir -p /d/t; export TEMP='D:\t' TMP='D:\t'; else export OPENSHORTS_HWACCEL=0; fi
-          rc=0; set +e
-          for b in "claude/project-thread-ev3w7q-resume test_retry_preservation.py test_resume_and_reply_shapes.py test_cancel_job.py test_analyze_framing.py test_local_file.py"; do
-            set -- $b; n=$1; shift; echo "=== $n"
-            rm -rf wt; git worktree prune; git worktree add -q -f --detach wt origin/$n
-            (cd wt; python -m pytest -q "$@" 2>&1 | grep -v Warning | tail -60) | tee out.txt; grep -qE "^[0-9]+ passed" out.txt && ! grep -q "failed" out.txt || rc=1
+          set -e
+          gh release download v1.0.28 --pattern '*arm64.zip' --pattern latest-mac.yml
+          for r in one two; do
+            mkdir $r; ditto -x -k openOpusClip-1.0.28-arm64.zip $r
+            find $r -type f -print0 | xargs -0 touch   # a new build: every file freshly dated
+            A=$r/openOpusClip.app
+            [ $r = one ] && codesign --verify --deep --strict $A && echo "before: signature ok"
+            time node -e "require('./electron/scripts/stable-python-dates')('$A')"
+            [ $r = one ] && { codesign --verify --deep --strict $A && echo "after: signature ok"; xcrun stapler validate $A; spctl -a -vv $A || true; }
+            (cd $r; time zip -q -r -y -7 ../$r.zip openOpusClip.app)
+            sleep 3
           done
-          exit $rc
-# again
+          mkdir plain; ditto -x -k openOpusClip-1.0.28-arm64.zip plain; find plain -type f -print0 | xargs -0 touch; (cd plain; zip -q -r -y -7 ../plain.zip openOpusClip.app)
+          cat > d.js <<'J'
+          const {buildBlockMap}=require('./electron/node_modules/app-builder-lib/out/targets/blockmap/blockmap');const z=require('zlib'),fs=require('fs');
+          (async()=>{const L={};for(const f of ['one','two','plain']){await buildBlockMap(f+'.zip','gzip',f+'.map');const m=JSON.parse(z.gunzipSync(fs.readFileSync(f+'.map')));L[f]=m.files.flatMap(x=>x.checksums.map((c,i)=>[c,x.sizes[i]]))}
+          for(const [a,b] of [['one','two'],['one','plain']]){const s=new Set(L[a].map(x=>x[0]));const n=L[b].filter(x=>!s.has(x[0])).reduce((t,x)=>t+x[1],0);console.log(a,'to',b,(n/1e6).toFixed(1),'MB new')}})()
+          J
+          node d.js
+      - name: Maps of the published release
+        run: |
+          mkdir release; mv openOpusClip-1.0.28-arm64.zip latest-mac.yml release/
+          node -e "const y=require('./electron/node_modules/js-yaml'),fs=require('fs');const f='release/latest-mac.yml';const o=y.load(fs.readFileSync(f));o.files=o.files.filter(x=>x.url.includes('arm64.zip'));fs.writeFileSync(f,y.dump(o))"
+          node electron/scripts/make-update-maps.js release; ls -la release
+      - run: cd electron && node small-updates.test.js
