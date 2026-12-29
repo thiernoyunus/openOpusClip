@@ -435,6 +435,10 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
                     <span className="block text-xs font-medium text-zinc-400 mb-2">Transcription</span>
                     <TranscriptionPicker {...transcription} hasSonioxKey={hasSonioxKey} onChange={setTranscription} />
                 </div>
+                {/* Only when this job asks the AI something. */}
+                {!inTool && (clipMode === 'ai' || translateClips) && (
+                    <AiModelPicker onGoToSettings={onGoToSettings} />
+                )}
 
                 </div>
                 )}
@@ -450,10 +454,6 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
                         : mode === 'file' && files.length > 1 ? `Generate clips for ${files.length} videos`
                         : clipMode === 'none' ? 'Process video' : 'Generate clips'}
                 </button>
-                {/* Only when this job asks the AI something. */}
-                {hasInput && !inTool && (clipMode === 'ai' || translateClips) && (
-                    <AiModelPicker onGoToSettings={onGoToSettings} className="mx-auto mt-3" />
-                )}
             </form>
         </div>
     );

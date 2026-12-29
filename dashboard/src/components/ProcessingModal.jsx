@@ -159,7 +159,7 @@ export default function ProcessingModal({
                   </button>
                 )}
                 {/* Try again uses the model chosen here. */}
-                {failure.ai && !failure.key && <AiModelPicker onGoToSettings={onOpenSettings} boxed />}
+                {failure.ai && !failure.key && <AiModelPicker onGoToSettings={onOpenSettings} compact />}
               </div>
               {canRetry && <p className="text-xs text-muted mt-2">{KEPT[retryFrom]}</p>}
               {(retryError || youtubeAuthError) && (

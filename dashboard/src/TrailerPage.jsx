@@ -161,6 +161,7 @@ export default function TrailerPage({ onGoToSettings }) {
               <span className="block text-xs font-medium text-zinc-400 mb-2">Transcription</span>
               <TranscriptionPicker {...transcription} hasSonioxKey={!!sonioxKey} onChange={setTranscription} />
             </div>
+            <AiModelPicker onGoToSettings={onGoToSettings} />
 
             <button
               type="submit"
@@ -170,7 +171,6 @@ export default function TrailerPage({ onGoToSettings }) {
               <Film size={16} />
               Generate trailer
             </button>
-            <AiModelPicker onGoToSettings={onGoToSettings} className="mx-auto mt-3" />
             </div>
             )}
           </form>
