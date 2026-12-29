@@ -11,7 +11,8 @@ contextBridge.exposeInMainWorld('openOpusYouTube', Object.freeze({
 }));
 
 // Takes a File the user picked or dropped, never a path: the page cannot name
-// files itself. Resolves to a one-time token, or null to upload normally.
+// files itself. Resolves to a one-time token, to { diskFull: message },
+// or to null to upload normally.
 contextBridge.exposeInMainWorld('openOpusFiles', Object.freeze({
   handOver: async (file) => {
     const filePath = webUtils.getPathForFile(file);

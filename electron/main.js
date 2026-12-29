@@ -71,18 +71,29 @@ ipcMain.handle('open-opus-telemetry:get-context', () => telemetry.getContext());
 // read a file by path. New every launch, shared only through the backend's env.
 const LOCAL_FILE_SECRET = crypto.randomBytes(32).toString('hex');
 
-ipcMain.handle('open-opus-files:hand-over', async (_event, filePath) => {
-  try {
-    const res = await fetch(BACKEND_URL + '/api/local-file', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Local-File-Secret': LOCAL_FILE_SECRET },
-      body: JSON.stringify({ path: filePath }),
-    });
-    return res.ok ? (await res.json()).token : null;
-  } catch {
-    return null; // the page uploads the file normally
-  }
-});
+// Resolves to a token, to { diskFull: message }, or to null: the page then
+// uploads the file normally.
+ipcMain.handle('open-opus-files:hand-over', (_event, filePath) => new Promise((resolve) => {
+  // Not fetch(): it gives up after 5 minutes, and copying a very large video
+  // from a slow drive can take longer.
+  const req = http.request(BACKEND_URL + '/api/local-file', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Local-File-Secret': LOCAL_FILE_SECRET },
+  }, async (res) => {
+    try {
+      let body = '';
+      res.setEncoding('utf8');
+      for await (const chunk of res) body += chunk;
+      const reply = JSON.parse(body);
+      if (res.statusCode === 200) resolve(reply.token);
+      else resolve(res.statusCode === 507 ? { diskFull: reply.detail } : null);
+    } catch {
+      resolve(null);
+    }
+  });
+  req.on('error', () => resolve(null));
+  req.end(JSON.stringify({ path: filePath }));
+}));
 
 ipcMain.handle('open-opus-youtube:get-status', () => ({
   signedIn: youtubeAuth.isSignedIn(DATA),

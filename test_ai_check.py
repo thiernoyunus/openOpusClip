@@ -1,7 +1,9 @@
 """AI trouble shows before the long transcription, and a lost connection after it
 does not throw the transcript away."""
 import json
+import threading
 import types
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import pytest
@@ -123,3 +125,55 @@ def test_server_errors_get_another_try(monkeypatch, clock):
     with pytest.raises(main.ClipAnalysisError):
         run()
     assert len(calls) == 1
+
+
+@pytest.fixture
+def google(monkeypatch):
+    """A stand-in for Google's server, asked by Google's own client library."""
+    pytest.importorskip("google.genai")
+    keys = []
+
+    class Google(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            keys.append(self.headers["x-goog-api-key"])
+            good = keys[-1] == "good"
+            body = json.dumps(
+                {"candidates": [{"content": {"parts": [{"text": '{"ok": true}'}]}}]} if good else
+                {"error": {"code": 400, "status": "INVALID_ARGUMENT",
+                           "message": "API key not valid. Please pass a valid API key."}}).encode()
+            self.send_response(200 if good else 400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Google)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("LLM_MODEL", "gemini-x")
+    yield keys
+    server.shutdown()
+    server.server_close()
+
+
+def test_the_question_really_reaches_google(google, monkeypatch, capsys):
+    monkeypatch.setenv("LLM_API_KEY", "good")
+    main.check_ai_first("analyze")
+    assert google == ["good"]
+    assert "did not answer" not in capsys.readouterr().out
+    monkeypatch.setenv("LLM_API_KEY", "wrong")
+    with pytest.raises(SystemExit):
+        main.check_ai_first("analyze")
+    assert google == ["good", "wrong"]
+
+
+def test_a_gemini_client_works_without_keeping_it_in_a_variable(google):
+    ai = llm.LLMSettings(provider="gemini", api_key="good", model="gemini-x")
+    reply = llm.make_client(ai).models.generate_content(model=ai.model, contents="x")
+    assert reply.text == '{"ok": true}'

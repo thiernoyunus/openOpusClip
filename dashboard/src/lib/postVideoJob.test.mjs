@@ -68,3 +68,10 @@ test('a full disk is reported before anything is uploaded', async () => {
   await assert.rejects(run(), { status: 507 });
   assert.equal(sent.length, 0);
 });
+
+test('a hand-over that does not fit on the disk says so and uploads nothing', async () => {
+  globalThis.openOpusFiles = { handOver: async () => ({ diskFull: 'Free up space.' }) };
+  answer(200);
+  await assert.rejects(run(), { status: 507, storageMessage: 'Free up space.' });
+  assert.equal(sent.length, 0);
+});

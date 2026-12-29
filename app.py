@@ -64,7 +64,7 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 # servers with plenty of RAM/cores; each job is a full main.py subprocess.
 JOB_POLL_SECONDS = 2.0  # how often run_job checks on a running job
 MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "1"))
-MAX_FILE_SIZE_MB = 2048  # 2GB limit
+MAX_FILE_SIZE_MB = 2048  # for uploads; the desktop app takes files of any size
 # Set by the desktop app at every launch; empty (= no path hand-over) elsewhere.
 # Popped so the job processes we start don't inherit it.
 LOCAL_FILE_SECRET = os.environ.pop("OPENSHORTS_LOCAL_FILE_SECRET", "")
@@ -1021,6 +1021,10 @@ _SPACE_ACTION = "Free up disk space on the computer running OpenShorts, then try
 def _check_upload_space(size, *, before_upload):
     if size > MAX_FILE_SIZE_MB * 1024**2:
         raise HTTPException(413, f"File too large. Max size {MAX_FILE_SIZE_MB}MB")
+    _check_free_space(size, before_upload=before_upload)
+
+
+def _check_free_space(size, *, before_upload=False):
     # Large uploads are temporarily stored by the form reader before we copy them.
     paths = [UPLOAD_DIR]
     if before_upload and size > 1024**2:
@@ -1307,10 +1311,12 @@ def _copy_local_file(src: str, dest: str) -> None:
         # -c clones on APFS (no data copied). It can refuse a file on another
         # drive, which then gets a normal copy.
         if subprocess.run(["/bin/cp", "-c", src, dest], capture_output=True).returncode:
+            _check_free_space(os.path.getsize(src))
             shutil.copyfile(src, dest)
         os.chflags(dest, 0)  # a Finder-locked source must not make our copy undeletable
         os.utime(dest)  # the upload sweep goes by age, and a clone keeps the old date
     else:
+        _check_free_space(os.path.getsize(src))
         shutil.copyfile(src, dest)
 
 
@@ -1333,12 +1339,14 @@ def hand_over_local_file(request: Request, path: str = Body(..., embed=True)):
     try:
         if not os.path.isabs(path) or not os.path.isfile(path):
             raise HTTPException(status_code=400, detail="Not a file")
-        if os.path.getsize(path) > MAX_FILE_SIZE_MB * 1024 * 1024:
-            raise HTTPException(status_code=413, detail=f"File too large. Max size {MAX_FILE_SIZE_MB}MB")
         _copy_local_file(path, dest)
-    except (OSError, ValueError) as e:
-        if os.path.exists(dest):
+    except (HTTPException, OSError, ValueError) as e:
+        if os.path.lexists(dest):
             os.remove(dest)
+        if isinstance(e, HTTPException):
+            raise
+        if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+            raise HTTPException(507, f"OpenShorts ran out of disk space. {_SPACE_ACTION}") from e
         raise HTTPException(status_code=400, detail=f"Could not copy the file ({type(e).__name__})")
     local_files[token] = dest
     return {"token": token}
