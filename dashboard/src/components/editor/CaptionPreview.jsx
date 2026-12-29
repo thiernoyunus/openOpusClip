@@ -18,8 +18,8 @@ import { getFontStack, captionFontFaces } from '@remotion-src/lib/fonts';
  *   scaled to fit its parent box (measured) — so a big/long style shows every
  *   word instead of clipping. Give the parent an explicit width and height.
  * - `animate` runs the caption word-by-word on a loop (highlight walks across
- *   the words, entrance animations play) — used for the selected tile so you
- *   see how it behaves when it's on. Unselected tiles show a settled pose.
+ *   the words, entrance animations play), but only while the tile is on screen.
+ *   Without it the tile shows a settled pose.
  *
  * ponytail: skips the block-level glow/drop-shadow filter (blockFilter lives
  * inside Subtitles.tsx and isn't exported). Core look is faithful.
@@ -43,9 +43,33 @@ const BASE_STYLE = {
 
 const SAMPLE_WORDS = ['To', 'get', 'started'];
 const FPS = 30;
-const FROZEN_FRAME = 30; // settled/resting pose for unselected tiles
+const FROZEN_FRAME = 30; // settled/resting pose for tiles that aren't animating
 const WORD_SECONDS = 0.5; // how long each word holds the highlight while animating
 const TAIL_SECONDS = 1.0; // pause on the full line before the loop restarts
+
+// One clock for every animated tile, so a whole grid costs one React update per
+// tick. It stops when no tile is on screen, and the browser pauses it when the
+// window is hidden.
+const LOOP_SECONDS = SAMPLE_WORDS.length * WORD_SECONDS + TAIL_SECONDS;
+const listeners = new Set();
+let raf = 0;
+let lastTick = -1;
+function tick(t) {
+    raf = requestAnimationFrame(tick);
+    const n = Math.floor((t / 1000) * FPS);
+    if (n === lastTick) return;
+    lastTick = n;
+    const frame = n % (LOOP_SECONDS * FPS);
+    listeners.forEach((listener) => listener(frame));
+}
+function onClock(listener) {
+    listeners.add(listener);
+    if (listeners.size === 1) raf = requestAnimationFrame(tick);
+    return () => {
+        listeners.delete(listener);
+        if (!listeners.size) cancelAnimationFrame(raf);
+    };
+}
 
 let fontsInjected = false;
 function ensureFonts() {
@@ -75,20 +99,21 @@ export default function CaptionPreview({ templateId, animate = false }) {
         return () => { alive = false; };
     }, []);
 
-    // Animation loop: advance a frame counter over the caption's length, on a
-    // loop. Only the selected tile animates, so this rAF is cheap.
+    // Follow the shared clock while the tile is on screen.
     useEffect(() => {
-        if (!animate) { setFrame(FROZEN_FRAME); return; }
-        const totalSec = SAMPLE_WORDS.length * WORD_SECONDS + TAIL_SECONDS;
-        let raf, start;
-        const tick = (t) => {
-            if (start == null) start = t;
-            const elapsed = ((t - start) / 1000) % totalSec;
-            setFrame(elapsed * FPS);
-            raf = requestAnimationFrame(tick);
+        if (!animate) return undefined;
+        let stop = null;
+        const observer = new IntersectionObserver((entries) => {
+            const visible = entries[entries.length - 1].isIntersecting;
+            if (visible && !stop) stop = onClock(setFrame);
+            else if (!visible && stop) { stop(); stop = null; }
+        });
+        observer.observe(boxRef.current);
+        return () => {
+            observer.disconnect();
+            stop?.();
+            setFrame(FROZEN_FRAME);
         };
-        raf = requestAnimationFrame(tick);
-        return () => cancelAnimationFrame(raf);
     }, [animate]);
 
     // Scale the (wrapped) caption to fit its box. scrollWidth/Height ignore CSS
@@ -101,9 +126,11 @@ export default function CaptionPreview({ templateId, animate = false }) {
         const bw = box.clientWidth, bh = box.clientHeight;
         const cw = cap.scrollWidth, ch = cap.scrollHeight;
         if (!bw || !bh || !cw || !ch) return;
-        const next = Math.min(bw / cw, bh / ch, 1) * 0.94;
+        // Leave room for the spoken word at its biggest, or a long one is cut off.
+        const grown = Math.max(1, template.activeScale ?? 1);
+        const next = Math.min(bw / (cw * grown), bh / ch, 1) * 0.94;
         setFit((prev) => (Math.abs(prev - next) > 0.005 ? next : prev));
-    }, [templateId, fontsReady]);
+    }, [template, fontsReady]);
 
     const wordStart = (i) => i * WORD_SECONDS * FPS;
     const activeIndex = animate

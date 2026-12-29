@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { X, Scissors, Captions, ChevronLeft, ChevronRight, Ban, Languages } from 'lucide-react';
+import { X, Scissors, Captions, ChevronLeft, ChevronRight, Ban } from 'lucide-react';
 import { CAPTION_TEMPLATES } from '@remotion-src/lib/captionTemplates';
 import { useTourActive } from '../lib/useTourActive.js';
 import { saveDefaultCaptionStyle, loadDefaultCaptionStyle } from './editor/useEditorState';
@@ -8,6 +8,7 @@ import { ASPECT_RATIOS } from '../lib/aspectRatios';
 import { DEFAULT_ENGINE } from '../lib/transcriptionModels';
 import { useVideoSource } from '../lib/useVideoSource';
 import AiModelPicker from './AiModelPicker';
+import OptionPicker from './OptionPicker';
 import TranscriptionPicker from './TranscriptionPicker';
 import VideoSourcePicker from './VideoSourcePicker';
 import { fmtTime } from './translate/subtitleRules';
@@ -23,6 +24,11 @@ const CLIP_LENGTHS = [
     { value: '90-180', label: '90s – 3m', min: 90, max: 180 },
     { value: '180-300', label: '3 – 5m', min: 180, max: 300 },
     { value: '300-600', label: '5 – 10m', min: 300, max: 600 },
+];
+
+const TRANSLATE_GROUPS = [
+    { id: 'off', options: [{ value: '', label: 'Off', help: 'Captions stay in the language spoken' }] },
+    { id: 'languages', name: 'Translate into', options: TARGET_LANGUAGES.map((l) => ({ value: l, label: l })) },
 ];
 
 // One caption-style tile: a framed preview cell above a label. The preview
@@ -98,8 +104,7 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
     const [momentPrompt, setMomentPrompt] = useState('');
     // Translate the clips' captions (moments are still picked from the
     // original speech; only the captions change language).
-    const [translateClips, setTranslateClips] = useState(false);
-    const [targetLanguage, setTargetLanguage] = useState('English');
+    const [targetLanguage, setTargetLanguage] = useState(''); // '' = off
     const [captionTemplate, setCaptionTemplate] = useState(() => {
         const d = loadDefaultCaptionStyle();
         return d?.enabled === true ? (d.style?.template ?? 'none') : 'none';
@@ -174,7 +179,7 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
         }
         const length = CLIP_LENGTHS.find((c) => c.value === clipLength) ?? CLIP_LENGTHS[0];
         const settings = { aspectRatio };
-        if (translateClips) {
+        if (targetLanguage) {
             settings.translateClips = true;
             settings.targetLanguage = targetLanguage;
         }
@@ -334,40 +339,6 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
                             )}
                         </div>
                     ))}
-
-                    {!inTool && (
-                        <div data-tour="option-translate" className="mt-4 pt-4 border-t border-edge">
-                            <label className="flex items-center gap-2 cursor-pointer w-fit">
-                                <input
-                                    type="checkbox"
-                                    checked={translateClips}
-                                    onChange={(e) => setTranslateClips(e.target.checked)}
-                                    className="accent-primary w-4 h-4 cursor-pointer"
-                                />
-                                <Languages size={14} className="text-zinc-400" />
-                                <span className="text-xs font-medium text-zinc-300">Translate captions</span>
-                            </label>
-                            {translateClips && (
-                                <div className="mt-3 space-y-2">
-                                    <label className="block">
-                                        <span className="block text-xs font-medium text-zinc-400 mb-2">Translate into</span>
-                                        <select
-                                            value={targetLanguage}
-                                            onChange={(e) => setTargetLanguage(e.target.value)}
-                                            className="input-field cursor-pointer"
-                                        >
-                                            {TARGET_LANGUAGES.map((l) => (
-                                                <option key={l} value={l}>{l}</option>
-                                            ))}
-                                        </select>
-                                    </label>
-                                    <p className="text-[11px] text-zinc-500">
-                                        The best moments are picked from the original speech, then each clip gets {targetLanguage} subtitles, one line of the translation at a time. The voice stays in the original language. Uses the AI model chosen below.
-                                    </p>
-                                </div>
-                            )}
-                        </div>
-                    )}
                 </div>
 
                 {/* Caption preset strip — two-row grid, paged horizontally.
@@ -419,7 +390,7 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
                                 label={tpl.label}
                                 onClick={() => pickCaption(tpl)}
                             >
-                                <CaptionPreview templateId={tpl.id} animate={captionTemplate === tpl.id} />
+                                <CaptionPreview templateId={tpl.id} animate />
                             </CaptionCell>
                         ))}
                     </div>
@@ -429,6 +400,25 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
                 </div>
                 )}
 
+                {!inTool && (
+                    <div data-tour="option-translate" className="mt-5">
+                        <span className="block text-xs font-medium text-zinc-400 mb-2">Translate captions</span>
+                        <OptionPicker
+                            groups={TRANSLATE_GROUPS}
+                            value={targetLanguage}
+                            onChange={setTargetLanguage}
+                            label={targetLanguage || 'Off'}
+                            help={targetLanguage ? 'The voice stays in the original language' : 'Choose a language to translate the captions into'}
+                            ariaLabel="Translate captions"
+                        />
+                        {targetLanguage && (
+                            <p className="text-[11px] text-zinc-500 mt-2">
+                                Each clip gets {targetLanguage} subtitles, one line at a time, instead of the caption style above. Uses the AI model chosen below.
+                            </p>
+                        )}
+                    </div>
+                )}
+
                 {/* Transcription powers captions AND the editor's transcript,
                     so the model picker stays visible in quick-tool modes too. */}
                 <div data-tour="transcription-engine" className="block mt-5">
@@ -436,7 +426,7 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
                     <TranscriptionPicker {...transcription} hasSonioxKey={hasSonioxKey} onChange={setTranscription} />
                 </div>
                 {/* Only when this job asks the AI something. */}
-                {!inTool && (clipMode === 'ai' || translateClips) && (
+                {!inTool && (clipMode === 'ai' || targetLanguage) && (
                     <AiModelPicker onGoToSettings={onGoToSettings} />
                 )}
 
