@@ -2,7 +2,7 @@
 name: CI quick
 on:
   push:
-    branches: [claude/project-thread-ev3w7q-ci-proof]
+    branches: [claude/project-thread-ev3w7q-ci-quick]
 permissions:
   contents: read
 jobs:
