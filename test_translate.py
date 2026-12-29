@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+import reburn
 import translate as tr
 
 
@@ -134,6 +135,134 @@ def test_burn_reshapes_an_odd_sized_video():
                                  capture_output=True, text=True, check=True).stdout.strip()
             num, den = map(int, sar.split(":"))
             assert abs(num / den - 1) < 0.001, aspect  # square pixels (bar rounding)
+
+
+def _frame_hashes(path, stream):
+    return subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-map", stream, "-f", "framemd5", "-"],
+                          capture_output=True, text=True, check=True).stdout.splitlines()
+
+
+def _packet_times(path):
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts",
+                          "-of", "csv=p=0", path], capture_output=True, text=True, check=True).stdout
+    return sorted(int(x.strip(",")) for x in out.split())
+
+
+def _exports(d, edit, start=None, end=None, **second):
+    """Export, edit the subtitles, export again. Returns (again, a full export
+    of the same edit, whether the second one encoded the whole video)."""
+    src = os.path.join(d, "in.mp4")
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30000/1001:d=40",
+                    "-f", "lavfi", "-i", "sine=d=40", "-shortest", "-preset", "ultrafast",
+                    "-pix_fmt", "yuv420p", src], check=True)
+    cues = [{"start": i * 2 + 0.1, "end": i * 2 + 1.9, "source": "", "text": f"Subtitle {i}"} for i in range(20)]
+    os.makedirs(os.path.join(d, "full"))
+    tr.burn(src, cues, os.path.join(d, "one.mp4"), start=start, end=end)
+    edit(d, cues)
+    tr.burn(src, cues, os.path.join(d, "full", "two.mp4"), start=start, end=end, **second)
+    runs, real = [], tr._run_ffmpeg
+    tr._run_ffmpeg = lambda args, *a: (runs.append(args), real(args, *a))
+    try:
+        tr.burn(src, cues, os.path.join(d, "two.mp4"), start=start, end=end, **second)
+    finally:
+        tr._run_ffmpeg = real
+    assert not [n for n in os.listdir(d) if ".part" in n or n.endswith(".tmp")]
+    return os.path.join(d, "two.mp4"), os.path.join(d, "full", "two.mp4"), any("-frames:v" not in r for r in runs)
+
+
+def test_second_export_redoes_only_what_changed():
+    def fix_a_typo(d, cues):
+        cues[10]["text"] = "Corrected"
+
+    for start, end in ((None, None), (3.21, 37.0)):
+        with tempfile.TemporaryDirectory() as d:
+            again, full, from_zero = _exports(d, fix_a_typo, start, end)
+            assert not from_zero
+            assert _packet_times(again) == _packet_times(full)
+            assert _frame_hashes(again, "0:a") == _frame_hashes(full, "0:a")
+            # Same picture as a full export, frame by frame (a subtitle that
+            # switched one frame early or late would score far below this).
+            log = os.path.join(d, "ssim.log")
+            subprocess.run(["ffmpeg", "-v", "error", "-i", again, "-i", full, "-lavfi", "ssim=stats_file=ssim.log",
+                            "-f", "null", "-"], check=True, cwd=d)  # a Windows path would need escaping
+            with open(log) as f:
+                scores = [float(line.split("All:")[1].split()[0]) for line in f]
+            assert len(scores) == len(_packet_times(full)) and min(scores) > 0.97, min(scores)
+
+
+def test_second_export_starts_over_when_it_must(monkeypatch):
+    runs = []
+
+    def no_ffmpeg(args, *_):
+        runs.append("part" if "-frames:v" in args else "whole")
+        raise RuntimeError("stopped")
+
+    with tempfile.TemporaryDirectory() as d:
+        src, one = os.path.join(d, "in.mp4"), os.path.join(d, "one.mp4")
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=20", src], check=True)
+        cues = [{"start": i * 2 + 0.1, "end": i * 2 + 1.9, "source": "", "text": f"Subtitle {i}"} for i in range(10)]
+        tr.burn(src, cues, one)
+        typo = [*cues[:5], {**cues[5], "text": "Corrected"}, *cues[6:]]
+        monkeypatch.setattr(tr, "_run_ffmpeg", no_ffmpeg)
+
+        def tried(cues=typo, out="two.mp4", **options):
+            runs.clear()
+            with pytest.raises(RuntimeError, match="stopped"):
+                tr.burn(src, cues, os.path.join(d, out), **options)
+            return runs
+
+        # One typo: redo a part, and the whole video when that part fails.
+        assert tried() == ["part", "whole"]
+        assert tried(style="bbc") == ["whole"]
+        assert tried(position="top") == ["whole"]
+        assert tried(aspect="1:1") == ["whole"]
+        assert tried(end=15) == ["whole"]
+        assert tried(out="one.mp4") == ["whole"]  # over the earlier export itself
+        assert tried([{**c, "text": c["text"] + "!"} for c in cues]) == ["whole"]
+        kept = os.stat(src)
+        os.utime(src, (1, 1))  # another video in its place
+        assert tried() == ["whole"]
+        os.utime(src, ns=(kept.st_atime_ns, kept.st_mtime_ns))
+        os.truncate(one, 1000)
+        assert tried() == ["whole"]
+        os.remove(one)
+        assert tried() == ["whole"]
+
+
+def test_third_export_builds_on_the_second():
+    def two_rounds(d, cues):
+        cues[4]["end"] -= 0.5
+        tr.burn(os.path.join(d, "in.mp4"), cues, os.path.join(d, "one_b.mp4"))
+        del cues[12]
+
+    with tempfile.TemporaryDirectory() as d:
+        again, full, from_zero = _exports(d, two_rounds)
+        assert not from_zero
+        assert _packet_times(again) == _packet_times(full)
+        assert _frame_hashes(again, "0:a") == _frame_hashes(full, "0:a")
+
+
+def test_uneven_frame_rate_is_not_reused():
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "in.mp4")
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=2",
+                        "-vf", "select='lt(n,20)+mod(n,3)'", "-fps_mode", "vfr", src], check=True)
+        assert tr._clock(src)[2] is False
+
+
+def test_changed_subtitles_are_found():
+    def ass(*lines):
+        return "head\n" + "".join(f"Dialogue: 0,0:00:0{a}.00,0:00:0{b}.00,Main,,0,0,0,,{t}\n" for a, b, t in lines)
+
+    base = ass((1, 2, "one"), (3, 5, "two"), (4, 6, "three"))
+    assert reburn._changes(base, base) == ([], [(3, 6)])
+    assert reburn._changes(base, ass((1, 2, "one"), (3, 5, "two"), (4, 6, "3")))[0] == [(3, 6), (3, 6)]
+    # The same two lines the other way round stack differently on screen.
+    assert reburn._changes(ass((1, 2, "a"), (1, 2, "b")), ass((1, 2, "b"), (1, 2, "a")))[0]
+    assert reburn._changes(base, base.replace("head", "bigger")) is None
+    # A stretch may not start while lines overlap: their places depend on
+    # which came first. Keyframes at 0, 4 and 8 s; one frame a second.
+    assert reburn._stretches([(5, 6)], [(3, 6)], [float(i) for i in range(12)], [0, 4, 8]) == [[0, 8]]
 
 
 def test_missing_translations_are_asked_again():
