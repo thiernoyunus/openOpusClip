@@ -1194,13 +1194,13 @@ def _download_in_parts(url, headers, path, size, sha256):
 
 
 def _large_files(repo, patterns):
-    """[(url, blob path, bytes, sha256)] of the model's files that take long."""
+    """[(url, blob path, bytes, sha256, name)] of the model's files that take long."""
     import fnmatch
     from huggingface_hub import constants, hf_hub_url
 
     info = _model_info(repo)
     blobs = os.path.join(constants.HF_HUB_CACHE, "models--" + repo.replace("/", "--"), "blobs")
-    return [(hf_hub_url(repo, f.rfilename, revision=info.sha), os.path.join(blobs, f.lfs.sha256), f.size, f.lfs.sha256)
+    return [(hf_hub_url(repo, f.rfilename, revision=info.sha), os.path.join(blobs, f.lfs.sha256), f.size, f.lfs.sha256, f.rfilename)
             for f in info.siblings or []
             if f.lfs and f.size and f.size > _PART_BYTES
             and (not patterns or any(fnmatch.fnmatch(f.rfilename, p) for p in patterns))]
@@ -1208,18 +1208,19 @@ def _large_files(repo, patterns):
 
 def _download_large_files(repo, large):
     """Put the big files where huggingface_hub keeps them. It then finds them
-    there, and only fetches the small ones."""
-    from huggingface_hub import constants
+    there and only has to list them in the model's folder."""
+    from huggingface_hub import constants, hf_hub_download
     from huggingface_hub.utils import WeakFileLock, build_hf_headers
 
     locks = os.path.join(constants.HF_HUB_CACHE, ".locks", "models--" + repo.replace("/", "--"))
     os.makedirs(locks, exist_ok=True)
-    for url, path, size, sha256 in large:
+    for url, path, size, sha256, name in large:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         # The lock huggingface_hub takes: two jobs never write the same file.
         with WeakFileLock(os.path.join(locks, f"{sha256}.lock")):
             if not os.path.exists(path):
                 _download_in_parts(url, build_hf_headers(), path, size, sha256)
+        hf_hub_download(repo, name, revision=_model_info(repo).sha)
 
 
 def ensure_model_downloaded(selected, model_size="base"):
@@ -1270,7 +1271,7 @@ def ensure_model_downloaded(selected, model_size="base"):
             large = _large_files(repo, patterns)
         except Exception:
             pass  # huggingface_hub downloads them then
-    saved = sum(_part_size(n, size) for _, path, size, _ in large for n in _saved_parts(path, size))
+    saved = sum(_part_size(n, size) for _, path, size, _, _ in large for n in _saved_parts(path, size))
     if need and saved:
         need = max(1, need - saved)
         print(f"⏩ Going on with the earlier download: {_gb(saved)} is already here.", flush=True)
@@ -1281,13 +1282,18 @@ def ensure_model_downloaded(selected, model_size="base"):
     print(f"⬇️  Downloading {name}" + (f" ({_gb(need)})" if need else "")
           + " — first use only, it stays on this computer.", flush=True)
     try:
-        try:
-            _download_large_files(repo, large)
-        except Exception as exc:
-            if isinstance(exc, _ConnectionLost) or getattr(exc, "errno", None) == errno.ENOSPC:
-                raise
-            print(f"   Downloading in the usual way instead ({exc}).", flush=True)
-        folder = snapshot_download(repo, allow_patterns=patterns)
+        if large:
+            # Small files first: that asks Hugging Face for the file list, which
+            # it can refuse. Better now than when everything else is here.
+            folder = snapshot_download(repo, allow_patterns=patterns, ignore_patterns=[f[4] for f in large])
+            try:
+                _download_large_files(repo, large)
+            except Exception as exc:
+                if isinstance(exc, _ConnectionLost) or getattr(exc, "errno", None) == errno.ENOSPC:
+                    raise
+                print(f"   Downloading in the usual way instead ({exc}).", flush=True)
+        if not large or _missing_files(folder, files):
+            folder = snapshot_download(repo, allow_patterns=patterns)
         if files and not _missing_files(folder, files):
             _save_verified(folder, files)
         _remove_abandoned_downloads(cache)

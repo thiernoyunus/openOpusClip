@@ -141,3 +141,35 @@ def test_partial_files_of_another_model_are_removed(tmp_path):
     assert os.listdir(tmp_path / "models--c--d" / "blobs") == [SHA]
     t._remove_abandoned_downloads(str(tmp_path))
     assert os.listdir(tmp_path / "models--a--b" / "blobs") == [SHA]
+
+
+@pytest.mark.parametrize("trouble", [None, OSError("no address")])
+def test_the_file_list_is_not_needed_after_the_big_files(tmp_path, monkeypatch, trouble):
+    """Hugging Face can refuse the list. That must not fail a finished download."""
+    import huggingface_hub
+    calls = []
+
+    def snapshot_download(repo, allow_patterns=None, ignore_patterns=None, local_files_only=False):
+        if local_files_only:
+            raise FileNotFoundError
+        calls.append(("list", ignore_patterns))
+        (tmp_path / "config.json").write_bytes(b"{}")
+        if not ignore_patterns:
+            (tmp_path / "model.bin").write_bytes(b"12345")
+        return str(tmp_path)
+
+    def big_files(repo, large):
+        calls.append(("big", [f[4] for f in large]))
+        if trouble:
+            raise trouble
+        (tmp_path / "model.bin").write_bytes(b"12345")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_download)
+    monkeypatch.setattr(t, "_verified_folder", lambda *a: None)
+    monkeypatch.setattr(t, "_remove_abandoned_downloads", lambda *a: None)
+    monkeypatch.setattr(t, "_remote_files", lambda *a: {"config.json": 2, "model.bin": 5})
+    monkeypatch.setattr(t, "_large_files", lambda *a: [("url", str(tmp_path / "blob"), 5, "sha", "model.bin")])
+    monkeypatch.setattr(t, "_download_large_files", big_files)
+    t.ensure_model_downloaded("faster-whisper", "base")
+    expected = [("list", ["model.bin"]), ("big", ["model.bin"])]
+    assert calls == expected + ([("list", None)] if trouble else [])
