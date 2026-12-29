@@ -35,6 +35,7 @@ from transcription import WHISPER_ALIASES, WHISPER_MODELS
 import llm
 import translate as translate_mod
 import chatgpt_auth
+import keep_awake
 
 try:
     import keyring
@@ -188,7 +189,7 @@ jobs: Dict[str, Dict] = {}
 # is fine — a task is short-lived and the frontend polls it immediately after start.
 extend_tasks: Dict[str, Dict] = {}
 extend_tasks_lock = threading.Lock()
-concurrency_semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
+concurrency_semaphore = keep_awake.Semaphore(MAX_CONCURRENT_JOBS)
 
 
 def _request_ai(request: Request, allow_env_key: bool = False) -> "llm.LLMSettings":
@@ -2552,6 +2553,7 @@ async def retranslate_cue(job_id: str, request: Request):
     return {"text": translate_mod.wrap(text)}
 
 
+@keep_awake.while_running()
 def _translate_export_worker(task_id: str, job_id: str, out: str, params: dict):
     def update(**kw):
         with translate_exports_lock:

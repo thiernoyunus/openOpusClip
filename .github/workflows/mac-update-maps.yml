@@ -1,0 +1,58 @@
+name: Mac update maps
+
+# The updater needs a small .blockmap file next to each Mac ZIP to download only
+# what changed. Releases 1.0.27 and 1.0.28 went out without them, so those
+# updates were the full 920 MB. This adds the ones a published release lacks.
+# It never changes or replaces a file that is already there.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, for example v1.0.28
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  maps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    steps:
+      - name: Find Mac ZIPs without a map
+        id: find
+        run: |
+          gh release view "$TAG" --json assets --jq '.assets[].name' > names.txt
+          : > missing.txt
+          while IFS= read -r zip; do
+            grep -Fxq "$zip.blockmap" names.txt || echo "$zip" >> missing.txt
+          done < <(grep '\.zip$' names.txt || true)
+          cat missing.txt
+          if [[ -s missing.txt ]] && grep -Fxq latest-mac.yml names.txt; then echo "any=true" >> "$GITHUB_OUTPUT"; fi
+
+      - uses: actions/checkout@v4
+        if: steps.find.outputs.any == 'true'
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        if: steps.find.outputs.any == 'true'
+        with:
+          node-version: 22
+
+      - name: Make and upload the missing maps
+        if: steps.find.outputs.any == 'true'
+        run: |
+          (cd electron && npm ci --ignore-scripts --no-audit --no-fund)
+          mkdir release
+          gh release download "$TAG" --dir release --pattern latest-mac.yml --pattern '*.zip' --pattern '*.zip.blockmap'
+          node electron/scripts/make-update-maps.js release > made.txt
+          while IFS= read -r map; do gh release upload "$TAG" "$map"; done < made.txt

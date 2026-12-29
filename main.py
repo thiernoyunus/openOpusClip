@@ -2,6 +2,7 @@ import math
 import errno
 import time
 import cv2
+import httpx
 import subprocess
 import argparse
 import re
@@ -23,7 +24,7 @@ from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, SONIOX_SE
 from ffmpeg_utils import concat_command, video_codec_args, write_concat_list
 from gemini_models import DEFAULT_GEMINI_MODEL
 import llm
-from llm import classify_provider_error, get_gemini_retry_delay, is_retryable_provider_error
+from llm import classify_provider_error, get_gemini_retry_delay, is_temporary_error
 
 import warnings
 warnings.filterwarnings("ignore", category=UserWarning, module='google.protobuf')
@@ -2057,6 +2058,72 @@ def _call_cost(response, model_name):
         return None
 
 
+# How long an AI call waits for the internet to come back. The transcript behind
+# it can be an hour of work, and Wi-Fi needs a moment after a laptop wakes up.
+OFFLINE_PATIENCE = 300
+
+
+def _generate(ai, client, prompt):
+    """One AI call. A lost connection is tried again until OFFLINE_PATIENCE is over."""
+    from google.genai import types  # slow to load, see llm._gemini_client
+    lost_at, wait = None, 5
+    while True:
+        try:
+            return client.models.generate_content(
+                model=ai.model,
+                contents=prompt,
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            )
+        except httpx.TransportError as e:
+            if isinstance(e, httpx.ReadTimeout):
+                raise  # connected, but no answer in time: the caller decides
+            lost_at = lost_at or time.monotonic()
+            if time.monotonic() - lost_at + wait > OFFLINE_PATIENCE:
+                raise
+            print(f"📡 Lost the connection to {ai.label} ({e}). Trying again in {wait}s...", flush=True)
+            time.sleep(wait)
+            wait = min(60, wait * 2)
+
+
+def check_ai_first(stage):
+    """Ask the AI one tiny question before the long transcription, so a wrong key,
+    a missing model or used-up credits stop the job now and not an hour later.
+    Exits the job only for errors that waiting cannot fix."""
+    problem = []
+
+    def ask():
+        try:
+            ai = llm.settings_from_env()
+            if not llm.has_credentials(ai):
+                raise RuntimeError(f"401 No API key for {ai.label}. Add it in Settings.")
+            if llm.is_local(ai):
+                # Only see if it runs: loading the model now would fill the memory.
+                try:
+                    httpx.get(ai.base_url, timeout=5)
+                except httpx.ConnectError:
+                    raise RuntimeError(f"404 {ai.label} is not running at {ai.base_url}. Start it first.")
+            else:
+                llm.make_client(ai).models.generate_content(
+                    model=ai.model, contents='Reply with this JSON: {"ok": true}',
+                    config={"response_mime_type": "application/json"})
+        except Exception as e:
+            problem.append(e)
+
+    # A slow answer is no reason to wait: the real call comes later anyway.
+    thread = threading.Thread(target=ask, daemon=True)
+    thread.start()
+    thread.join(timeout=20)
+    if not problem:
+        return
+    error, (provider, model) = problem[0], _active_ai()
+    if llm.is_permanent_error(error):
+        report_failure(stage, classify_provider_error(error), provider, model)
+        print(f"❌ The AI model does not work, so nothing was transcribed yet: {error}")
+        print("👉 Fix it in Settings > AI Model, then press Retry.")
+        sys.exit(2)
+    print(f"⚠️ The AI model did not answer a test question ({error}). Going on, it is needed only later.")
+
+
 def _ask_ai_json(ai, client, prompt, parse, goal, max_retries=3, debug_dir=None):
     """Send prompt to the model and return parse(reply text), a dict, with the
     call's cost added as 'cost_analysis'.
@@ -2066,17 +2133,12 @@ def _ask_ai_json(ai, client, prompt, parse, goal, max_retries=3, debug_dir=None)
     debug_dir so the cause can be checked later. Raises ClipAnalysisError when
     no attempt worked; goal completes its "could not ..." message.
     """
-    from google.genai import types  # slow to load, see llm._gemini_client
     last_error = None
     last_failure_code = 'provider_request_error'
     for attempt in range(1, max_retries + 1):
         try:
             call_started = time.perf_counter()
-            response = client.models.generate_content(
-                model=ai.model,
-                contents=prompt,
-                config=types.GenerateContentConfig(response_mime_type="application/json"),
-            )
+            response = _generate(ai, client, prompt)
             latency_ms = int(round((time.perf_counter() - call_started) * 1000))
             cost_analysis = _call_cost(response, ai.model)
 
@@ -2106,7 +2168,8 @@ def _ask_ai_json(ai, client, prompt, parse, goal, max_retries=3, debug_dir=None)
             last_error = e
             last_failure_code = classify_provider_error(e)
             print(f"❌ AI attempt {attempt}/{max_retries} failed: {e}")
-            if not is_retryable_provider_error(e):
+            offline = isinstance(e, httpx.TransportError) and not isinstance(e, httpx.ReadTimeout)
+            if offline or not is_temporary_error(e):
                 break
             if attempt < max_retries:
                 fallback_wait = min(60, 5 * (2 ** (attempt - 1)))
@@ -3167,6 +3230,8 @@ if __name__ == '__main__':
         print(f"📄 Reusing saved transcript from {args.transcript_file} (skipped transcription).")
         report_stage("transcribe", "done")
     else:
+        if args.mode == 'translate' or translate_clips or not args.skip_analysis:
+            check_ai_first('translate' if args.mode == 'translate' else 'analyze')
         report_stage("transcribe", "start")
         transcribe_start = time.monotonic()
         transcription_provider, transcription_model = transcription_diagnostic_context(args.whisper_model)
