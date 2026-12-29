@@ -66,16 +66,20 @@ cd electron && npm run package:arm64          # -> dist/openOpusClip-<ver>-arm64
 cd electron && npm run package:x64            # -> dist/openOpusClip-<ver>-x64.{dmg,zip}
 ```
 
-Each packaging run produces **two** artifacts per architecture:
+Each packaging run produces these artifacts:
 
 | Artifact | Purpose |
 |---|---|
 | `openOpusClip-<ver>-<arch>.dmg` | what people download and install |
 | `openOpusClip-<ver>-<arch>.zip` | what auto-update installs from |
+| `openOpusClip-<ver>-<arch>.zip.blockmap` | lets auto-update download only what changed |
 | `latest-mac.yml` | version metadata the updater reads (one file, both arches) |
 
-Upload **all five** to the GitHub release — both DMGs, both zips, and the single
-`latest-mac.yml`. The updater ignores the DMG and fails with
+Upload **all seven** to the GitHub release — both DMGs, both zips, both
+`.zip.blockmap` files, and the single `latest-mac.yml`. Without the blockmaps
+every Mac downloads the full ~920 MB instead of ~50 to 150 MB. The *Mac update
+maps* workflow adds missing ones when a release is published, and can be run by
+hand for an older release. The updater ignores the DMG and fails with
 `ERR_UPDATER_ZIP_FILE_NOT_FOUND` if the matching zip is missing, so a DMG-only
 release installs fine but can never update itself.
 

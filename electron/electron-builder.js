@@ -38,6 +38,7 @@ const { execFileSync } = require('node:child_process');
 const loadEnv = require('./scripts/load-env');
 const prunePythonBytecode = require('./scripts/prune-python-bytecode');
 const checkMacUpdateZip = require('./scripts/check-mac-update-zip');
+const stablePythonDates = require('./scripts/stable-python-dates');
 const { updateFeed, validateMacUpdateConfig, writeMacUpdateConfig } = require('./scripts/mac-update-config');
 
 // Feed electron-builder's BUILT-IN notarization from electron/.env.
@@ -199,6 +200,8 @@ module.exports = {
       `${context.packager.appInfo.productFilename}.app`
     );
     validateMacUpdateConfig(appPath);
+    // Last change before the DMG and ZIP are made. Signing would undo it.
+    stablePythonDates(appPath);
     if (notarizeSkipped) {
       console.log(`  • notarization SKIPPED by OPENSHORTS_SKIP_NOTARIZE — do not release this build`);
       return;
