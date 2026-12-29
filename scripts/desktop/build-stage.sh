@@ -262,7 +262,7 @@ fi
 "${EMULATE[@]}" "${PYBIN}" -m pip install "${PIP_ARGS[@]}"
 
 # Stop here if any native library still needs a newer macOS than we promise.
-"${EMULATE[@]}" "${PYBIN}" "${SCRIPT_DIR}/check-min-macos.py" "${STAGE}/python" "${MIN_MACOS}" \
+"${EMULATE[@]}" "${PYBIN}" "${SCRIPT_DIR}/check-min-macos.py" "${STAGE}/python" "${MIN_MACOS}" "${TARGET_ARCH}" \
   || die "some native libraries need a newer macOS than ${MIN_MACOS}"
 
 # On Intel, torch and ctranslate2 (Whisper) each bring their own copy of Intel's
