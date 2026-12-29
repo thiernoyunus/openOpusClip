@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { X, ArrowDown, Check, ChevronRight, Copy, Loader2, RotateCcw, Youtube } from 'lucide-react';
+import AiModelPicker from './AiModelPicker';
 import BlurScrim from './BlurScrim';
 import { stagesFromLogs, waitingNotice } from '../lib/projectHistory';
 
@@ -152,11 +153,13 @@ export default function ProcessingModal({
                     {retryBusy ? 'Starting…' : 'Try again'}
                   </button>
                 )}
-                {(failure.key || failure.ai) && onOpenSettings && (
+                {failure.key && onOpenSettings && (
                   <button type="button" onClick={onOpenSettings} className={SECONDARY}>
-                    {failure.key ? 'Open Settings' : 'Change AI model'}
+                    Open Settings
                   </button>
                 )}
+                {/* Try again uses the model chosen here. */}
+                {failure.ai && !failure.key && <AiModelPicker onGoToSettings={onOpenSettings} compact />}
               </div>
               {canRetry && <p className="text-xs text-muted mt-2">{KEPT[retryFrom]}</p>}
               {(retryError || youtubeAuthError) && (

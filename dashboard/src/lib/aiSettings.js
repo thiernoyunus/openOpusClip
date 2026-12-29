@@ -98,14 +98,21 @@ export const deleteCustomProvider = (id) => {
   changed();
 };
 
+// Switch to one model of a connected provider, for the whole app.
+export const chooseModel = (provider, model) => {
+  saveProviderConfig(provider, { model });
+  setAiProvider(provider);
+};
+
 // Custom local servers (Ollama, LM Studio) run without a key. ChatGPT signs in
 // instead; the backend keeps the tokens and Settings records that it worked.
-export const hasAiKey = () => {
-  const provider = getAiProvider();
+export const isConnected = (provider) => {
   const { key, baseUrl, signedIn } = getProviderConfig(provider);
   if (provider === 'chatgpt') return !!signedIn;
   return isCustomProvider(provider) ? !!baseUrl : !!key;
 };
+
+export const hasAiKey = () => isConnected(getAiProvider());
 
 // Headers for any endpoint that runs a text prompt. The Gemini ones always
 // ride along for Gemini-only steps and older servers.

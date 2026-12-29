@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Languages } from 'lucide-react';
 import AiKeyBanner from './components/AiKeyBanner';
+import AiModelPicker from './components/AiModelPicker';
 import ProcessingModal from './components/ProcessingModal';
 import ToolProjectGrid from './components/ToolProjectGrid';
 import TranscriptionPicker from './components/TranscriptionPicker';
@@ -144,6 +145,7 @@ export default function TranslatePage({ onGoToSettings }) {
                   <span className="block text-xs font-medium text-zinc-400 mb-2">Transcription</span>
                   <TranscriptionPicker {...transcription} hasSonioxKey={!!sonioxKey} onChange={setTranscription} />
                 </div>
+                <AiModelPicker onGoToSettings={onGoToSettings} />
 
                 <button
                   type="submit"
