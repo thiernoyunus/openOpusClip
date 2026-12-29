@@ -153,3 +153,26 @@ test('scheduling several clips posts what the cards show, and nothing for a clip
     await context.close();
   }
 });
+
+test('the playhead follows clicks on the timeline after the aspect ratio changes', async () => {
+  const { context, page } = await openProject();
+  try {
+    await card(page, 1).getByText('Clip title 1', { exact: true }).click();
+    await page.getByRole('button', { name: 'Edit clip' }).click();
+    await page.getByRole('button', { name: 'Play', exact: true }).waitFor();
+    await page.locator('button[aria-expanded]').filter({ hasText: '9:16' }).click();
+    await page.getByText(/16:9/).last().click();
+    await page.waitForTimeout(500);
+
+    const needle = page.locator('[data-playhead]');
+    const before = (await needle.boundingBox()).x;
+    const ruler = await page.getByText('00:00', { exact: true }).first().boundingBox();
+    const clickX = ruler.x + 150;
+    await page.mouse.click(clickX, ruler.y + ruler.height / 2);
+    await page.waitForTimeout(300);
+    const after = (await needle.boundingBox()).x;
+    assert.ok(Math.abs(after - clickX) < 10, `playhead went from ${before} to ${after}, clicked ${clickX}`);
+  } finally {
+    await context.close();
+  }
+});
