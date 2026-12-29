@@ -11,6 +11,10 @@ export async function postVideoJob(url, file, fields, headers) {
   };
 
   const token = await globalThis.openOpusFiles?.handOver(file).catch(() => null);
+  if (token?.diskFull) {
+    const error = new Error(token.diskFull);
+    throw Object.assign(error, { status: 507, storageMessage: token.diskFull });
+  }
   if (token) {
     try {
       return await start('local_file', token);
