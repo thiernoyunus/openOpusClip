@@ -133,7 +133,9 @@ def test_a_failed_copy_leaves_nothing_behind(client, video, monkeypatch):
             f.write(b"part")
         raise OSError(errno.ENOSPC, "disk full")
     monkeypatch.setattr(server, "_copy_local_file", full_disk)
-    assert hand_over(client, video).status_code == 400
+    reply = hand_over(client, video)
+    assert reply.status_code == 507
+    assert "Free up disk space" in reply.json()["detail"]
     assert os.listdir(server.UPLOAD_DIR) == []
 
 
@@ -173,9 +175,19 @@ def test_hopeless_uploads_are_refused_before_the_body_is_read(client, monkeypatc
     assert parsed == []
 
 
-def test_too_large_by_path(client, video, monkeypatch):
+def test_the_upload_limit_does_not_count_for_a_file_on_this_computer(client, video, monkeypatch):
     monkeypatch.setattr(server, "MAX_FILE_SIZE_MB", 0)
-    assert hand_over(client, video).status_code == 413
+    token = hand_over(client, video).json()["token"]
+    assert process(client, token).status_code == 200
+
+
+def test_a_copy_that_does_not_fit_is_refused_before_it_starts(client, video, monkeypatch):
+    monkeypatch.setattr(server.shutil, "disk_usage", lambda _path: shutil._ntuple_diskusage(10, 10, 3))
+    monkeypatch.setattr(server.shutil, "copyfile", lambda *_: pytest.fail("copied"))
+    reply = hand_over(client, video)
+    assert reply.status_code == 507
+    assert "Free up disk space" in reply.json()["detail"]
+    assert os.listdir(server.UPLOAD_DIR) == []
 
 
 def test_prototype_endpoints_are_gone():
