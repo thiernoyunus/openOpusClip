@@ -434,6 +434,33 @@ def is_retryable_provider_error(error):
     return any(marker in error_text for marker in retryable_markers)
 
 
+def is_temporary_error(error):
+    """Errors worth another try: a busy provider, a server error on its side,
+    or a dropped connection."""
+    return (is_retryable_provider_error(error)
+            or isinstance(error, httpx.TransportError)
+            or re.match(r"5\d\d\b", str(error)) is not None)
+
+
+def is_permanent_error(error):
+    """Errors that waiting will not fix: a wrong key or model, no credits left,
+    or a used-up daily limit. Unsure counts as no."""
+    if isinstance(error, chatgpt_auth.NotSignedIn):
+        return True
+    text = str(error)
+    if text in _PLAN_ERRORS.values():  # ChatGPT: plan limit reached, or no right to use it
+        return not text.startswith("503")
+    if re.search(r"insufficient.?(quota|balance|credit|funds)|per.?day", text, re.IGNORECASE):
+        return True
+    return re.match(r"(400|401|402|403|404)\b", text) is not None
+
+
+def is_local(settings):
+    """A model running on this computer (Ollama, LM Studio)."""
+    return re.search(r"//(localhost|127\.|0\.0\.0\.0|\[::1\]|host\.docker\.internal)",
+                     getattr(settings, "base_url", None) or "") is not None
+
+
 def classify_provider_error(error):
     """Map provider exceptions to stable, provider-neutral failure labels."""
     if isinstance(error, OSError) and error.errno == errno.ENOSPC:
