@@ -93,6 +93,14 @@ def test_a_clip_without_a_whole_framing_or_its_translation_is_not_finished(proje
     assert titles(project) == OLD + [("new1", "video1"), ("new2", "video2")]
 
 
+def test_a_clip_stopped_before_its_captions_were_added_is_not_finished(project):
+    run("""
+plan(2, translation={'cues': [1]}); finish(1, '{"subtitles": {}}'); finish(2)
+os.rename(os.path.join(out, 'n_clip_2.framing.json'), os.path.join(out, 'n_clip_2_temp_framing.json')); sys.exit(2)
+""")
+    assert titles(project) == OLD + [("new1", "video1")]
+
+
 def test_a_hang_ends_and_keeps_the_finished_clips(project, monkeypatch):
     monkeypatch.setattr(app, "MORE_CLIPS_STALL_SECONDS", 3)
     # A hung ffmpeg: main.py keeps saying so, its file does not grow.

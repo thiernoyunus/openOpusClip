@@ -98,7 +98,7 @@ scripts/check.sh python lint   # only the checks whose name contains one of thes
 |--------|-------|---------|
 | POST | `/api/process` | Submit video for processing |
 | GET | `/api/status/{job_id}` | Poll job status and logs |
-| POST | `/api/jobs/{job_id}/retry` | Rerun a failed job from where it stopped (reuses the kept video + transcript via `resume.json`) |
+| POST | `/api/jobs/{job_id}/retry` | Rerun a failed job from where it stopped (reuses the kept video + transcript via `resume.json`; once clips are chosen, makes only the unfinished ones and never touches finished clips). A job running when the app stopped comes back as failed |
 | GET/PUT | `/api/translate/{job_id}` | Load / save a Translate project's subtitles, style and export range |
 | GET | `/api/translate/{job_id}/download` | SRT or VTT (translation, original, or both), optionally for a time range |
 | POST | `/api/translate/{job_id}/retranslate` | Re-translate one subtitle (optionally "shorter") |
