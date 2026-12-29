@@ -68,6 +68,12 @@
   }
 }
 
+/* Under an open dialog's blur (BlurScrim) nobody can see a spinner turn, but each
+   turn makes the browser draw the whole blur again. */
+.page-behind-blur :is(.animate-spin, .animate-pulse):not(.blur-scrim *) {
+  animation-play-state: paused;
+}
+
 /* Platform tour: make the highlighted element pop against the dark app so
    it's obvious what the current step is pointing at. */
 .driver-active .driver-active-element {

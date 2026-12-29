@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import BlurScrim from '../BlurScrim';
 import Tip from './Tip';
 import { X, Download, Film, FileText, Loader2 } from 'lucide-react';
 import { getApiUrl } from '../../config';
@@ -95,7 +96,7 @@ export default function ExportPanel({ jobId, style, range, targetLanguage, befor
   );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4" onClick={onClose}>
+    <BlurScrim tint="bg-black/60" className="z-50 p-4" onClick={onClose}>
       <div className="bg-surface border border-edge rounded-xl w-full max-w-lg shadow-2xl" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between p-5 pb-3">
           <h2 className="text-base font-medium text-fg">Export</h2>
@@ -166,7 +167,7 @@ export default function ExportPanel({ jobId, style, range, targetLanguage, befor
           </div>
         </div>
       </div>
-    </div>
+    </BlurScrim>
   );
 }
 

@@ -71,10 +71,12 @@ export const whyNotFast = (p: any): string | null => {
     clips.flatMap((c) => Object.keys(c)).find((k) => !KNOWN_CLIP.has(k)) ??
     Object.keys(f.transitions ?? {}).find((k) => !KNOWN_TRANSITIONS.has(k));
   if (unknown) return `unknown setting ${unknown}`;
-  if (f.broll?.length || f.overlays?.length) return "b-roll or image overlays";
-  if (f.music || f.audio?.length) return "added music or sounds";
+  if (f.broll?.length || f.overlays?.some((o: any) => o.kind !== "image")) return "b-roll";
+  // Other kinds may move (GIF, WebP).
+  if (f.overlays?.some((o: any) => !/\.(png|jpe?g)$/i.test(o.url))) return "image that may be animated";
+  // The normal export shifts .ogg sound slightly where its slices meet; others are untested.
+  if ([f.music, ...(f.audio ?? [])].some((a: any) => a && !/\.(mp3|m4a|wav)$/i.test(a.url))) return "other sound format";
   if (f.transitions?.cutCrossfade && f.transitions.cutStyle === "zoom") return "zoom cuts";
-  if (Math.abs(p.width / p.height - 9 / 16) >= 0.01) return "not 9:16";
   if (p.width % 2 || p.height % 2) return "odd canvas size";
   const layout = clips.find((c) => !KNOWN_LAYOUTS.has(c.layout));
   if (layout) return `layout ${layout.layout}`;
@@ -168,8 +170,14 @@ const readSource = async (file: string): Promise<Source> => {
   };
 };
 
-/** The clips' own sound, cut to the sample and joined, as a WAV file. */
-const writeAudio = async (res: Resources, src: Source, plan: Plan, fps: number, file: string) => {
+/** Where output frame `frame` starts, in samples. */
+const samplesAt = (frame: number, fps: number) => Math.round((frame / fps) * SAMPLE_RATE);
+const clip16 = (v: number) => Math.max(-32768, Math.min(32767, v));
+
+/** The clips' own sound, cut to the sample and joined, plus the added sounds, as a WAV file. */
+const writeAudio = async (
+  res: Resources, src: Source, plan: Plan, fps: number, file: string, added: Promise<Int32Array> | null
+) => {
   const from = Math.min(...plan.clips.map((c) => c.trimBefore)) / fps;
   const to = Math.max(...plan.clips.map((c) => c.trimBefore + c.frames)) / fps;
   if (to - from > MAX_SOURCE_SPAN_SEC) throw new Error("source too long");
@@ -181,19 +189,24 @@ const writeAudio = async (res: Resources, src: Source, plan: Plan, fps: number, 
   ]));
   const wav = await fs.promises.readFile(raw);
   const pcm = wav.subarray(wav.indexOf("data") + 8);
-  const samplesAt = (frames: number) => Math.round((frames / fps) * SAMPLE_RATE);
   const total = plan.clips.reduce((n, c) => n + c.frames, 0);
-  const out = Buffer.alloc(44 + samplesAt(total) * 4);
+  const out = Buffer.alloc(44 + samplesAt(total, fps) * 4);
   let frame = 0;
   for (const c of plan.clips) {
-    const start = samplesAt(frame);
-    const src0 = samplesAt(c.trimBefore) - Math.round(from * SAMPLE_RATE);
-    pcm.copy(out, 44 + start * 4, src0 * 4, (src0 + samplesAt(frame + c.frames) - start) * 4);
+    const start = samplesAt(frame, fps);
+    const src0 = samplesAt(c.trimBefore, fps) - Math.round(from * SAMPLE_RATE);
+    pcm.copy(out, 44 + start * 4, src0 * 4, (src0 + samplesAt(frame + c.frames, fps) - start) * 4);
     frame += c.frames;
   }
   if (plan.volume !== 1) {
     for (let i = 44; i < out.length; i += 2) {
-      out.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(out.readInt16LE(i) * plan.volume))), i);
+      out.writeInt16LE(clip16(Math.round(out.readInt16LE(i) * plan.volume)), i);
+    }
+  }
+  if (added) {
+    const sum = await added;
+    for (let i = 0; i < sum.length; i++) {
+      if (sum[i]) out.writeInt16LE(clip16(out.readInt16LE(44 + i * 2) + sum[i]), 44 + i * 2);
     }
   }
   out.write("RIFF", 0);
@@ -310,11 +323,42 @@ interface TextDrawer {
   prints: string[][];
 }
 
+/** Sounds are fetched for this many frames at a time. */
+const SOUND_FRAMES = 60;
+
+/** What the added sounds play at output frames [from, to), as base64 of 16-bit stereo. */
+const listen = async (from: number, to: number, sheetId: number) => {
+  const heard: Array<{ frame: number; samples: string }> = [];
+  for (let f = from; f < to; f++) {
+    await window.showFrame(f, sheetId);
+    for (const a of window.remotion_collectAssets()) {
+      // Remotion plays what it can't decode in another way, which has no samples to take.
+      if (a.type !== "inline-audio" || a.toneFrequency !== 1) throw new Error("sound the browser can't decode");
+      const bytes = new Uint8Array(new Int16Array(a.audio).buffer);
+      let text = "";
+      for (const b of bytes) text += String.fromCharCode(b);
+      heard.push({ frame: a.frame, samples: window.btoa(text) });
+    }
+  }
+  return heard;
+};
+
+/** Puts one output frame's worth of a sound into the sum of all of them. */
+export const mixIn = (sum: Int32Array, samples: Int16Array, frame: number, fps: number): void => {
+  const at = samplesAt(frame, fps) * 2;
+  const end = Math.min(sum.length, samplesAt(frame + 1, fps) * 2, at + samples.length);
+  for (let i = at; i < end; i++) sum[i] += samples[i - at];
+};
+
 /**
- * Starts the browser side. What it returns finds the distinct pictures of the
- * text in output frames [from, to) and photographs them.
+ * Starts the browser side. `text` finds the distinct pictures of the text (and
+ * image overlays) in output frames [from, to) and photographs them. `addedSound` has
+ * Remotion's own <Audio> play the added music and sounds, just like in the normal
+ * export, so that trims, loops, fades and decoding can't differ from it.
  */
-const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, props: any, total: number): Promise<TextDrawer> => {
+const openPages = async (
+  res: Resources, browser: any, o: FastExportOptions, props: any, total: number
+): Promise<{ text: TextDrawer; addedSound: () => Promise<Int32Array> }> => {
   const { width, height, fps } = o.props;
   const server = await RenderInternals.prepareServer({
     webpackConfigOrServeUrl: o.serveUrl,
@@ -330,8 +374,7 @@ const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, pr
   });
   res.add(() => server.closeServer(true));
 
-  // One tab for everything: more would share the same Chrome thread anyway.
-  const openTab = async () => {
+  const openTab = async (sound: boolean) => {
     const page = await browser.newPage({
       context: () => null, logLevel: "error", indent: false, pageIndex: 0, onBrowserLog: null, onLog: () => {},
     });
@@ -339,10 +382,10 @@ const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, pr
     // tsx (npm run dev) wraps functions in a helper the page doesn't have.
     await page.evaluateOnNewDocument("window.__name = (f) => f");
     await page.evaluateOnNewDocument(
-      (input: string) => {
+      (input: string, sound: boolean) => {
         Object.assign(window, {
           remotion_puppeteerTimeout: 30000,
-          remotion_isMainTab: false,
+          remotion_isMainTab: sound, // the one that decodes media
           remotion_mediaCacheSizeInBytes: null,
           remotion_initialMemoryAvailable: 1e9,
           remotion_sampleRate: 48000,
@@ -350,41 +393,45 @@ const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, pr
           remotion_initialFrame: 0,
           remotion_attempt: 1,
           remotion_proxyPort: 0,
-          remotion_audioEnabled: false,
+          remotion_audioEnabled: sound,
           remotion_videoEnabled: true,
           remotion_logLevel: "error",
           remotion_broadcastChannel: new BroadcastChannel("remotion-video-frame-extraction"),
           process: { env: { NODE_ENV: "production" } },
         });
       },
-      JSON.stringify(props)
+      JSON.stringify(props),
+      sound
     );
     await page.goto({ url: `http://localhost:${server.offthreadPort}`, timeout: 30000, options: {} });
     await page.evaluate("document.body.style.background = 'transparent'");
+    return page;
+  };
+
+  let sheets = 0;
+  /** Gives OverlaySheet new props; returns the id to show() it by. */
+  const mountSheet = async (page: any, more: object): Promise<number> => {
+    const sheetId = ++sheets;
+    await page.evaluate(mount, JSON.stringify({ ...props, ...more, sheetId }), total, fps, width, height);
+    return sheetId;
+  };
+
+  const openDrawing = async () => {
+    const page = await openTab(false);
     const client = page._client();
     await client.send("Target.activateTarget", { targetId: page.target()._targetId });
     await client.send("Emulation.setDefaultBackgroundColorOverride", { color: { r: 0, g: 0, b: 0, a: 0 } });
     return { page, client };
   };
 
-  type Tab = Awaited<ReturnType<typeof openTab>>;
-  let sheets = 0;
-  /** Puts up another sheet; returns the id to show() it by. */
-  const mountSheet = async (
-    { page }: Tab, sheet: { frames: number[]; perSheet: number; top: number; height: number; layer?: number }
-  ): Promise<number> => {
-    const sheetId = ++sheets;
-    await page.evaluate(mount, JSON.stringify({ ...props, sheet, sheetId }), total, fps, width, height);
-    return sheetId;
-  };
-
+  type Tab = Awaited<ReturnType<typeof openDrawing>>;
   const prints: string[][] = [];
   // Pass 1, no screenshots: when does the text change, and where is it? Many
   // frames at a time, because each new sheet costs a browser repaint.
   const look = async (tab: Tab, from: number, to: number) => {
     const { page } = tab;
     const all = Array.from({ length: to - from }, (_, i) => from + i);
-    const sheetId = await mountSheet(tab, { frames: all, perSheet: LOOK, top: 0, height });
+    const sheetId = await mountSheet(page, { sheet: { frames: all, perSheet: LOOK, top: 0, height } });
     await page.evaluate("window.lastHtml = []");
     const found: Array<Awaited<ReturnType<typeof inspect>>> = [];
     for (let i = 0; i * LOOK < all.length; i++) {
@@ -416,7 +463,7 @@ const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, pr
       const strip = bottom - top;
       const perSheet = Math.floor(height / strip);
       const sheets: Uint8Array[] = [];
-      const sheetId = await mountSheet(tab, { frames, perSheet, top, height: strip, layer });
+      const sheetId = await mountSheet(page, { sheet: { frames, perSheet, top, height: strip, layer } });
       for (let i = 0; i * perSheet < frames.length; i++) {
         await page.evaluate(show, i, sheetId);
         const { value } = await client.send("Page.captureScreenshot", {
@@ -433,10 +480,25 @@ const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, pr
     return layers;
   };
 
-  const tab = await openTab();
+  const addedSound = async () => {
+    const page = await openTab(true);
+    const sheetId = await mountSheet(page, { soundOnly: true });
+    await page.evaluate(`window.showFrame = ${show}`);
+    const sum = new Int32Array(samplesAt(total, fps) * 2);
+    for (let f = 0; f < total; f += SOUND_FRAMES) {
+      for (const { frame, samples } of await page.evaluate(listen, f, Math.min(total, f + SOUND_FRAMES), sheetId)) {
+        const bytes = Uint8Array.from(Buffer.from(samples, "base64"));
+        mixIn(sum, new Int16Array(bytes.buffer), frame, fps);
+      }
+    }
+    return sum;
+  };
+
+  // One tab for all drawing: more would share the same Chrome thread anyway.
+  const tab = await openDrawing();
   // Words are placed by measuring them, and the first sheet would do that before
   // the fonts are in. So load them with a sheet without any text.
-  await tab.page.evaluate(show, 0, await mountSheet(tab, { frames: [], perSheet: 1, top: 0, height }));
+  await tab.page.evaluate(show, 0, await mountSheet(tab.page, { sheet: { frames: [], perSheet: 1, top: 0, height } }));
   let last: Promise<unknown> = Promise.resolve();
   const inTurn = <T>(work: () => Promise<T>): Promise<T> => {
     const drawing = last.then(work);
@@ -444,11 +506,12 @@ const textDrawer = async (res: Resources, browser: any, o: FastExportOptions, pr
     drawing.catch(() => {}); // seen by whoever needs these pictures
     return drawing;
   };
-  return {
+  const text: TextDrawer = {
     prints,
     look: (from, to) => inTurn(() => look(tab, from, to)),
     draw: (from, to, margin) => inTurn(() => draw(tab, from, to, margin)),
   };
+  return { text, addedSound };
 };
 
 // ----------------------------------------------------------------- export
@@ -547,7 +610,7 @@ const run = async (res: Resources, o: FastExportOptions, tmp: string, move: (fra
   // slices than needed: each may have to decode seconds of source it doesn't show.
   const panels = Math.max(...plan.clips.map((c) => c.panels.length));
   const count = Math.max(1, Math.min(o.slices, Math.floor(total / MIN_SLICE_FRAMES), Math.floor(MAX_DECODERS / panels)));
-  const text = await textDrawer(res, browser, o, props, total);
+  const { text, addedSound } = await openPages(res, browser, o, props, total);
   const canCompare = comparable(o.props, plan);
   const fingerprint = () =>
     frameFingerprints(plan, plan.clips.map((c) => footageWindows(src, c, fps)), text.prints);
@@ -583,6 +646,7 @@ const run = async (res: Resources, o: FastExportOptions, tmp: string, move: (fra
   let done = 0;
   const tick = () => move(++done / redo);
   const audio = path.join(tmp, "audio.wav");
+  const hasSounds = o.props.framing.music || o.props.framing.audio?.length;
   const waiting = slices.filter((s) => s.old === undefined);
   const drawSlices = async () => {
     for (let s = waiting.shift(); s; s = waiting.shift()) {
@@ -595,7 +659,7 @@ const run = async (res: Resources, o: FastExportOptions, tmp: string, move: (fra
     }
   };
   await Promise.all([
-    writeAudio(res, src, plan, fps, audio),
+    writeAudio(res, src, plan, fps, audio, hasSounds ? addedSound() : null),
     ...Array.from({ length: count }, drawSlices),
     ...slices.filter((s) => s.old !== undefined).map((s) =>
       // Starts at a picture that needs no other; a quarter frame late so rounding can't pick the one before.
