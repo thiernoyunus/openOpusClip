@@ -1,10 +1,11 @@
 import { useState, useEffect, useRef } from 'react';
 import { Key, Eye, EyeOff, Check, X } from 'lucide-react';
 import { getApiUrl } from '../config';
-import { DEFAULT_GEMINI_MODEL, GEMINI_MODELS } from '../lib/geminiModels';
+import { fetchModels, modelChoices } from '../lib/aiModels';
+import { DEFAULT_GEMINI_MODEL } from '../lib/geminiModels';
 import {
     API_FORMATS, listProviders, isCustomProvider, getAiProvider, setAiProvider, getProviderConfig,
-    saveProviderConfig, saveCustomProvider, deleteCustomProvider, providerHeaders,
+    saveProviderConfig, saveCustomProvider, deleteCustomProvider,
 } from '../lib/aiSettings';
 
 const TYPE_OWN = '__type_own__';
@@ -327,12 +328,8 @@ function useProviderModels(provider, config, signedIn) {
         if (!request) return undefined;
         let cancelled = false;
         const [p, k, b, f, n] = JSON.parse(request);
-        fetch(getApiUrl('/api/ai/models'), { headers: providerHeaders(p, { key: k, baseUrl: b, format: f, name: n }) })
-            .then(async (res) => {
-                const data = await res.json().catch(() => ({}));
-                if (!res.ok) throw new Error(data.detail || `Could not load models (${res.status})`);
-                if (!cancelled) setResult({ request, models: data.models || [], error: '' });
-            })
+        fetchModels(p, { key: k, account: k, baseUrl: b, format: f, name: n })
+            .then((models) => { if (!cancelled) setResult({ request, models, error: '' }); })
             .catch((e) => { if (!cancelled) setResult({ request, models: null, error: e.message }); });
         return () => { cancelled = true; };
     }, [request]);
@@ -359,14 +356,8 @@ export default function KeyInput({ onKeySet, savedKey, savedModel = DEFAULT_GEMI
         isChatGPT ? { ...config, key: config.account || '' } : { ...config, key },
         isChatGPT && !!config.signedIn);
 
-    // Before the live list loads, Gemini still shows its known models. Custom
-    // providers add the models typed in by hand to whatever the provider lists.
     const manual = isCustom ? (config.models || []) : [];
-    const fetched = models || (isGemini
-        ? GEMINI_MODELS.map((m) => ({ id: m.value, label: m.label, recommended: false, free: true }))
-        : []);
-    const shown = [...fetched, ...manual.filter((id) => !fetched.some((m) => m.id === id))
-        .map((id) => ({ id, label: id, recommended: false, free: false }))];
+    const shown = modelChoices(provider, config, models);
 
     const setModel = (value) => {
         if (isGemini) onModelChange?.(value);

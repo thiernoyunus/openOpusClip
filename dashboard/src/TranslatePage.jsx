@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Languages } from 'lucide-react';
 import AiKeyBanner from './components/AiKeyBanner';
+import AiModelPicker from './components/AiModelPicker';
 import ProcessingModal from './components/ProcessingModal';
 import ToolProjectGrid from './components/ToolProjectGrid';
 import TranscriptionPicker from './components/TranscriptionPicker';
@@ -153,6 +154,7 @@ export default function TranslatePage({ onGoToSettings }) {
                   <Languages size={16} />
                   Translate video
                 </button>
+                <AiModelPicker onGoToSettings={onGoToSettings} className="mx-auto mt-3" />
               </div>
             )}
           </form>

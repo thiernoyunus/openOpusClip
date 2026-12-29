@@ -7,6 +7,7 @@ import CaptionPreview from './editor/CaptionPreview';
 import { ASPECT_RATIOS } from '../lib/aspectRatios';
 import { DEFAULT_ENGINE } from '../lib/transcriptionModels';
 import { useVideoSource } from '../lib/useVideoSource';
+import AiModelPicker from './AiModelPicker';
 import TranscriptionPicker from './TranscriptionPicker';
 import VideoSourcePicker from './VideoSourcePicker';
 import { fmtTime } from './translate/subtitleRules';
@@ -82,7 +83,7 @@ const TOOL_META = {
     },
 };
 
-export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = false, tool = null, onExitTool }) {
+export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = false, tool = null, onExitTool, onGoToSettings }) {
     const inTool = tool === 'captions' || tool === 'editor';
     const toolMeta = inTool ? TOOL_META[tool] : null;
     const video = useVideoSource();
@@ -361,7 +362,7 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
                                         </select>
                                     </label>
                                     <p className="text-[11px] text-zinc-500">
-                                        The best moments are picked from the original speech, then each clip gets {targetLanguage} subtitles, one line of the translation at a time. The voice stays in the original language. Uses the AI provider from Settings.
+                                        The best moments are picked from the original speech, then each clip gets {targetLanguage} subtitles, one line of the translation at a time. The voice stays in the original language. Uses the AI model chosen below.
                                     </p>
                                 </div>
                             )}
@@ -449,6 +450,10 @@ export default function MediaInput({ onProcess, isProcessing, hasSonioxKey = fal
                         : mode === 'file' && files.length > 1 ? `Generate clips for ${files.length} videos`
                         : clipMode === 'none' ? 'Process video' : 'Generate clips'}
                 </button>
+                {/* Only when this job asks the AI something. */}
+                {hasInput && !inTool && (clipMode === 'ai' || translateClips) && (
+                    <AiModelPicker onGoToSettings={onGoToSettings} className="mx-auto mt-3" />
+                )}
             </form>
         </div>
     );
