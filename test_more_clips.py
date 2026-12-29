@@ -121,7 +121,7 @@ def test_a_slow_run_that_moves_is_left_alone(project, monkeypatch, sign_of_life)
 def test_nothing_finished_says_why_and_changes_nothing(project):
     before = (project / "v_metadata.json").read_text()
     message = run("print('OPENSHORTS_FAILURE:analyze:provider_timeout:custom:m'); sys.exit(2)")
-    assert message == "No new clips were added because the AI request failed. Your existing clips are unchanged."
+    assert message == "No new clips were added. Your AI model took too long to answer. Your existing clips are unchanged."
     message = run("plan(1); print('OPENSHORTS_FAILURE:extract:disk_full'); sys.exit(2)")
     assert message == "No new clips were added because the disk is full. Your existing clips are unchanged."
     assert (project / "v_metadata.json").read_text() == before

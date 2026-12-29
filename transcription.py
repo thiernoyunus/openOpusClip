@@ -1370,7 +1370,9 @@ def _transcribe_cohere(video_path, backend="cohere"):
 
     result = _cohere_words_to_transcript(words, f"cohere:{repo.split('/')[-1]}:{runtime}")
     if not result["segments"]:
-        raise RuntimeError("Cohere Transcribe 2 heard no speech in this audio.")
+        error = RuntimeError("Cohere Transcribe 2 heard no speech in this audio.")
+        error.failure_code = "no_speech"
+        raise error
     print(f"   {len(words)} words in {len(result['segments'])} segment(s)")
     return result
 

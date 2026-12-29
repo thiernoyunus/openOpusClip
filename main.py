@@ -23,6 +23,7 @@ import json
 from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, SONIOX_SENTENCE_END, release_models, resolve_backend, transcribe
 from ffmpeg_utils import concat_command, lock_folder, video_codec_args, write_concat_list
 from gemini_models import DEFAULT_GEMINI_MODEL
+import failures
 import llm
 from llm import classify_provider_error, get_gemini_retry_delay, is_temporary_error
 
@@ -47,6 +48,10 @@ PIPELINE_FAILURE_CODES = frozenset({
     'provider_missing_credentials', 'provider_request_error',
     'provider_invalid_json', 'provider_invalid_response',
     'provider_rate_limited', 'provider_timeout', 'provider_error',
+    'provider_busy', 'provider_offline', 'provider_bad_key', 'provider_no_credits',
+    'provider_usage_limit', 'provider_model_missing', 'provider_too_long',
+    'download_offline', 'download_blocked', 'video_unavailable',
+    'no_speech', 'soniox_bad_key', 'soniox_no_credits', 'transcription_offline', 'app_closed',
     'clip_processing_error', 'source_unreadable', 'reframe_error',
     'ffmpeg_cut_error', 'ffmpeg_reframe_error', 'ffmpeg_concat_error',
     'ffmpeg_merge_error', 'metadata_missing', 'youtube_auth_required', 'process_exit',
@@ -924,6 +929,23 @@ def _youtube_requires_sign_in(error):
     """Return whether yt-dlp says YouTube requires an authenticated viewer."""
     message = str(error).lower()
     return "http error 403" in message or "sign in to confirm" in message
+
+
+def _download_failure_code(error):
+    if _youtube_requires_sign_in(error):
+        return 'youtube_auth_required'
+    if getattr(error, 'errno', None) == errno.ENOSPC or 'no space left on device' in str(error).lower():
+        return 'disk_full'
+    message = str(error).lower()
+    if 'http error 429' in message:
+        return 'download_blocked'
+    if re.search(r"private video|video (is )?(unavailable|not available|private)|has been (removed|terminated)|"
+                 r"members.only|not (made this video )?available in your country|join this channel", message):
+        return 'video_unavailable'
+    if re.search(r"failed to resolve|name resolution|nodename nor servname|getaddrinfo|network is unreachable|"
+                 r"timed out|connection (reset|refused|aborted)|no route to host", message):
+        return 'download_offline'
+    return 'download_error'
 
 
 def _youtube_download_error_message(error):
@@ -1943,11 +1965,23 @@ def transcription_diagnostic_context(whisper_model):
         model = whisper_model
     return provider, model
 
+def _transcription_failure_code(error):
+    if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+        return 'disk_full'
+    if isinstance(error, httpx.TransportError):  # only Soniox works over the internet
+        return 'transcription_offline'
+    if isinstance(error, httpx.HTTPStatusError):
+        return {401: 'soniox_bad_key', 403: 'soniox_bad_key',
+                402: 'soniox_no_credits'}.get(error.response.status_code, 'transcription_error')
+    return getattr(error, 'failure_code', 'transcription_error')
+
+
 class ClipAnalysisError(Exception):
     """Raised when a model provider cannot produce usable clip selections."""
 
     def __init__(self, message, code='provider_invalid_response', provider=None, model=None):
         self.code = code if code in PIPELINE_FAILURE_CODES else 'unknown'
+        self.failure_code = self.code  # for classify_provider_error
         self.provider = _safe_diagnostic_value(provider)
         self.model = _safe_diagnostic_value(model)
         super().__init__(message)
@@ -2155,13 +2189,15 @@ def _call_cost(response, model_name):
         return None
 
 
-# How long an AI call waits for the internet to come back. The transcript behind
-# it can be an hour of work, and Wi-Fi needs a moment after a laptop wakes up.
+# How long an AI call waits for the internet to come back, or for a model that is
+# too busy. The transcript behind it can be an hour of work, Wi-Fi needs a moment
+# after a laptop wakes up, and a busy spell often passes within minutes.
 OFFLINE_PATIENCE = 300
 
 
 def _generate(ai, client, prompt):
-    """One AI call. A lost connection is tried again until OFFLINE_PATIENCE is over."""
+    """One AI call. After a lost connection or a "too busy" answer it is tried
+    again until OFFLINE_PATIENCE is over."""
     from google.genai import types  # slow to load, see llm._gemini_client
     lost_at, wait = None, 5
     while True:
@@ -2171,13 +2207,15 @@ def _generate(ai, client, prompt):
                 contents=prompt,
                 config=types.GenerateContentConfig(response_mime_type="application/json"),
             )
-        except httpx.TransportError as e:
-            if isinstance(e, httpx.ReadTimeout):
-                raise  # connected, but no answer in time: the caller decides
+        except Exception as e:
+            problem = classify_provider_error(e)
+            if problem not in ('provider_offline', 'provider_busy'):
+                raise  # the caller decides
             lost_at = lost_at or time.monotonic()
             if time.monotonic() - lost_at + wait > OFFLINE_PATIENCE:
                 raise
-            print(f"📡 Lost the connection to {ai.label} ({e}). Trying again in {wait}s...", flush=True)
+            what = f"⏳ {ai.label} is too busy" if problem == 'provider_busy' else f"📡 Lost the connection to {ai.label}"
+            print(f"{what} ({e}). Trying again in {wait}s...", flush=True)
             time.sleep(wait)
             wait = min(60, wait * 2)
 
@@ -2265,13 +2303,13 @@ def _ask_ai_json(ai, client, prompt, parse, goal, max_retries=3, debug_dir=None)
             last_error = e
             last_failure_code = classify_provider_error(e)
             print(f"❌ AI attempt {attempt}/{max_retries} failed: {e}")
-            offline = isinstance(e, httpx.TransportError) and not isinstance(e, httpx.ReadTimeout)
-            if offline or not is_temporary_error(e):
+            waited_already = last_failure_code in ('provider_offline', 'provider_busy')  # in _generate
+            if waited_already or not is_temporary_error(e):
                 break
             if attempt < max_retries:
                 fallback_wait = min(60, 5 * (2 ** (attempt - 1)))
                 wait_seconds = get_gemini_retry_delay(e, fallback_wait)
-                print(f"⏳ AI retry {attempt + 1}/{max_retries} in {wait_seconds}s...")
+                print(f"⏳ AI retry {attempt + 1}/{max_retries}. Trying again in {wait_seconds}s...")
                 time.sleep(wait_seconds)
             continue
         # A malformed reply: ask again right away (same prompt, new sample).
@@ -2442,13 +2480,14 @@ def get_viral_clips(transcript_result, video_duration, max_retries=3,
         print(f"   {start / 60:.0f}-{end / 60:.0f} min: {len(result['shorts'])} clip(s)")
         return result
 
-    found, errors = [], []
+    found, errors, missed = [], [], []
     # A model on this computer answers one question at a time.
     with ThreadPoolExecutor(max_workers=1 if llm.is_local(ai) else SEARCH_WORKERS) as pool:
         futures = [pool.submit(search, part) for part in parts]
     for (start, end), future in zip(parts, futures):
         if future.exception():
             errors.append(future.exception())
+            missed.append(f"{start / 60:.0f}-{end / 60:.0f}")
             print(f"⚠️ {start / 60:.0f}-{end / 60:.0f} min could not be searched: {errors[-1]}")
         else:
             found.append(future.result())
@@ -2462,6 +2501,11 @@ def get_viral_clips(transcript_result, video_duration, max_retries=3,
             raise errors[0]
         raise ClipAnalysisError("The AI model found no clips in this video.", 'provider_invalid_response',
                                 provider=ai.provider, model=ai.model)
+    if missed:
+        # The app shows this line above the clips (projectHistory.js clipsNotice).
+        cause = failures.reason(classify_provider_error(errors[0]), ai.provider)
+        print(f"📦 Minutes {', '.join(missed)} could not be searched for clips"
+              f"{f' ({cause})' if cause else ''}. Click Generate more clips to search them again.")
     result = {'shorts': shorts}
     cost = _add_costs([r.get('cost_analysis') for r in found])
     if cost:
@@ -3303,7 +3347,7 @@ def translate_chosen_clips(clips_data, transcript, args):
         except translate_mod.Stopped:
             raise
         except Exception as e:
-            if classify_provider_error(e) == 'provider_rate_limited':
+            if classify_provider_error(e) in ('provider_rate_limited', 'provider_busy'):
                 busy.set()
             else:
                 failures.append((i, e))
@@ -3464,7 +3508,7 @@ if __name__ == '__main__':
         except Exception as error:
             report_failure(
                 'download',
-                'youtube_auth_required' if _youtube_requires_sign_in(error) else 'download_error',
+                _download_failure_code(error),
                 'yt-dlp',
                 'youtube',
             )
@@ -3545,7 +3589,7 @@ if __name__ == '__main__':
         except Exception as exc:
             report_failure(
                 'transcribe',
-                'disk_full' if isinstance(exc, OSError) and exc.errno == errno.ENOSPC else getattr(exc, 'failure_code', 'transcription_error'),
+                _transcription_failure_code(exc),
                 transcription_provider,
                 transcription_model,
             )

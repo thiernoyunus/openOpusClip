@@ -4,7 +4,7 @@ import { coverFromString, deleteProject, MISSING_FOLDER_PROMPT, phaseFromLogs, p
 import ProjectThumb from './ProjectThumb';
 
 // The "Recent ..." cards of a tool page (Trailer, Translate). `job` comes from
-// useToolJob. Unfinished cards are clickable only when `onReopen` is given.
+// useToolJob. `onReopen` shows an unfinished or failed one again.
 export default function ToolProjectGrid({ job, noun, icon: Icon, emptyText, emptyHint, titleOf = (p) => p.title, detailOf, onOpen, onReopen }) {
   const { projects, jobId, logs, status } = job;
 
@@ -70,8 +70,8 @@ export default function ToolProjectGrid({ job, noun, icon: Icon, emptyText, empt
                   </ProjectThumb>
                   <div className="mt-2">
                     <div className="ph-mask text-xs text-fg truncate group-hover:text-white transition-colors">{titleOf(p)}</div>
-                    <div className="text-[11px] text-muted mt-1">
-                      {done ? 'Ready' : failed ? 'Failed' : 'Processing'}
+                    <div className="text-[11px] text-muted mt-1 truncate" title={failed ? p.failureTitle : undefined}>
+                      {done ? 'Ready' : failed ? (p.failureTitle || 'Failed') : 'Processing'}
                       {detail ? ` · ${detail}` : ''}
                     </div>
                   </div>

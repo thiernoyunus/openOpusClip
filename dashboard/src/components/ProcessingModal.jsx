@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { X, ArrowDown, Check, ChevronRight, Loader2, RotateCcw, Youtube } from 'lucide-react';
+import { X, ArrowDown, Check, ChevronRight, Copy, Loader2, RotateCcw, Youtube } from 'lucide-react';
 import BlurScrim from './BlurScrim';
-import { stagesFromLogs, friendlyFailureFromLogs } from '../lib/projectHistory';
+import { stagesFromLogs, waitingNotice } from '../lib/projectHistory';
 
 // Colorize a log line the way Opus does: highlight quoted strings, dim routine
 // lines, green for success/progress, red for errors.
@@ -13,31 +13,28 @@ function logColor(line) {
   return 'text-muted';
 }
 
-// What Retry reuses, by the stage it restarts from (app.py _retry_point).
-const RETRY_COPY = {
-  clips: {
-    title: 'Retry the unfinished clips',
-    body: 'The finished clips and your edits are kept. Only the clips that are missing are made.',
-  },
-  analyze: {
-    title: 'Retry from finding clips',
-    body: 'The video and transcript are saved, so this skips the download and transcription.',
-  },
-  transcribe: {
-    title: 'Retry from transcription',
-    body: 'The video is saved, so this skips the download.',
-  },
-  download: {
-    title: 'Try again',
-    body: 'The video was not downloaded yet, so this starts from the beginning.',
-  },
+// What Try again keeps, by the stage it restarts from (app.py _retry_point).
+const KEPT = {
+  clips: 'The finished clips and your edits are kept. Only the missing clips are made.',
+  analyze: 'Your video and its transcript are saved, so it goes on from there.',
+  transcribe: 'Your video is saved, so it goes on from there.',
+  download: 'Nothing was saved yet, so it starts from the beginning.',
 };
+
+// Only until the server's explanation arrives, or when an older one sends none.
+const UNEXPLAINED = { title: 'This did not finish', text: 'The technical details are below.' };
+
+const BUTTON = 'px-3 py-2 rounded-lg text-sm font-medium transition-all active:scale-[0.99] disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2';
+const PRIMARY = `${BUTTON} bg-fg text-[#18181b] hover:bg-white`;
+const SECONDARY = `${BUTTON} text-fg border border-edge hover:bg-white/5`;
 
 export default function ProcessingModal({
   onClose,
   logs = [],
   status,
   duration,
+  failure: explained = null, // { title, text, ai, key, ready }: failures.py explain_job
+  onOpenSettings,
   youtubeAuthRequired = false,
   canRetryYouTube = false,
   youtubeAuthBusy = false,
@@ -61,9 +58,9 @@ export default function ProcessingModal({
   const pinnedRef = useRef(true);
   const [pinned, setPinned] = useState(true);
   // Raw log is secondary: hidden behind a disclosure so the friendly checklist
-  // reads first. Auto-opens on failure so the error is visible without a click.
+  // reads first, also after a failure: the top already says what went wrong.
   const [showDetails, setShowDetails] = useState(false);
-  const autoOpenedRef = useRef(false);
+  const [copied, setCopied] = useState(false);
 
   const pinToBottom = () => {
     pinnedRef.current = true;
@@ -75,14 +72,6 @@ export default function ProcessingModal({
     // that read as "not at bottom" and would unpin us mid-stream.
     if (showDetails && pinnedRef.current) endRef.current?.scrollIntoView({ block: 'end' });
   }, [logs, showDetails]);
-
-  useEffect(() => {
-    if (status === 'error' && !autoOpenedRef.current) {
-      pinToBottom(); // land on the error line, not wherever a prior mount left off
-      setShowDetails(true);
-      autoOpenedRef.current = true;
-    }
-  }, [status]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -100,6 +89,12 @@ export default function ProcessingModal({
     setShowDetails((v) => !v);
   };
 
+  const copyDetails = async () => {
+    await navigator.clipboard.writeText(logs.join('\n'));
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
   const jumpToLatest = () => {
     pinToBottom();
     endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -111,7 +106,11 @@ export default function ProcessingModal({
   // finding moments in the captions tool) show as skipped, not done.
   const stages = stagesFromLogs(logs, status);
   const activeStage = stages.find((s) => s.state === 'active');
-  const friendlyFailure = failed ? friendlyFailureFromLogs(logs) : null;
+  const failure = explained || UNEXPLAINED;
+  const signIn = youtubeAuthRequired && onYouTubeSignIn;
+  // Signing in already starts the video again.
+  const canRetry = retryFrom && onRetry && !(signIn && canRetryYouTube);
+  const waiting = done || failed ? null : waitingNotice(logs);
 
   return (
     <BlurScrim tint="bg-black/55" className="z-50 p-4" onClick={onClose}>
@@ -122,13 +121,13 @@ export default function ProcessingModal({
         <div className="flex items-start justify-between p-5 pb-3">
           <div className="min-w-0">
             <h2 className="text-base font-medium text-fg">
-              {done ? doneTitle : failed ? (friendlyFailure ? 'Not enough disk space' : 'Processing failed') : 'Your video is processing'}
+              {done ? doneTitle : failed ? failure.title : 'Your video is processing'}
             </h2>
-            <p className="text-xs text-muted mt-1 truncate">
+            <p className={failed ? 'text-sm text-fg/80 mt-1.5 leading-relaxed' : 'text-xs text-muted mt-1 truncate'} role={failed ? 'alert' : undefined}>
               {done
                 ? `${doneText}${duration ? ` — finished in ${duration}` : ''}.`
                 : failed
-                  ? (friendlyFailure ? 'The video could not be saved.' : 'See technical details below for the error.')
+                  ? failure.text
                   : `You'll get a notification once it's done${duration ? ` — running ${duration}` : ''}.`}
             </p>
           </div>
@@ -138,9 +137,37 @@ export default function ProcessingModal({
         </div>
 
         <div className="px-5">
-          {friendlyFailure && (
-            <div className="mb-4 p-4 rounded-lg border border-amber-500/30 bg-amber-500/10" role="alert">
-              <p className="text-sm text-fg leading-relaxed">{friendlyFailure}</p>
+          {failed && (canRetry || failure.key || failure.ai || signIn) && (
+            <div className="mb-4" role="region" aria-label="What to do next">
+              <div className="flex flex-wrap items-center gap-2">
+                {signIn && (
+                  <button type="button" onClick={onYouTubeSignIn} disabled={youtubeAuthBusy} className={PRIMARY}>
+                    {youtubeAuthBusy ? <Loader2 size={15} className="animate-spin" /> : <Youtube size={15} />}
+                    {youtubeAuthBusy ? 'YouTube sign-in in progress…' : canRetryYouTube ? 'Sign in & retry' : 'Sign in to YouTube'}
+                  </button>
+                )}
+                {canRetry && (
+                  <button type="button" onClick={onRetry} disabled={retryBusy} className={PRIMARY}>
+                    {retryBusy ? <Loader2 size={15} className="animate-spin" /> : <RotateCcw size={15} />}
+                    {retryBusy ? 'Starting…' : 'Try again'}
+                  </button>
+                )}
+                {(failure.key || failure.ai) && onOpenSettings && (
+                  <button type="button" onClick={onOpenSettings} className={SECONDARY}>
+                    {failure.key ? 'Open Settings' : 'Change AI model'}
+                  </button>
+                )}
+              </div>
+              {canRetry && <p className="text-xs text-muted mt-2">{KEPT[retryFrom]}</p>}
+              {(retryError || youtubeAuthError) && (
+                <p className="text-xs text-red-400 mt-2" aria-live="polite">{retryError || youtubeAuthError}</p>
+              )}
+            </div>
+          )}
+
+          {waiting && (
+            <div className="mb-4 p-3 rounded-lg border border-amber-500/30 bg-amber-500/10" role="status">
+              <p className="text-sm text-fg leading-relaxed">{waiting}</p>
             </div>
           )}
 
@@ -183,64 +210,23 @@ export default function ProcessingModal({
             })}
           </ul>
 
-          {failed && youtubeAuthRequired && (
-            <div className="mt-4 p-4 rounded-lg border border-amber-500/30 bg-amber-500/10" role="alert">
-              <div className="flex items-start gap-3">
-                <Youtube size={18} className="text-red-400 shrink-0 mt-0.5" />
-                <div>
-                  <p className="text-sm text-fg font-medium">YouTube requires sign-in</p>
-                  <p className="text-xs text-muted mt-1 leading-relaxed">
-                    This video needs a signed-in YouTube viewer. Your saved session stays on this computer.
-                  </p>
-                </div>
-              </div>
-              {youtubeAuthError && <p className="text-xs text-red-400 mt-3" aria-live="polite">{youtubeAuthError}</p>}
-              <button
-                type="button"
-                onClick={onYouTubeSignIn}
-                disabled={youtubeAuthBusy}
-                className="mt-3 px-3 py-2 rounded-lg text-sm font-medium bg-fg text-[#18181b] hover:bg-white active:scale-[0.99] transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
-              >
-                {youtubeAuthBusy ? <Loader2 size={15} className="animate-spin" /> : <Youtube size={15} />}
-                {youtubeAuthBusy ? 'YouTube sign-in in progress…' : canRetryYouTube ? 'Sign in & retry' : 'Sign in to YouTube'}
-              </button>
-            </div>
-          )}
-
-          {failed && retryFrom && onRetry && !(youtubeAuthRequired && canRetryYouTube) && (
-            <div className="mt-4 p-4 rounded-lg border border-edge bg-canvas" role="region" aria-label="Retry">
-              <div className="flex items-start gap-3">
-                <RotateCcw size={18} className="text-fg shrink-0 mt-0.5" />
-                <div>
-                  <p className="text-sm text-fg font-medium">{RETRY_COPY[retryFrom]?.title || 'Try again'}</p>
-                  <p className="text-xs text-muted mt-1 leading-relaxed">
-                    {RETRY_COPY[retryFrom]?.body}{' '}
-                    {friendlyFailure ? 'Free up space before retrying.' : 'If the AI step failed, you can change your API key or model in Settings first.'}
-                  </p>
-                </div>
-              </div>
-              {retryError && <p className="text-xs text-red-400 mt-3" aria-live="polite">{retryError}</p>}
-              <button
-                type="button"
-                onClick={onRetry}
-                disabled={retryBusy}
-                className="mt-3 px-3 py-2 rounded-lg text-sm font-medium bg-fg text-[#18181b] hover:bg-white active:scale-[0.99] transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
-              >
-                {retryBusy ? <Loader2 size={15} className="animate-spin" /> : <RotateCcw size={15} />}
-                {retryBusy ? 'Starting…' : 'Retry'}
-              </button>
-            </div>
-          )}
-
           {/* Raw log, collapsed by default. Keeps the exact streaming output for
               anyone who wants it, without making it the first thing you see. */}
+          <div className="flex items-center justify-between mt-3">
           <button
             onClick={toggleDetails}
-            className="flex items-center gap-1 mt-3 text-xs text-muted hover:text-fg transition-colors"
+            className="flex items-center gap-1 text-xs text-muted hover:text-fg transition-colors"
           >
             <ChevronRight size={13} className={`transition-transform ${showDetails ? 'rotate-90' : ''}`} />
             {showDetails ? 'Hide technical details' : 'Show technical details'}
           </button>
+          {failed && logs.length > 0 && (
+            <button onClick={copyDetails} className="flex items-center gap-1 text-xs text-muted hover:text-fg transition-colors">
+              {copied ? <Check size={13} /> : <Copy size={13} />}
+              {copied ? 'Copied' : 'Copy technical details'}
+            </button>
+          )}
+          </div>
 
           {showDetails && (
             <div className="relative mt-2">
@@ -284,14 +270,14 @@ export default function ProcessingModal({
             onClick={onClose}
             className="px-4 py-2 rounded-lg text-sm text-muted hover:text-fg border border-edge hover:bg-white/5 transition-colors"
           >
-            {done ? 'Close' : 'Run in background'}
+            {done || failed ? 'Close' : 'Run in background'}
           </button>
-          {done && (
+          {(done || (failed && failure.ready > 0)) && (
             <button
               onClick={onViewClips}
               className="px-4 py-2 rounded-lg text-sm font-medium bg-fg text-[#18181b] hover:bg-white active:scale-[0.99] transition-all"
             >
-              {viewLabel}
+              {failed ? 'View finished clips' : viewLabel}
             </button>
           )}
         </div>
