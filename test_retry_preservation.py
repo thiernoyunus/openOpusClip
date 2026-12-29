@@ -55,6 +55,11 @@ class RetryTestCase(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    def contents(self):
+        """The project's files, without the claim that runs leave there on Windows."""
+        return {p.name: p.read_bytes() for p in self.folder.iterdir()
+                if p.name != ffmpeg_utils.RUN_LOCK_FILE}
+
     def request_retry(self):
         async def request():
             transport = httpx.ASGITransport(app=app.app)
@@ -81,7 +86,7 @@ class RetryPreservationTests(RetryTestCase):
             "framing_url": f"/videos/{self.job_id}/episode_clip_1.framing.json",
         }]}
         app._persist_result(self.job_id)
-        before = {p.name: p.read_bytes() for p in self.folder.iterdir()}
+        before = self.contents()
 
         response = self.request_retry()
         self.assertEqual(response.status_code, 409)
@@ -89,7 +94,7 @@ class RetryPreservationTests(RetryTestCase):
         self.assertIn("start a new project", response.json()["detail"])
         self.assertEqual(self.job["status"], "failed")
         self.assertTrue(self.queue.empty())
-        self.assertEqual(before, {p.name: p.read_bytes() for p in self.folder.iterdir()})
+        self.assertEqual(before, self.contents())
 
         # Rehydrate as a fresh server would, and read the actual saved edit
         # from the address the editor loads it from.
@@ -203,24 +208,21 @@ class FinishClipsTests(RetryTestCase):
             (self.folder / f"episode_clip_{number}{suffix}").write_bytes(b"whole")
         (self.folder / f"episode_clip_{number}.framing.json").write_text('{"segments": [{"id": "seg-0"}]}')
 
-    def files(self):
-        return {p.name: p.read_bytes() for p in self.folder.iterdir()}
-
     def assert_makes(self, numbers):
-        before = self.files()
+        before = self.contents()
         response = self.request_retry()
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["retry_from"], "clips")
         cmd = self.job["cmd"]
         self.assertEqual(cmd[cmd.index("--clip-numbers") + 1], numbers)
         self.assertEqual(cmd[cmd.index("--finish-clips") + 1], str(self.folder / "episode_metadata.json"))
-        self.assertEqual(before, self.files())
+        self.assertEqual(before, self.contents())
 
     def assert_refused(self):
-        before = self.files()
+        before = self.contents()
         response = self.request_retry()
         self.assertEqual(response.status_code, 409)
-        self.assertEqual(before, self.files())
+        self.assertEqual(before, self.contents())
         self.assertEqual(self.job["status"], "failed")
         self.assertTrue(self.queue.empty())
 
@@ -336,7 +338,7 @@ class FinishClipsTests(RetryTestCase):
         self.assertIn("--claim-folder", self.job["cmd"])
 
     def test_second_run_stops_before_it_writes_anything(self):
-        before = self.files()
+        before = self.contents()
         run = ffmpeg_utils.lock_folder(str(self.folder))
         try:
             second = subprocess.run(
@@ -347,7 +349,7 @@ class FinishClipsTests(RetryTestCase):
             os.close(run)
         self.assertEqual(second.returncode, 2, second.stderr[-500:])
         self.assertIn("still being worked on", second.stdout)
-        self.assertEqual(before, self.files())
+        self.assertEqual(before, self.contents())
 
     def test_file_damaged_by_a_power_cut_is_refused(self):
         for name in ("episode_clip_1.framing.json", "episode_metadata.json", "episode_clip_2.mp4"):
