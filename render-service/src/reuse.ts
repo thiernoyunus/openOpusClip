@@ -92,7 +92,7 @@ export const fingerprints = (props: any, outputDir: string, app: string): { inpu
   const { width, height, fps } = props;
   return {
     inputs: sha(app, text),
-    basis: sha(app, files.get(props.sourceVideoUrl) ?? "", JSON.stringify([width, height, fps])),
+    basis: sha(app, files.get(props.framing ? props.sourceVideoUrl : videoUrl) ?? "", JSON.stringify([width, height, fps])),
   };
 };
 
@@ -134,7 +134,7 @@ const PANEL_KEYS = new Set(["left", "top", "width", "height", "videoW", "videoH"
  */
 export const comparable = (props: any, plan: Plan): boolean => {
   const only = (o: object, known: Set<string>) => Object.keys(o).every((k) => known.has(k));
-  const f = props.framing;
+  const f = props.framing ?? {}; // {} = never edited
   return (
     only(plan, PLAN_KEYS) &&
     plan.clips.every((c) => only(c, CLIP_KEYS) && c.panels.every((p) => only(p, PANEL_KEYS))) &&

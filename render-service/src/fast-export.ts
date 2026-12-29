@@ -62,9 +62,13 @@ const KNOWN_LAYOUTS = new Set(["fill", "fit", "split", "three", "four", "screens
 /* eslint-disable @typescript-eslint/no-explicit-any */
 /** null = this export may take the fast path; otherwise the reason it can't. */
 export const whyNotFast = (p: any): string | null => {
-  const f = p?.framing;
   if (process.env.RENDER_FAST_EXPORT === "0") return "switched off";
-  if (!f || !p.sourceVideoUrl) return "no framing";
+  if (p?.framing && !p.sourceVideoUrl) return "edits without their source";
+  if (p.width % 2 || p.height % 2) return "odd canvas size";
+  // Its colours depend on the footage underneath.
+  if (p.subtitles?.style?.template === "blend-difference") return "blend caption style";
+  const f = p.framing;
+  if (!f) return null; // never edited: see untouchedPlan()
   const clips = [...(f.clips ?? []), ...(f.segments ?? [])];
   const unknown =
     Object.keys(f).find((k) => !KNOWN_FRAMING.has(k)) ??
@@ -77,17 +81,28 @@ export const whyNotFast = (p: any): string | null => {
   // The normal export shifts .ogg sound slightly where its slices meet; others are untested.
   if ([f.music, ...(f.audio ?? [])].some((a: any) => a && !/\.(mp3|m4a|wav)$/i.test(a.url))) return "other sound format";
   if (f.transitions?.cutCrossfade && f.transitions.cutStyle === "zoom") return "zoom cuts";
-  if (p.width % 2 || p.height % 2) return "odd canvas size";
   const layout = clips.find((c) => !KNOWN_LAYOUTS.has(c.layout));
   if (layout) return `layout ${layout.layout}`;
-  // Its colours depend on the footage underneath.
-  if (p.subtitles?.style?.template === "blend-difference") return "blend caption style";
   return null;
+};
+
+/**
+ * What footagePlan() (remotion/src/lib/footagePlan.ts) is for edited clips, for one
+ * that was never edited: the finished clip from start to end, filling the canvas.
+ */
+export const untouchedPlan = (src: Source, frames: number, width: number, height: number, fps: number): Plan => {
+  const no = (unsupported: string): Plan => ({ unsupported, clips: [], dim: {}, volume: 1 });
+  if (src.width * height !== src.height * width) return no("clip has another shape than the canvas");
+  // Rounding may ask for a frame more than there is. More than that is not this clip.
+  if (frames / fps > (src.frames + 2) / src.fps) return no("clip is shorter than the export");
+  const whole = { left: 0, top: 0, width, height, videoW: width, videoH: height, x: [0], y: [0] };
+  return { unsupported: null, clips: [{ frames, trimBefore: 0, background: null, panels: [whole] }], dim: {}, volume: 1 };
 };
 
 export interface FastExportOptions {
   /** Same props the normal export gets. */
   props: any;
+  /** The original video, or the finished clip when it was never edited. */
   sourcePath: string;
   serveUrl: string;
   outputLocation: string;
@@ -605,7 +620,9 @@ const run = async (res: Resources, o: FastExportOptions, tmp: string, move: (fra
   const started = Date.now();
   const { width: W, height: H, fps } = o.props;
   const src = await readSource(o.sourcePath);
-  const wanted = o.props.framing.source;
+  const framing = o.props.framing;
+  // Without edits the finished clip has to fill the canvas as it is.
+  const wanted = framing?.source ?? { width: W, height: H, fps: src.fps };
   if (Math.abs(src.width / src.height / (wanted.width / wanted.height) - 1) > 0.005) {
     throw new Error("source has another shape than the project says");
   }
@@ -622,9 +639,10 @@ const run = async (res: Resources, o: FastExportOptions, tmp: string, move: (fra
     inputProps: o.props,
     puppeteerInstance: browser,
   });
-  const { plan, ...props } = composition.props as { plan: Plan };
-  if (plan.unsupported) throw new Error(plan.unsupported);
   const total = composition.durationInFrames;
+  const { plan: footage, ...props } = composition.props as { plan: Plan };
+  const plan = framing ? footage : untouchedPlan(src, total, W, H, fps);
+  if (plan.unsupported) throw new Error(plan.unsupported);
   for (const p of plan.clips.flatMap((c) => c.panels)) {
     if (p.width < 2 || p.height < 2) throw new Error("tiny panel");
   }
@@ -673,7 +691,7 @@ const run = async (res: Resources, o: FastExportOptions, tmp: string, move: (fra
   // The sound can be all there is to do; that is not standing still.
   const heard = () => move(redo ? done / redo : 0);
   const audio = path.join(tmp, "audio.wav");
-  const hasSounds = o.props.framing.music || o.props.framing.audio?.length;
+  const hasSounds = framing?.music || framing?.audio?.length;
   const waiting = slices.filter((s) => s.old === undefined);
   const drawSlices = async () => {
     for (let s = waiting.shift(); s; s = waiting.shift()) {

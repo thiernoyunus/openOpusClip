@@ -146,7 +146,9 @@ async function tryFastExport(
   past: PastExport[] = []
 ): Promise<Made | false> {
   try {
-    const source = props.sourceVideoUrl && localSourcePath(props.sourceVideoUrl, OUTPUT_DIR);
+    // A clip that was never edited is exported from its finished video.
+    const url = props.framing ? props.sourceVideoUrl : props.videoUrl;
+    const source = url && localSourcePath(url, OUTPUT_DIR);
     const reason = whyNotFast(props) ?? (source ? null : "source is not a local file");
     if (reason || !source) {
       console.log(`[render-worker] ${renderId} normal export: ${reason}`);
