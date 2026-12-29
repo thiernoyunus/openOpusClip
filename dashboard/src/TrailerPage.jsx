@@ -122,7 +122,7 @@ export default function TrailerPage({ onGoToSettings }) {
                 className="input-field"
               />
               <span className="block text-[11px] text-zinc-500 mt-2">
-                The trailer is cut to prove this title.
+                Sets the subject. The trailer builds up to it and leaves the answer for the episode.
               </span>
             </label>
 

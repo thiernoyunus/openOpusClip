@@ -63,6 +63,9 @@ felt slow and shapeless:
   of voices, half sentences, ads, repeats, ending, length) and the check fixes them.
 - **Host and guest come from what people say**, with speaker labels only as a hint. Picking the
   guest by talk time or by title alone gave the wrong person.
+- **The title sets a trailer's subject, not its first line.** In five real DOAC
+  trailers only one opens on its title; the title's or thumbnail's promise comes
+  up later, most often in the second half, and is left unanswered.
 - **Prompt examples are made up.** Lines from a real episode leaked into other trailers.
 - Building the trailer slot by slot in code (branch `claude/project-thread-mxt07l`) was about
   2,000 lines tuned to one episode, and was not merged.

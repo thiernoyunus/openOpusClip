@@ -287,10 +287,14 @@ Fix what is wrong and keep what works. {shape}"""
 
 
 def _brief(title, notes):
-    title_line = (f'The episode goes out under this title: "{title}". The trailer has to prove it: '
-                  "the title's claim is heard early, in a speaker's own words. People clicked on that title, so "
-                  "it decides the subject: the first angle is the title's, even when another one looks stronger, "
-                  "and lines that say the title's own key words come first. It leaves open what the title promises.\n") if title else ''
+    # Measured on five real DOAC trailers: only one opens on its title. The title
+    # sets the subject; its promise comes up later and stays unanswered.
+    title_line = (f'The episode goes out under this title: "{title}". It decides the subject: the first angle is '
+                  "the title's, even when another one looks stronger. It does not decide the first line. Open on the "
+                  "strongest line on that subject, whether or not it says the title. Then reach the title's own "
+                  "promise once, in a speaker's words, most often in the second half or at the very end, and leave it "
+                  "open: raise it, never explain it. If the episode does not back the title up, stay with what was "
+                  "really said.\n") if title else ''
     notes_line = f'The creator asks: "{notes}". Follow this where the episode allows it.\n' if notes else ''
     text = title_line + notes_line
     return text + '\n' if text else ''
