@@ -1,4 +1,4 @@
-# Temporary: 10WH small-updates check with the real signed app. Never merge.
+# Temporary: 10WH small-updates, Gatekeeper answer before and after. Never merge.
 name: CI quick
 on:
   push:
@@ -7,40 +7,25 @@ permissions:
   contents: read
 jobs:
   quick:
-    strategy: { fail-fast: false, matrix: { os: [macos-15, macos-14, macos-15-intel] } }
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with: { ref: claude/project-thread-ev3w7q-small-updates }
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
-      - run: cd electron && npm ci --ignore-scripts --no-audit --no-fund 2>&1 | tail -2
       - name: The real 1.0.28 app
         env: { GH_TOKEN: '${{ github.token }}' }
         run: |
-          set -e
-          gh release download v1.0.28 --pattern '*arm64.zip' --pattern latest-mac.yml
-          for r in one two; do
-            mkdir $r; ditto -x -k openOpusClip-1.0.28-arm64.zip $r
-            find $r -type f -print0 | xargs -0 touch   # a new build: every file freshly dated
-            A=$r/openOpusClip.app
-            [ $r = one ] && codesign --verify --deep --strict $A && echo "before: signature ok"
-            time node -e "require('./electron/scripts/stable-python-dates')('$A')"
-            [ $r = one ] && { codesign --verify --deep --strict $A && echo "after: signature ok"; xcrun stapler validate $A; spctl -a -vv $A || true; }
-            (cd $r; time zip -q -r -y -7 ../$r.zip openOpusClip.app)
-            sleep 3
-          done
-          mkdir plain; ditto -x -k openOpusClip-1.0.28-arm64.zip plain; find plain -type f -print0 | xargs -0 touch; (cd plain; zip -q -r -y -7 ../plain.zip openOpusClip.app)
-          cat > d.js <<'J'
-          const {buildBlockMap}=require('./electron/node_modules/app-builder-lib/out/targets/blockmap/blockmap');const z=require('zlib'),fs=require('fs');
-          (async()=>{const L={};for(const f of ['one','two','plain']){await buildBlockMap(f+'.zip','gzip',f+'.map');const m=JSON.parse(z.gunzipSync(fs.readFileSync(f+'.map')));L[f]=m.files.flatMap(x=>x.checksums.map((c,i)=>[c,x.sizes[i]]))}
-          for(const [a,b] of [['one','two'],['one','plain']]){const s=new Set(L[a].map(x=>x[0]));const n=L[b].filter(x=>!s.has(x[0])).reduce((t,x)=>t+x[1],0);console.log(a,'to',b,(n/1e6).toFixed(1),'MB new')}})()
-          J
-          node d.js
-      - name: Maps of the published release
-        run: |
-          mkdir release; mv openOpusClip-1.0.28-arm64.zip latest-mac.yml release/
-          node -e "const y=require('./electron/node_modules/js-yaml'),fs=require('fs');const f='release/latest-mac.yml';const o=y.load(fs.readFileSync(f));o.files=o.files.filter(x=>x.url.includes('arm64.zip'));fs.writeFileSync(f,y.dump(o))"
-          node electron/scripts/make-update-maps.js release; ls -la release
-      - run: cd electron && node small-updates.test.js
+          gh release download v1.0.28 --pattern '*arm64.zip'
+          ask() { echo "== $1"; codesign --verify --deep --strict --verbose=2 app/openOpusClip.app 2>&1 | tail -3; spctl -a -t exec -vvv app/openOpusClip.app 2>&1 | tail -4; }
+          mkdir app; ditto -x -k openOpusClip-1.0.28-arm64.zip app
+          ask "as published, untouched"; ask "as published, asked again"
+          node -e "require('./electron/scripts/stable-python-dates')('app/openOpusClip.app')"
+          ask "with the new dates"; ask "with the new dates, asked again"
+          rm -rf app; mkdir app; ditto -x -k openOpusClip-1.0.28-arm64.zip app
+          find app -type f -print0 | xargs -0 touch
+          ask "only freshly dated, no new script"
+          rm -rf app; mkdir app; ditto -x -k openOpusClip-1.0.28-arm64.zip app
+          node -e "require('./electron/scripts/stable-python-dates')('app/openOpusClip.app')"
+          ask "with the new dates, never asked before"
