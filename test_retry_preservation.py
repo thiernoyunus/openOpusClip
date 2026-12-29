@@ -406,3 +406,28 @@ def test_failed_join_leaves_no_clip_and_captions_never_replace_an_edit(tmp_path)
         framing.write_text(json.dumps(edited))
         main.inject_translated_subtitles(str(framing), [])
         assert json.loads(framing.read_text()) == edited
+
+
+def test_translated_clip_left_without_captions_gets_them_on_retry(tmp_path):
+    """An older version added the captions after the last clip, so a run that was
+    stopped before that left finished clips without them."""
+    source = tmp_path / "talk.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=64x36:d=1", str(source)], check=True)
+    cues = [{"start": 0.0, "end": 1.0, "text": "Bonjour"}]
+    folder = tmp_path / "job"
+    folder.mkdir()
+    metadata = folder / "talk_metadata.json"
+    metadata.write_text(json.dumps({
+        "shorts": [{"start": 0, "end": 1, "translation": {"cues": cues}}] * 2, "transcript": {"segments": []}}))
+    framing = [folder / f"talk_clip_{n}.framing.json" for n in (1, 2)]
+    framing[0].write_text(json.dumps({"segments": [1], "editedAt": "2026-12-26"}))
+    framing[1].write_text(json.dumps({"segments": [1]}))
+    run = subprocess.run(
+        [sys.executable, "main.py", "-i", str(source), "-o", str(folder), "--translate-clips",
+         "--target-language", "French", "--finish-clips", str(metadata), "--clip-numbers", ""],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        cwd=os.path.dirname(os.path.abspath(main.__file__)))
+    assert run.returncode == 0, run.stdout[-800:] + run.stderr[-800:]
+    assert json.loads(framing[0].read_text()) == {"segments": [1], "editedAt": "2026-12-26"}
+    captions = json.loads(framing[1].read_text())["subtitles"]["captions"]
+    assert "Bonjour" in json.dumps(captions)

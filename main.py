@@ -2,6 +2,7 @@ import math
 import errno
 import time
 import cv2
+import httpx
 import subprocess
 import argparse
 import re
@@ -23,7 +24,7 @@ from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, SONIOX_SE
 from ffmpeg_utils import concat_command, lock_folder, video_codec_args, write_concat_list
 from gemini_models import DEFAULT_GEMINI_MODEL
 import llm
-from llm import classify_provider_error, get_gemini_retry_delay, is_retryable_provider_error
+from llm import classify_provider_error, get_gemini_retry_delay, is_temporary_error
 
 import warnings
 warnings.filterwarnings("ignore", category=UserWarning, module='google.protobuf')
@@ -1831,6 +1832,103 @@ def transcribe_video(video_path, whisper_model="base"):
         release_models()
 
 
+def trim_range(args, duration):
+    """The [start, end) seconds "Don't clip" mode turns into its one clip."""
+    start = max(0.0, float(args.trim_start)) if args.trim_start is not None else 0.0
+    end = min(duration, float(args.trim_end)) if args.trim_end is not None else duration
+    return (start, end) if end > start else (0.0, duration)
+
+
+# Speech written down on each side of a trimmed part: a run-up gives the speech
+# model its context, and the editor's Extend can offer the nearby sentences.
+TRIM_SPEECH_PAD = 60.0
+
+
+def partial_speech_range(args, duration):
+    """Seconds (start, end) to transcribe when only a short trimmed part of a
+    long video is wanted, else None (transcribe everything, as always)."""
+    if not args.skip_analysis or args.mode != 'normal' or duration <= 0:
+        return None
+    if resolve_backend() == 'soniox':
+        return None  # finishing the transcript later would need the user's key
+    start, end = trim_range(args, duration)
+    start, end = max(0.0, start - TRIM_SPEECH_PAD), min(duration, end + TRIM_SPEECH_PAD)
+    return (start, end) if end - start <= duration / 2 else None
+
+
+def _has_times(word):
+    return word.get('start') is not None and word.get('end') is not None
+
+
+def _keep_words(segments, keep):
+    """The segments with only the words `keep` accepts, without the ones left empty."""
+    kept_segments = []
+    for segment in segments:
+        words = segment.get('words') or []
+        if not words and not keep(segment):
+            continue  # text without word times: placed by its own start and end
+        kept = [w for w in words if keep(w)]
+        if len(kept) < len(words):
+            timed = [w for w in kept if _has_times(w)]
+            if not timed:
+                continue
+            segment = {**segment, 'words': kept, 'start': timed[0]['start'], 'end': timed[-1]['end'],
+                       'text': ' '.join(w['word'].strip() for w in kept)}
+        kept_segments.append(segment)
+    return kept_segments
+
+
+def transcribe_part(video_path, whisper_model, start, end, duration):
+    """Transcribe only [start, end) of the video, with times on the whole
+    video's clock. result["partial"] says what was covered and how, so app.py
+    can write down the rest when the user asks for it."""
+    with tempfile.TemporaryDirectory(prefix="openshorts_speech_") as tmp:
+        audio = os.path.join(tmp, "speech.wav")
+        # aresample: silence instead of a shift where the sound starts late.
+        subprocess.run([
+            'ffmpeg', '-v', 'error', '-y', '-ss', str(start), '-t', str(end - start),
+            '-i', video_path, '-vn', '-ac', '1', '-ar', '16000',
+            '-af', 'aresample=async=1:first_pts=0', audio,
+        ], check=True)
+        result = transcribe_video(audio, whisper_model)
+    # The cuts can fall inside a word, so the last second at each cut is dropped.
+    covered_start = start + 1 if start > 0 else 0.0
+    covered_end = end - 1 if end < duration else end
+    for segment in result.get('segments', []):
+        for item in (segment, *segment.get('words', [])):
+            for key in ('start', 'end'):
+                if item.get(key) is not None:
+                    item[key] += start
+    result['segments'] = _keep_words(result.get('segments', []), lambda w: not _has_times(w)
+                                     or (w['start'] >= covered_start and w['end'] <= covered_end))
+    result['partial'] = {
+        'start': covered_start, 'end': covered_end,
+        'whisper_model': whisper_model, 'backend': os.getenv('WHISPER_BACKEND'),
+    }
+    return result
+
+
+def complete_transcript(video_path, transcript):
+    """The whole video's transcript, given one from transcribe_part. The part
+    already written down keeps its exact words: finished clips show them as
+    captions, and those must not change when the rest is added."""
+    partial = transcript['partial']
+    full = transcribe_video(video_path, partial['whisper_model'])
+    known = _timed_words(transcript)
+    if not known:
+        return full
+    # The 0.2 s and the middle of each word keep a word at the seam from being
+    # lost or doubled when the two runs time it slightly differently.
+    first, last = known[0]['start'], known[-1]['end']
+    before = _keep_words(full['segments'], lambda w: _has_times(w)
+                         and w['start'] < partial['start'] + 0.2 and (w['start'] + w['end']) / 2 < first)
+    after = _keep_words(full['segments'], lambda w: _has_times(w)
+                        and w['end'] > partial['end'] - 0.2 and (w['start'] + w['end']) / 2 > last)
+    full['segments'] = before + transcript['segments'] + after
+    full['text'] = ' '.join(s['text'].strip() for s in full['segments'])
+    return full
+
+
 def transcription_diagnostic_context(whisper_model):
     """Return the selected speech provider and model without loading the model."""
     try:
@@ -2061,6 +2159,72 @@ def _call_cost(response, model_name):
         return None
 
 
+# How long an AI call waits for the internet to come back. The transcript behind
+# it can be an hour of work, and Wi-Fi needs a moment after a laptop wakes up.
+OFFLINE_PATIENCE = 300
+
+
+def _generate(ai, client, prompt):
+    """One AI call. A lost connection is tried again until OFFLINE_PATIENCE is over."""
+    from google.genai import types  # slow to load, see llm._gemini_client
+    lost_at, wait = None, 5
+    while True:
+        try:
+            return client.models.generate_content(
+                model=ai.model,
+                contents=prompt,
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            )
+        except httpx.TransportError as e:
+            if isinstance(e, httpx.ReadTimeout):
+                raise  # connected, but no answer in time: the caller decides
+            lost_at = lost_at or time.monotonic()
+            if time.monotonic() - lost_at + wait > OFFLINE_PATIENCE:
+                raise
+            print(f"📡 Lost the connection to {ai.label} ({e}). Trying again in {wait}s...", flush=True)
+            time.sleep(wait)
+            wait = min(60, wait * 2)
+
+
+def check_ai_first(stage):
+    """Ask the AI one tiny question before the long transcription, so a wrong key,
+    a missing model or used-up credits stop the job now and not an hour later.
+    Exits the job only for errors that waiting cannot fix."""
+    problem = []
+
+    def ask():
+        try:
+            ai = llm.settings_from_env()
+            if not llm.has_credentials(ai):
+                raise RuntimeError(f"401 No API key for {ai.label}. Add it in Settings.")
+            if llm.is_local(ai):
+                # Only see if it runs: loading the model now would fill the memory.
+                try:
+                    httpx.get(ai.base_url, timeout=5)
+                except httpx.ConnectError:
+                    raise RuntimeError(f"404 {ai.label} is not running at {ai.base_url}. Start it first.")
+            else:
+                llm.make_client(ai).models.generate_content(
+                    model=ai.model, contents='Reply with this JSON: {"ok": true}',
+                    config={"response_mime_type": "application/json"})
+        except Exception as e:
+            problem.append(e)
+
+    # A slow answer is no reason to wait: the real call comes later anyway.
+    thread = threading.Thread(target=ask, daemon=True)
+    thread.start()
+    thread.join(timeout=20)
+    if not problem:
+        return
+    error, (provider, model) = problem[0], _active_ai()
+    if llm.is_permanent_error(error):
+        report_failure(stage, classify_provider_error(error), provider, model)
+        print(f"❌ The AI model does not work, so nothing was transcribed yet: {error}")
+        print("👉 Fix it in Settings > AI Model, then press Retry.")
+        sys.exit(2)
+    print(f"⚠️ The AI model did not answer a test question ({error}). Going on, it is needed only later.")
+
+
 def _ask_ai_json(ai, client, prompt, parse, goal, max_retries=3, debug_dir=None):
     """Send prompt to the model and return parse(reply text), a dict, with the
     call's cost added as 'cost_analysis'.
@@ -2070,17 +2234,12 @@ def _ask_ai_json(ai, client, prompt, parse, goal, max_retries=3, debug_dir=None)
     debug_dir so the cause can be checked later. Raises ClipAnalysisError when
     no attempt worked; goal completes its "could not ..." message.
     """
-    from google.genai import types  # slow to load, see llm._gemini_client
     last_error = None
     last_failure_code = 'provider_request_error'
     for attempt in range(1, max_retries + 1):
         try:
             call_started = time.perf_counter()
-            response = client.models.generate_content(
-                model=ai.model,
-                contents=prompt,
-                config=types.GenerateContentConfig(response_mime_type="application/json"),
-            )
+            response = _generate(ai, client, prompt)
             latency_ms = int(round((time.perf_counter() - call_started) * 1000))
             cost_analysis = _call_cost(response, ai.model)
 
@@ -2110,7 +2269,8 @@ def _ask_ai_json(ai, client, prompt, parse, goal, max_retries=3, debug_dir=None)
             last_error = e
             last_failure_code = classify_provider_error(e)
             print(f"❌ AI attempt {attempt}/{max_retries} failed: {e}")
-            if not is_retryable_provider_error(e):
+            offline = isinstance(e, httpx.TransportError) and not isinstance(e, httpx.ReadTimeout)
+            if offline or not is_temporary_error(e):
                 break
             if attempt < max_retries:
                 fallback_wait = min(60, 5 * (2 ** (attempt - 1)))
@@ -3115,7 +3275,19 @@ if __name__ == '__main__':
     parser.add_argument('--analyze-end', type=int, default=None, help="Analysis-only mode: end frame (exclusive) of the window.")
     parser.add_argument('--analysis-out', type=str, default=None, help="Analysis-only mode: write framing decisions (segments + faceTracks) for the window to this JSON file and exit.")
 
+    parser.add_argument('--complete-transcript', type=str, default=None, help="Transcript-only mode: add the rest of the video to the partial transcript in this JSON file and exit (requires -i).")
+
     args = parser.parse_args()
+
+    if args.complete_transcript is not None:
+        if not args.input:
+            parser.error("--complete-transcript requires -i/--input")
+        with open(args.complete_transcript) as f:
+            saved_transcript = json.load(f)
+        saved_transcript = complete_transcript(args.input, saved_transcript)
+        with open(args.complete_transcript, 'w') as f:
+            json.dump(saved_transcript, f)
+        sys.exit(0)
 
     if args.analysis_out is not None:
         if not args.input or args.analyze_start is None or args.analyze_end is None:
@@ -3183,6 +3355,13 @@ if __name__ == '__main__':
             input_owned=source_owned,
         )
 
+    # Get duration (guard against a corrupt/unreadable video reporting fps 0)
+    cap = cv2.VideoCapture(input_video)
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    duration = frame_count / fps if fps > 0 else 0.0
+    cap.release()
+
     # 2. Transcribe (captions need word-level timestamps in BOTH modes).
     #    "More clips" mode instead reuses a completed job's SAVED transcript:
     #    it re-runs viral detection on the same original.mp4, so transcribing
@@ -3203,12 +3382,25 @@ if __name__ == '__main__':
         print(f"📄 Reusing saved transcript from {args.transcript_file} (skipped transcription).")
         report_stage("transcribe", "done")
     else:
+        if args.mode == 'translate' or translate_clips or not args.skip_analysis:
+            check_ai_first('translate' if args.mode == 'translate' else 'analyze')
         report_stage("transcribe", "start")
         transcribe_start = time.monotonic()
         transcription_provider, transcription_model = transcription_diagnostic_context(args.whisper_model)
         print(f"🔊 Transcribing audio ({transcription_model}) with {transcription_provider}...")
         try:
-            transcript = transcribe_video(input_video, args.whisper_model)
+            part = partial_speech_range(args, duration)
+            if part:
+                print(f"✂️  Only the trimmed part is needed: transcribing {part[0]:.0f}s-{part[1]:.0f}s of {duration:.0f}s.")
+                try:
+                    transcript = transcribe_part(input_video, args.whisper_model, *part, duration)
+                except Exception as exc:
+                    if hasattr(exc, 'failure_code'):
+                        raise  # no speech model: the whole video would fail the same way
+                    print(f"⚠️  Could not transcribe only the trimmed part ({exc}); transcribing the whole video.")
+                    part = None
+            if not part:
+                transcript = transcribe_video(input_video, args.whisper_model)
         except Exception as exc:
             report_failure(
                 'transcribe',
@@ -3229,13 +3421,6 @@ if __name__ == '__main__':
             write_resume_checkpoint(output_dir, transcript=RESUME_TRANSCRIPT_FILE)
         except OSError as e:
             print(f"⚠️  Could not save transcript for retry: {e}")
-
-    # Get duration (guard against a corrupt/unreadable video reporting fps 0)
-    cap = cv2.VideoCapture(input_video)
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    duration = frame_count / fps if fps > 0 else 0.0
-    cap.release()
 
     # Translate mode: the whole video, translated subtitles, no clipping.
     if args.mode == 'translate':
@@ -3312,10 +3497,7 @@ if __name__ == '__main__':
     if saved_clips:
         clips_data = saved_clips
     elif args.skip_analysis:
-        seg_start = max(0.0, float(args.trim_start)) if args.trim_start is not None else 0.0
-        seg_end = min(duration, float(args.trim_end)) if args.trim_end is not None else duration
-        if seg_end <= seg_start:
-            seg_start, seg_end = 0.0, duration
+        seg_start, seg_end = trim_range(args, duration)
         print(f"⏩ Don't-clip mode: processing {seg_start:.1f}s–{seg_end:.1f}s as a single clip.")
         clips_data = {'shorts': [{
             'start': seg_start,

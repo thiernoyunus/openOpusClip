@@ -48,9 +48,12 @@ export interface Plan {
   volume: number;
 }
 
+/** The layer of image overlays: the fades darken it too, unlike the text. */
+const UNDER_FADES = 0;
+
 /** Photographs of one text layer over a stretch of the clip. */
 export interface TextLayer {
-  /** Index in TEXT_LAYERS (remotion/src/compositions/ShortVideo.tsx). */
+  /** Index in SHEET_LAYERS (remotion/src/compositions/ShortVideo.tsx). */
   layer: number;
   /** Output frames at which this layer changes, one picture each. */
   frames: number[];
@@ -161,15 +164,37 @@ export const cutOut = (positions: number[], window: number, scale: number, size:
   return { ...best, at: positions.map(() => Math.min(best.big - window, rest)) };
 };
 
+/** The part of the source a panel shows, enlarged, and its window on that. */
+const panelWindow = (src: Source, panel: Panel) => {
+  const w = even(panel.width), h = even(panel.height);
+  return {
+    w, h,
+    x: cutOut(panel.x, w, panel.videoW / src.width, src.width),
+    y: cutOut(panel.y, h, panel.videoH / src.height, src.height),
+  };
+};
+
+/** The browser shows the last source frame at or before each output frame's time. */
+const sourceFrameOf = (src: Source, clip: PlanClip, fps: number) => (f: number) =>
+  Math.min(src.frames - 1, Math.floor(((clip.trimBefore + f) / fps) * src.fps + 0.01));
+
+/** For frameFingerprints() in reuse.ts: all that decides a clip's footage at a frame, per panel. */
+export const footageWindows = (src: Source, clip: PlanClip, fps: number): Array<(f: number) => unknown> =>
+  clip.panels.map((panel) => {
+    const { x, y } = panelWindow(src, panel);
+    const sourceFrame = sourceFrameOf(src, clip, fps);
+    return (f) => {
+      const i = Math.min(f, panel.x.length - 1);
+      return [sourceFrame(f), x.start, x.length, x.big, x.at[i], y.start, y.length, y.big, y.at[i]];
+    };
+  });
+
 /** Draws one panel of a clip: a (moving) window onto the enlarged video. */
 const panelPainter = (
   res: Resources, src: Source, panel: Panel, background: Box | null, sourceFrame: (f: number) => number, first: number, W: number, H: number
 ): Painter => {
-  const w = even(panel.width), h = even(panel.height);
   const left = even(panel.left), top = even(panel.top);
-  // Enlarge only the part of the source this panel ever shows.
-  const x = cutOut(panel.x, w, panel.videoW / src.width, src.width);
-  const y = cutOut(panel.y, h, panel.videoH / src.height, src.height);
+  const { w, h, x, y } = panelWindow(src, panel);
   const dec = decode(
     res, src, sourceFrame(first),
     `crop=${x.length}:${y.length}:${x.start}:${y.start},scale=${x.big}:${y.big}:flags=bilinear:${TO_JPEG_COLOURS}`,
@@ -189,9 +214,7 @@ const panelPainter = (
 };
 
 const clipPainters = (res: Resources, src: Source, clip: PlanClip, first: number, fps: number, W: number, H: number): Painter[] => {
-  // The browser shows the last source frame at or before each output frame's time.
-  const sourceFrame = (f: number) =>
-    Math.min(src.frames - 1, Math.floor(((clip.trimBefore + f) / fps) * src.fps + 0.01));
+  const sourceFrame = sourceFrameOf(src, clip, fps);
   return clip.panels.map((p) => panelPainter(res, src, p, clip.background, sourceFrame, first, W, H));
 };
 
@@ -266,12 +289,13 @@ const renderSlice = async (
   let current = painters(0);
   const askFrom = async (f: number) => {
     const until = Math.min(to, f + TEXT_FRAMES);
-    return (await askText(f, until, 0)).map((layer) =>
-      layerPainter(res, layer, W, H, async () => {
+    return (await askText(f, until, 0)).map((layer) => ({
+      underFades: layer.layer === UNDER_FADES,
+      paint: layerPainter(res, layer, W, H, async () => {
         const again = await askText(f, until, WIDER);
         return again.find((l) => l.layer === layer.layer)!;
-      })
-    );
+      }),
+    }));
   };
   let text = await askFrom(from);
   let nextText = from + TEXT_FRAMES < to ? askFrom(from + TEXT_FRAMES) : null;
@@ -298,12 +322,13 @@ const renderSlice = async (
       const out = canvases[frame % 2];
       fillBlack(out, W, H);
       for (const p of current) await p.paint(out, f);
-      if (plan.dim[frame]) darken(out, W, H, plan.dim[frame]);
       if (nextText && frame > from && (frame - from) % TEXT_FRAMES === 0) {
         text = await nextText;
         nextText = frame + TEXT_FRAMES < to ? askFrom(frame + TEXT_FRAMES) : null;
       }
-      for (const layer of text) await layer(out, frame);
+      for (const layer of text) if (layer.underFades) await layer.paint(out, frame);
+      if (plan.dim[frame]) darken(out, W, H, plan.dim[frame]);
+      for (const layer of text) if (!layer.underFades) await layer.paint(out, frame);
       // If ffmpeg died, say why instead of "broken pipe".
       await writing.catch(async (e) => {
         await encoded;

@@ -10,8 +10,9 @@ import {
 } from "@remotion/renderer";
 import { getBundleLocation } from "./bundle.js";
 import { ensureSourceProxy, localSourcePath } from "./source-proxy.js";
-import { fastExport, whyNotFast } from "./fast-export.js";
+import { fastExport, whyNotFast, type Made } from "./fast-export.js";
 import { makeSliceDir, pickSliceFrames } from "./slicing.js";
+import { appFingerprint, fingerprints, pastExports, remember, type PastExport } from "./reuse.js";
 
 // Shared with the backend: job folders are read from and exports written here.
 export const OUTPUT_DIR = path.resolve(
@@ -140,8 +141,10 @@ async function tryFastExport(
   props: RenderProps,
   serveUrl: string,
   outputLocation: string,
-  setProgress: (percent: number) => void
-): Promise<boolean> {
+  setProgress: (percent: number) => void,
+  /** Earlier exports that may share parts with this one. */
+  past: PastExport[] = []
+): Promise<Made | false> {
   try {
     const source = props.sourceVideoUrl && localSourcePath(props.sourceVideoUrl, OUTPUT_DIR);
     const reason = whyNotFast(props) ?? (source ? null : "source is not a local file");
@@ -149,7 +152,7 @@ async function tryFastExport(
       console.log(`[render-worker] ${renderId} normal export: ${reason}`);
       return false;
     }
-    await fastExport({
+    const made = await fastExport({
       props,
       sourcePath: source,
       serveUrl,
@@ -160,11 +163,17 @@ async function tryFastExport(
         ? Math.min(RENDER_BROWSERS, RENDER_CONCURRENCY)
         : RENDER_BROWSERS,
       encoderArgs: FAST_ENCODER_ARGS,
+      past,
       onProgress: (fraction) => setProgress(Math.min(99, Math.floor(fraction * 100))),
     });
     console.log(`[render-worker] Render ${renderId} completed: ${outputLocation}`);
-    return true;
+    return made;
   } catch (err) {
+    if (past.length) {
+      console.warn(`[render-worker] ${renderId} could not copy from the last export, making it all:`, err);
+      setProgress(0);
+      return tryFastExport(renderId, props, serveUrl, outputLocation, setProgress);
+    }
     console.warn(`[render-worker] ${renderId} fast export not possible, using the normal one:`, err);
     setProgress(0);
     return false;
@@ -195,8 +204,38 @@ export async function executeRender(job: RenderJob, props: RenderProps): Promise
     const outputFileName = `remotion_${clipIndex}_${timestamp}.mp4`;
     const outputLocation = path.join(jobOutputDir, outputFileName);
 
-    const fast = await tryFastExport(renderId, props, bundleLocation, outputLocation, (p) => (job.progress = p));
-    if (fast) {
+    const pin = () => {
+      try {
+        return fingerprints(props, OUTPUT_DIR, appFingerprint(bundleLocation, RENDER_BROWSER_EXECUTABLE));
+      } catch (err) {
+        console.warn(`[render-worker] ${renderId} can't tell what this export is made of:`, err);
+        return null;
+      }
+    };
+    const prints = pin();
+    const past = prints ? pastExports(jobOutputDir, clipIndex) : [];
+    const same = past.find((p) => p.inputs === prints!.inputs);
+    if (same) {
+      job.status = "done";
+      job.progress = 100;
+      job.outputUrl = same.file;
+      console.log(`[render-worker] ${renderId} nothing changed since ${same.file}`);
+      return;
+    }
+
+    const fast = await tryFastExport(
+      renderId, props, bundleLocation, outputLocation, (p) => (job.progress = p),
+      past.filter((p) => p.basis === prints!.basis)
+    );
+    if (fast !== false) {
+      // Only if no file was swapped while this was working.
+      if (fast && prints && pin()?.inputs === prints.inputs) {
+        try {
+          remember(clipIndex, outputLocation, { ...prints, ...fast });
+        } catch (err) {
+          console.warn(`[render-worker] ${renderId} no note for the next export:`, err);
+        }
+      }
       job.status = "done";
       job.progress = 100;
       job.outputUrl = outputLocation;
