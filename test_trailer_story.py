@@ -30,6 +30,7 @@ LINES = [
     "What is the one number that saves a bakery?",                    # 9
     "Well, the first thing everybody gets wrong is rent.",            # 10
     "It is eight percent.",                                           # 11
+    "That is a great question.",                                      # 12
 ]
 
 
@@ -111,6 +112,16 @@ def test_a_dropped_not_is_put_back_and_invented_words_are_ignored():
     assert third['text'] == "Sara who sold her bakery chain for 9 million."
 
 
+def test_half_sentences_are_finished_and_labels_become_people():
+    words, duration = transcript()
+    sentences = ts.build_sentences(words)
+    got = ts.parse_cut([moment(5, 'S2', words="I have watched forty"), GOOD[1], moment(10, 'Sara', words="Well, the first thing")],
+                       sentences, words, duration, {'s2': 'guest', 'sara': 'guest'})
+    assert [m['who'] for m in got] == ['guest', 'host', 'guest']
+    assert got[0]['text'] == LINES[5]
+    assert got[2]['text'] == "Well, the first thing"  # the last line may stop early
+
+
 def test_sentences_split_at_every_mark_and_ignore_a_label_slip():
     for mark in ('؟', '۔', '。', '？', '！'):
         words = [{'word': f'one{mark}', 'start': 0, 'end': 0.5}, {'word': 'two', 'start': 0.6, 'end': 1}]
@@ -132,7 +143,7 @@ def test_good_cut_passes_and_each_broken_rule_is_named():
     assert 'no open question before it' in problems(GOOD[:5])
     assert 'does not answer the question' in problems([*GOOD[:3], *GOOD[4:6], GOOD[7], moment(5, 'guest')])
     assert 'say the same thing' in problems([*GOOD[:3], *GOOD[:1], *GOOD[3:]])
-    assert 'middle of a sentence' in problems([GOOD[0], moment(4, 'host', words="Is that really"), *GOOD[2:]])
+    assert 'politeness' in problems([*GOOD[:-1], moment(12, 'guest')])
     assert 'limit is' in problems(GOOD, target=10)
 
 

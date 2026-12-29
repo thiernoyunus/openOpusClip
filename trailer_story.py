@@ -190,7 +190,7 @@ WRITE DOWN:
 4. topic: what the episode is about, in at most eight words. central_question: the one question it keeps coming back to.
 5. skip: every sponsor read or ad, and the housekeeping (subscribe, welcome back, goodbye), as [from, to] sentence numbers. A host praising a product, offer or service with a link or code is an ad, even when it is the guest's.
 6. fixes: names, brands and terms the transcript clearly misheard, as {{"heard": "...", "correct": "..."}}, one word each. Only when you are sure from the title or the context.
-7. candidates: the 30 to 40 strongest lines from the beginning, middle AND end of the episode. For each: from, to (sentence numbers, usually 1 to 3 sentences), who (the id of the person speaking), job, why (at most 10 words).
+7. candidates: the 35 to 45 strongest lines from the beginning, middle AND end of the episode. For each: from, to (sentence numbers, 1 to 5 sentences in a row that build one point), who (the id of the person speaking), job, why (at most 10 words).
 
 JOBS a line can do (find at least two for each, and at least five hooks):
 - hook: the line nobody expects from this person. Bold, specific, about the topic, and clear to a stranger with no setup.
@@ -202,6 +202,7 @@ JOBS a line can do (find at least two for each, and at least five hooks):
 - proof: a number, a result, a story with a concrete detail.
 - pushback: real disagreement.
 - stakes: what can go wrong, what it cost, an admission, a warning.
+- question: also mark every short, strong question the host asks about the topic, at least eight of them if the episode has them; they are used back to back near the end.
 - cliffhanger: a big question the episode does answer, whose answer does NOT come out in the first sentence of the reply. Give the question AND the first sentence of the reply as one candidate.
 
 TRANSCRIPT
@@ -209,24 +210,31 @@ TRANSCRIPT
 
 Return ONLY valid JSON: an object with the keys people, kind, guest, topic, central_question, skip, fixes, candidates."""
 
-RULES = """WHAT MAKES THE TRAILER WORK
+RULES = """HOW THE REAL TRAILERS ARE BUILT (measured on five of them)
+1. OPENING, 10 to 20 seconds. The boldest claim, and then the two to four sentences that push it further, straight on, by the same person. One idea that grows, not a string of one-liners. The host may cut in with a short doubt ("Can they really do that?" "Absolutely. And I'll tell you how we know.").
+2. WHO THIS IS, 3 to 8 seconds: a name with a result or years of experience, said by the host, or by the guest in their own words ("I spent fifteen years in...").
+3. ONE STORY OR ONE USEFUL IDEA, 10 to 20 seconds: a real thing that happened, or a rule the viewer can use, told so it makes sense. Include the turn: the doubt, the cost, the admission.
+4. RAPID QUESTIONS, 6 to 15 seconds. The host asks two to four short questions from different places in the episode, back to back, with no answers. This is what makes people need the episode.
+5. THE CUT TO BLACK, 2 to 6 seconds: the biggest question and the first words of the reply ("Number one, incredibly important, is..."), or a short answer that opens a bigger question ("Yes." "Why?").
+
+RULES
 - ONE TOPIC. Every line is about the topic above. A great line about something else is cut.
-- IT PLAYS LIKE ONE FAST CONVERSATION. Read the lines in order as a script: each must follow from the one before, so a stranger with no video never gets lost. Mostly question, answer, doubt, answer. Never more than two moments in a row by the same person, and no one talks for more than about 15 seconds without someone else coming in.
+- FEW THREADS, NOT MANY CLIPS. Parts 1 and 3 each come from ONE place in the episode: take sentences that really followed each other, so it flows like talk. Do not jump to a new subject every line.
+- Read it in order as a script: a stranger with no video must never get lost. A line with "this", "that", "he" or "it" is only allowed when the line before says what is meant.
 - {lead_rule}
-- ORDER: hook; then the challenge to it and the reply; then who this person is; then the premise or central question; then the useful idea; then pushback, proof and stakes; then the cliffhanger. Leave out a step when the episode has no strong line for it. Never fill one with a weak line.
-- THE HOOK is the most surprising, specific line, and is clear on its own. Not a question, not a definition, not a greeting, and not a sentence that needs the next one to make sense.
-- EVERYONE WHO ARGUES IS INTRODUCED. Someone who speaks twice needs a line that says who they are, or gives their place to someone who has one. Keep the name in it.
+- THE FIRST LINE is the most surprising, specific sentence, clear on its own. Not a question, not a definition, not a greeting.
+- EVERYONE WHO ARGUES IS INTRODUCED. Someone who speaks twice needs a line that says who they are, or gives their place to someone who has one.
 - EVERY MOMENT IS A FINISHED THOUGHT: it starts where a sentence starts and stops where one ends. Only the very last may stop earlier.
-- EACH QUESTION is either answered in the next moment by the person who was really asked, or never answered in the trailer. Never put an answer after a question it did not reply to.
-- THE CLIFFHANGER is the last thing heard, and nothing earlier gives the answer away. Best: the host asks the biggest question and the reply only STARTS ("Well, the first thing people get wrong is..."), then black. Those are two moments. If no reply starts well, end on the question itself. Never end on "yes", "no", the answer, or a neat conclusion.
+- An answer only ever follows the question it really replied to.
+- THE ENDING leaves the question open, and nothing earlier gives the answer away. A polite reply such as "That's a great question" is not a cliffhanger: end on the question instead.
 - NO line twice, and no point made twice. No swearing. No ads.
 - STAY HONEST: people must mean in the trailer what they meant in the episode.
 
-TIGHT WORDS. For each moment write in `words` exactly the words to keep, copied from the transcript in the same order. Leave out openings that point back ("what I mean by that is", "like I said", "so basically"), "you know", "like", "I mean", "sort of", false starts and repeats. You may drop a rambling part in the middle when the rest still reads as one natural sentence. Never add, change or reorder words, and never drop a "not", an "if" or a "maybe" that changes the meaning. Pauses, "um" and "uh" are cut for you.
+TIGHT WORDS. For each moment write in `words` exactly the words to keep, copied from the transcript in the same order. Leave out openings that point back ("what I mean by that is", "like I said", "so basically"), "you know", "like", "I mean", "sort of", false starts and repeats. In the middle, only leave out a whole side remark, and only when what is left is still a correct sentence. Never add, change or reorder words, and never drop a "not", an "if" or a "maybe" that changes the meaning. Pauses, "um" and "uh" are cut for you.
 
-LENGTH: {target} seconds in all, never over {limit}. {lo} to {hi} moments of about 2 to 8 seconds; the one useful idea may run to 14. People say about 3 words a second, so aim for {target_words} words in total."""
+LENGTH: {target} seconds in all, never over {limit}. {lo} to {hi} moments. A question is 1 to 4 seconds; a claim, story or idea may run to 14. People say about 3.5 words a second, so aim for {target_words} words in total."""
 
-LEAD_GUEST = """THE GUEST LEADS. {guest} is why people click. They speak first, with the boldest claim in their own voice, and have 50 to 70% of the time, spread over the whole trailer. The host and the others ask, doubt, react and introduce, in short lines."""
+LEAD_GUEST = """THE GUEST LEADS. {guest} is why people click. They speak first, with the boldest claim in their own voice, and have 50 to 75% of the time. The host is heard too: in the doubts, the introduction, the rapid questions and the ending."""
 LEAD_PANEL = """SHARE IT OUT. Nobody is the main guest here: use the two to four strongest voices, and let them disagree. Anyone can open."""
 LEAD_SOLO = """ONE VOICE. Build the back and forth out of the speaker's own contrasts: a claim, a doubt they raise themselves, an admission, an open question."""
 
@@ -242,7 +250,7 @@ People:
 
 {rules}
 
-FIRST decide the last two moments (the question and the start of the reply), then the hook, then fill in between.
+FIRST decide the ending, then the opening, then fill in between.
 
 LINES TO CUT FROM. Your assistant marked the strong ones with what they could do, as `<< job, person: why >>`; the lines around them are there for context, and you may use those too. The number of seconds is the length once pauses are cut.
 {lines}
@@ -385,6 +393,21 @@ def pick_words(from_i, to_i, quote, sentences, words):
     return _drop_noise(keep, words)
 
 
+def _finish_sentence(keep, words):
+    """A moment that stops a few words before the full stop gets them back; one
+    that stops far from it goes back to its last full stop, if most of it is left."""
+    if not keep or ends_sentence(words[keep[-1]]['word']):
+        return keep
+    last = keep[-1]
+    for k in range(last + 1, min(last + 13, len(words))):
+        if words[k].get('speaker') != words[last].get('speaker'):
+            break
+        if ends_sentence(words[k]['word']):
+            return _drop_noise(keep + list(range(last + 1, k + 1)), words)
+    stops = [i for i, k in enumerate(keep) if ends_sentence(words[k]['word'])]
+    return keep[:stops[-1] + 1] if stops and stops[-1] + 1 >= len(keep) / 2 else keep
+
+
 def pieces_of(keep, words, duration):
     """Back-to-back stretches [(start, end, [word index])] that hold the kept
     words and none of the pauses between them."""
@@ -413,8 +436,9 @@ def seconds(pieces):
     return sum(e - s for s, e, _ in pieces)
 
 
-def parse_cut(reply, sentences, words, duration):
-    """Turn a model's running order into moments with exact pieces."""
+def parse_cut(reply, sentences, words, duration, ids={}):
+    """Turn a model's running order into moments with exact pieces. `ids` maps
+    other names a model uses for a person ("S3", "Sara") to the person's id."""
     raw = reply.get('moments') if isinstance(reply, dict) else reply  # some models send the bare list
     if not isinstance(raw, list):
         raise ValueError("the trailer reply has no 'moments' array")
@@ -424,12 +448,14 @@ def parse_cut(reply, sentences, words, duration):
         if not span or span[1] - span[0] > 20:
             continue
         keep = pick_words(*span, m.get('words'), sentences, words)
+        if m is not raw[-1]:
+            keep = _finish_sentence(keep, words)
         pieces = pieces_of(keep, words, duration)
         if not pieces or seconds(pieces) < 0.6:
             continue
         kept = [k for _, _, run in pieces for k in run]
         moments.append({
-            'job': str(m.get('job') or '').lower(), 'who': str(m.get('who') or ''),
+            'job': str(m.get('job') or '').lower(), 'who': ids.get(str(m.get('who')).lower(), str(m.get('who') or '')),
             'from': span[0], 'to': span[1], 'keep': kept, 'pieces': pieces,
             'text': ' '.join(words[k]['word'].strip() for k in kept),
             'accent_word': str(m.get('accent_word') or ''), 'emotion': str(m.get('emotion') or ''),
@@ -498,22 +524,31 @@ def find_problems(moments, notes, sentences, words, target):
         elif not asked and not 0 <= last['from'] - moments[-2]['to'] <= 4:
             out.append("The last reply does not answer the question before it in the episode. Use the real reply, or end on the question.")
 
+    if len(last['text'].split()) < 9 and re.search(r"(great|good|interesting|amazing) question", last['text'].lower()):
+        out.append(f"The last line is politeness ({quote(last)}). End on the question, or on a reply that starts to answer it.")
+    host_questions = [m for m in moments if is_question(m['text']) and m['who'] != notes['guest']]
+    if notes['kind'] == 'guest' and target >= 50 and len(host_questions) < 3 and sum(
+            c['job'] == 'question' for c in notes['candidates']) >= 3:
+        out.append(f"Only {len(host_questions)} question(s) from the host. Put two to four short ones back to back near the end.")
+
     who = [m['who'] for m in moments]
     unknown = sorted({w for w in who if w not in notes['people']})
     if unknown and notes['people']:
         out.append(f"Unknown person id: {', '.join(unknown)}. Use the ids in the people list.")
     if notes['kind'] != 'solo':
         for k in range(n - 2):
-            if who[k] == who[k + 1] == who[k + 2]:
+            run = moments[k:k + 3]
+            if who[k] == who[k + 1] == who[k + 2] and not all(is_question(m['text']) for m in run):
                 out.append(f"Moments {k + 1} to {k + 3} are all {who[k]}. Bring in another voice between them.")
                 break
     if notes['kind'] == 'guest':
-        share = sum(d for d, w in zip(length, who) if w == notes['guest']) / (total or 1)
-        if who[0] != notes['guest']:
+        guests = {notes['guest'], *(k for k, p in notes['people'].items() if p['role'] == 'guest')}
+        share = sum(d for d, w in zip(length, who) if w in guests) / (total or 1)
+        if who[0] not in guests:
             out.append(f"The first voice is {who[0]}, not the guest. Open on the guest's boldest claim.")
         if share < 0.45:
-            out.append(f"The guest has only {share:.0%} of the time. They should have 50 to 70%.")
-        elif share > 0.8:
+            out.append(f"The guest has only {share:.0%} of the time. They should have 50 to 75%.")
+        elif share > 0.85:
             out.append(f"The guest has {share:.0%} of the time, so it plays like a speech. Add short questions or doubts.")
         if not any(m['job'] == 'who' for m in moments[:max(6, n // 2)]) and any(
                 c['job'] == 'who' for c in notes['candidates']):
@@ -630,11 +665,15 @@ def make_trailer(ask, words, duration, target, lo, hi, title='', notes='', langu
     common = dict(
         brief=brief, topic=story['topic'], question=story['question'], people=_people_text(story),
         rules=RULES.format(lead_rule=lead, target=target, limit=int(target * 1.2), lo=lo, hi=hi,
-                           target_words=int(target * 3)),
+                           target_words=int(target * 3.3)),
         lines=_lines_text(story, sentences, words, duration),
         shape=ANSWER_SHAPE.format(jobs=' | '.join(JOBS)))
 
-    parse = lambda r: {'moments': parse_cut(r, sentences, words, duration)}
+    ids = {}
+    for pid, p in story['people'].items():
+        for name in {pid.lower(), *p['name'].lower().split(), p['name'].lower(), *(f's{x}' for x in p['labels'])}:
+            ids[name] = pid if ids.get(name, pid) == pid else name  # a shared label says nothing
+    parse = lambda r: {'moments': parse_cut(r, sentences, words, duration, ids)}
     print("   ✍️  Writing the trailer...")
     replies = [story, ask(CUT_PROMPT.format(**common), parse, "write the trailer")]
     best = replies[-1]['moments']
