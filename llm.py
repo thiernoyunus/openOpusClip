@@ -183,7 +183,12 @@ def _gemini_client(api_key):
     # Google's library takes about a second to load, so only load it once a
     # Gemini call is really coming, not at every start.
     from google import genai
-    return genai.Client(api_key=api_key)
+    client = genai.Client(api_key=api_key)
+    # Google's client closes its connection as soon as nothing refers to it, even
+    # while client.models is still in use: make_client(ai).models.generate_content()
+    # would fail with "the client has been closed". So .models keeps it alive.
+    client.models.owner = client
+    return client
 
 
 def make_client(settings):
