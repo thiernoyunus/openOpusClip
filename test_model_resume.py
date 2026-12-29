@@ -23,10 +23,14 @@ def site(monkeypatch):
         asked = 0
         allowed = 10 ** 9  # bytes until the line goes dead
         status = 206
+        gone = False
         expires = 10 ** 9  # parts until the address stops working
 
         def do_HEAD(self):
             Site.asked += 1
+            if Site.gone:
+                self.send_error(404)
+                return
             Site.good_for = Site.expires
             self.send_response(302)
             self.send_header("Location", f"http://localhost:{self.server.server_port}/signed")
@@ -173,3 +177,42 @@ def test_the_file_list_is_not_needed_after_the_big_files(tmp_path, monkeypatch, 
     t.ensure_model_downloaded("faster-whisper", "base")
     expected = [("list", ["model.bin"]), ("big", ["model.bin"])]
     assert calls == expected + ([("list", None)] if trouble else [])
+
+
+@pytest.mark.parametrize("links", ["links", "links switched off", "links refused"])
+def test_a_model_is_on_the_disk_once(site, tmp_path, monkeypatch, links):
+    """Most Windows computers do not allow links between files."""
+    from types import SimpleNamespace
+    from huggingface_hub import constants
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
+    monkeypatch.setattr(constants, "HF_HUB_DISABLE_SYMLINKS", links == "links switched off")
+    if links == "links refused":
+        def refuse(*_a, **_k):
+            raise OSError(1314, "A required privilege is not held by the client")
+        monkeypatch.setattr(os, "symlink", refuse)
+    monkeypatch.setattr(t, "_model_info", lambda _repo: SimpleNamespace(sha="abc"))
+    model = tmp_path / "models--some--model"
+    large = [(site.url, str(model / "blobs" / SHA), len(DATA), SHA, "sub/model.bin")]
+    t._download_large_files("some/model", large)
+    t._download_large_files("some/model", large)
+    assert (model / "snapshots" / "abc" / "sub" / "model.bin").read_bytes() == DATA
+    real = [f for f in tmp_path.rglob("*") if f.is_file() and not f.is_symlink()]
+    assert sum(f.stat().st_size for f in real) == len(DATA)
+    assert site.sent == len(DATA)
+
+
+def test_a_file_that_is_gone_is_not_waited_for(site, tmp_path, monkeypatch):
+    monkeypatch.setattr(t, "_DOWNLOAD_THREADS", 1)
+    monkeypatch.setattr(t, "_DOWNLOAD_PATIENCE", 60)
+    site.expires = 2
+    normal = t._file_address
+
+    def address(*args):
+        found = normal(*args)
+        site.gone = True
+        return found
+
+    monkeypatch.setattr(t, "_file_address", address)
+    with pytest.raises(ValueError, match="404"):
+        get(site, tmp_path / SHA)
+    assert t._saved_parts(str(tmp_path / SHA), len(DATA))

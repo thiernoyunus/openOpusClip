@@ -1083,6 +1083,8 @@ def _file_address(client, url, headers):
     for _ in range(5):
         reply = client.head(address, headers=headers)
         if not reply.is_redirect:
+            if reply.status_code in (401, 403, 404):  # waiting does not help
+                raise ValueError(f"HTTP {reply.status_code}")
             reply.raise_for_status()
             break
         address = urljoin(address, reply.headers["Location"])
@@ -1206,21 +1208,42 @@ def _large_files(repo, patterns):
             and (not patterns or any(fnmatch.fnmatch(f.rfilename, p) for p in patterns))]
 
 
+def _put_in_model_folder(blob, target):
+    """List a downloaded file in the model's folder like huggingface_hub does:
+    as a link, or by moving it where links are not allowed (most Windows
+    computers), because a copy would take the space twice."""
+    from huggingface_hub import constants
+
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    if not getattr(constants, "HF_HUB_DISABLE_SYMLINKS", False):
+        try:
+            if os.path.lexists(target):
+                os.remove(target)
+            os.symlink(os.path.relpath(blob, os.path.dirname(target)), target)
+            return
+        except OSError:
+            pass
+    os.replace(blob, target)
+
+
 def _download_large_files(repo, large):
-    """Put the big files where huggingface_hub keeps them. It then finds them
-    there and only has to list them in the model's folder."""
-    from huggingface_hub import constants, hf_hub_download
+    """Put the big files where huggingface_hub keeps them and looks for them."""
+    from huggingface_hub import constants
     from huggingface_hub.utils import WeakFileLock, build_hf_headers
 
     locks = os.path.join(constants.HF_HUB_CACHE, ".locks", "models--" + repo.replace("/", "--"))
     os.makedirs(locks, exist_ok=True)
+    revision = _model_info(repo).sha
     for url, path, size, sha256, name in large:
+        target = os.path.join(os.path.dirname(os.path.dirname(path)), "snapshots", revision, *name.split("/"))
         os.makedirs(os.path.dirname(path), exist_ok=True)
         # The lock huggingface_hub takes: two jobs never write the same file.
         with WeakFileLock(os.path.join(locks, f"{sha256}.lock")):
+            if os.path.isfile(target) and os.path.getsize(target) == size:
+                continue
             if not os.path.exists(path):
                 _download_in_parts(url, build_hf_headers(), path, size, sha256)
-        hf_hub_download(repo, name, revision=_model_info(repo).sha)
+            _put_in_model_folder(path, target)
 
 
 def ensure_model_downloaded(selected, model_size="base"):
