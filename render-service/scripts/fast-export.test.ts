@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
-import { checkResult, checkSource, mixIn, sliceWorker, whyNotFast } from "../src/fast-export.js";
+import { checkResult, checkSource, mixIn, skipScreenWaits, sliceWorker, whyNotFast } from "../src/fast-export.js";
 import { Resources } from "../src/fast-procs.js";
 import { cutOut } from "../src/fast-slice.js";
 import { addText, blurredBackdrop, darken, fillBlack, frameBytes, pasteWindow, textPicture } from "../src/pixels.js";
@@ -179,5 +179,38 @@ test("a slice's thread starts when the .ts files are run directly (npm run dev)"
     assert.equal(first.type, "text");
   } finally {
     await worker.terminate();
+  }
+});
+
+test("the sound tab does not wait for the screen", async () => {
+  const page: any = ((globalThis as any).window = {});
+  const Real = MessageChannel;
+  let channel: any;
+  globalThis.MessageChannel = class extends Real {
+    constructor() {
+      super();
+      channel = this;
+    }
+  } as any;
+  try {
+    skipScreenWaits();
+    const ran: string[] = [];
+    let never = true;
+    page.requestAnimationFrame(() => {
+      ran.push("first");
+      page.requestAnimationFrame(() => ran.push("asked for by the first"));
+    });
+    page.cancelAnimationFrame(page.requestAnimationFrame(() => (never = false)));
+    page.requestAnimationFrame(() => ran.push("second"));
+    assert.deepEqual(ran, [], "never runs inside the call, like the real one");
+    const start = Date.now();
+    for (let i = 0; i < 300; i++) await new Promise((r) => page.requestAnimationFrame(r));
+    assert.deepEqual(ran, ["first", "second", "asked for by the first"]);
+    assert.ok(never, "cancelled");
+    assert.ok(Date.now() - start < 2500, "a screen would need 5 seconds");
+  } finally {
+    channel?.port1.close(); // or this process never ends
+    globalThis.MessageChannel = Real;
+    delete (globalThis as any).window;
   }
 });
