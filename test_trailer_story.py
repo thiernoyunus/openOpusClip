@@ -268,3 +268,15 @@ def test_ending_on_a_tag_question_is_a_problem_not_a_crash():
         ('guest', 'Bakeries fail.'), ('host', 'I see.'), ('guest', 'That makes sense, right?'))]
     problems = ts.find_problems(moments, ts.parse_notes(NOTES, sentences), sentences, words, 9)
     assert any('no open question' in p for p in problems)
+
+
+def test_a_long_last_reply_stops_at_its_first_comma():
+    lines = ["What is your response to this?",
+             "The other day somebody asked me, because I was in a room with many other people who all wanted to "
+             "hear what I had to say about it and I told them everything."]
+    words, duration = transcript(lines)
+    keep = [k for k, w in enumerate(words) if w['start'] >= words[6]['start']]
+    last = {'keep': keep, 'pieces': ts.pieces_of(keep, words, duration, ending=True), 'text': lines[1]}
+    assert ts.seconds(last['pieces']) > ts.MAX_REPLY
+    ts.trim_reply([{'text': lines[0]}, last], words, duration)
+    assert last['text'] == "The other day somebody asked me,"
