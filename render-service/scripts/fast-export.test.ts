@@ -2,9 +2,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
-import { checkResult, checkSource, mixIn, sliceWorker, whyNotFast } from "../src/fast-export.js";
+import { checkResult, checkSource, mixIn, sliceWorker, untouchedPlan, whyNotFast } from "../src/fast-export.js";
 import { Resources } from "../src/fast-procs.js";
-import { cutOut } from "../src/fast-slice.js";
+import { cutOut, footageWindows } from "../src/fast-slice.js";
 import { addText, blurredBackdrop, darken, fillBlack, frameBytes, pasteWindow, textPicture } from "../src/pixels.js";
 
 const props = (over: object = {}, framing: object = {}) => ({
@@ -33,9 +33,13 @@ test("only exports the fast path can reproduce are let through", () => {
     ),
     null
   );
+  // A clip that was never edited, with captions drawn over it.
+  assert.equal(whyNotFast(props({ framing: null })), null);
+  assert.equal(whyNotFast(props({ framing: null, sourceVideoUrl: null, videoUrl: "/a/clip.mp4" })), null);
   const refused = [
-    props({ framing: null }),
     props({ sourceVideoUrl: null }),
+    props({ framing: null, subtitles: { style: { template: "blend-difference" } } }),
+    props({ framing: null, height: 1081 }),
     props({ height: 1081 }),
     props({ subtitles: { style: { template: "blend-difference" } } }),
     props({}, { broll: [{}] }),
@@ -53,6 +57,17 @@ test("only exports the fast path can reproduce are let through", () => {
   process.env.RENDER_FAST_EXPORT = "0";
   assert.equal(whyNotFast(props()), "switched off");
   delete process.env.RENDER_FAST_EXPORT;
+});
+
+test("a clip that was never edited is shown whole, from start to end", () => {
+  const src = { path: "", width: 1080, height: 1920, fps: 30, frames: 900 };
+  const plan = untouchedPlan(src, 900, 1080, 1920, 30);
+  assert.equal(plan.unsupported, null);
+  assert.deepEqual(footageWindows(src, plan.clips[0], 30)[0](899), [899, 0, 1080, 1080, 0, 0, 1920, 1920, 0]);
+  assert.equal(untouchedPlan({ ...src, width: 540, height: 960 }, 900, 1080, 1920, 30).unsupported, null);
+  assert.equal(untouchedPlan(src, 902, 1080, 1920, 30).unsupported, null, "rounding");
+  assert.match(untouchedPlan(src, 930, 1080, 1920, 30).unsupported!, /shorter/);
+  assert.match(untouchedPlan({ ...src, height: 1080 }, 900, 1080, 1920, 30).unsupported!, /shape/);
 });
 
 test("unusual sources are refused", () => {
