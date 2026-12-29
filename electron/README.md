@@ -46,8 +46,9 @@ cd electron && npm run package:both           # both .dmg + .zip, one latest-mac
 ```
 
 This needs BOTH stage folders present (~4.0 GB) plus room for the installers, so
-watch free disk. `--arch` defaults to the machine you're on, and the Intel stage
-cross-builds from Apple Silicon via Rosetta 2.
+watch free disk. The two versions are packaged at the same time when at least
+18 GB is free, and one after the other when it is not. `--arch` defaults to the
+machine you're on, and the Intel stage cross-builds from Apple Silicon via Rosetta 2.
 
 > **Do not package the two architectures in separate runs for a release.**
 > Both write the same `dist/latest-mac.yml`, and the second run OVERWRITES the
@@ -55,8 +56,8 @@ cross-builds from Apple Silicon via Rosetta 2.
 > The updater then filters that list by the Mac it is running on and finds
 > nothing for the other architecture, so those users get
 > `ERR_UPDATER_ZIP_FILE_NOT_FOUND` on every check and can never update.
-> `package:both` writes a single file listing all four artifacts, which is what
-> the updater expects.
+> `package:both` packages each into its own folder, then writes a single file
+> listing all four artifacts, which is what the updater expects.
 
 Per-architecture runs are still fine for local testing, where the metadata is
 unused:
