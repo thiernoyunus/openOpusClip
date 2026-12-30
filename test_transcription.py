@@ -38,9 +38,9 @@ def test_crispasr_times_prefer_ms_offsets_over_centiseconds():
 
 
 def test_cohere_windows_are_cut_in_a_pause():
-    assert tr._cohere_cut_points(200.0, []) == [0.0, 200.0]
-    assert tr._cohere_cut_points(700.0, [(280.0, 281.0), (570.0, 572.0)]) == [0.0, 280.5, 571.0, 700.0]
-    assert tr._cohere_cut_points(400.0, []) == [0.0, 300.0, 400.0]
+    assert tr._cohere_cut_points(200.0, [], 300) == [0.0, 200.0]
+    assert tr._cohere_cut_points(700.0, [(280.0, 281.0), (570.0, 572.0)], 300) == [0.0, 280.5, 571.0, 700.0]
+    assert tr._cohere_cut_points(400.0, [], 300) == [0.0, 300.0, 400.0]
 
 
 def test_offline_model_check_does_not_need_the_optional_file(tmp_path):
