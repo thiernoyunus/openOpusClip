@@ -2530,7 +2530,7 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
 
     tmp_paths = []
     try:
-        from ffmpeg_utils import concat_command, video_codec_args, write_concat_list  # matches how _source.mp4 was encoded
+        from ffmpeg_utils import concat_command, same_h264_settings, video_codec_args, write_concat_list  # matches how _source.mp4 was encoded
 
         output_dir = os.path.join(OUTPUT_DIR, job_id)
         original_path = os.path.join(output_dir, "original.mp4")
@@ -2607,7 +2607,7 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
             cmd = concat_command(list_path, combined_path, reencode)
             return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
-        cat = _concat(reencode=False)
+        cat = _concat(reencode=not same_h264_settings(source_path, seg_path))
         if cat.returncode != 0 or not os.path.exists(combined_path) or os.path.getsize(combined_path) == 0:
             cat = _concat(reencode=True)
             if cat.returncode != 0 or not os.path.exists(combined_path) or os.path.getsize(combined_path) == 0:
