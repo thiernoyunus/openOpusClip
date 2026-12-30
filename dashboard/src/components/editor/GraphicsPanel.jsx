@@ -12,7 +12,7 @@ const wordsFor = (kind, from = {}) => {
     const { fields, items } = MOMENT_KINDS[kind];
     const said = [from.title, from.accent, from.value, ...(from.items || [])].filter(Boolean);
     const patch = {};
-    if (fields.includes('title')) patch.title = from.title || said[0] || 'Your words';
+    if (fields.includes('title')) patch.title = from.title || (items ? '' : said[0] || 'Your words'); // not an item twice
     if (fields.includes('value')) patch.value = from.value || '10X';
     if (fields.includes('button')) patch.button = from.button || 'Subscribe';
     if (items) patch.items = from.items?.length ? from.items.slice(0, items) : [said[0] || 'First', said[1] || 'Second'];
