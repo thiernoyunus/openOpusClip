@@ -28,8 +28,6 @@ jobs:
         env: { PYTHONUTF8: '1' }
         run: |
           ffmpeg -version | head -1 || (sudo apt-get update -q && sudo apt-get install -yq ffmpeg) | tail -1
-          sed -i 's/^import sys,time,json,resource,os/import sys,time,json,os,psutil/; s/resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\/\/1024/psutil.Process().memory_info().peak_wset\/\/2**20/' ci/ci-proof/run.py
-          pip -q install psutil
           curl -sL -o c.mp3 https://archive.org/download/adventures_sherlock_holmes_rg_librivox/adventuresholmes_02_doyle_64kb.mp3
           curl -sL -o book.txt https://www.gutenberg.org/files/1661/1661-0.txt
           ffmpeg -y -v error -i c.mp3 -t ${{ matrix.cut }} -ac 1 -ar 16000 c.wav
