@@ -160,3 +160,15 @@ def test_a_folder_left_by_a_killed_app_is_cleared(project):
     (project / "more_0123abcd").mkdir()
     run("plan(1); finish(1)")
     assert not list(project.glob("more_*"))
+
+
+def test_another_trailer_is_made_like_the_first_and_told_what_exists(project):
+    meta = {"shorts": [{"start": 0, "end": 60, "trailer_captions": [], "trailer_opening": "I lost it all.",
+                        "trailer_debug": {"notes": {"topic": "money"}}}],
+            "trailer": {"pace": "punchy", "title": "T", "notes": "", "smart_placement": False},
+            "transcript": {"segments": []}}
+    (project / "v_metadata.json").write_text(json.dumps(meta))
+    args = app._another_trailer_args(meta)
+    assert args == ["--mode", "trailer", "--trailers-made", json.dumps(['money (opens with "I lost it all.")']),
+                    "--trailer-pace", "punchy", "--trailer-title", "T"]
+    assert run("plan(1, trailer_captions=[]); finish(1)") == "Added 1 new trailer(s)."

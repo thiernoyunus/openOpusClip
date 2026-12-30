@@ -2,8 +2,10 @@ import { useEffect, useState } from 'react';
 import { Film } from 'lucide-react';
 import AiKeyBanner from './components/AiKeyBanner';
 import AiModelPicker from './components/AiModelPicker';
+import InfoTip from './components/InfoTip';
 import ProcessingModal from './components/ProcessingModal';
 import ToolProjectGrid from './components/ToolProjectGrid';
+import TrailerPicker from './components/TrailerPicker';
 import TranscriptionPicker from './components/TranscriptionPicker';
 import VideoSourcePicker from './components/VideoSourcePicker';
 import { getApiUrl } from './config';
@@ -23,12 +25,15 @@ const PACES = [
   { value: 'extended', label: 'Extended · ~90s' },
 ];
 
-// Open a finished trailer in the editor (main.jsx routes it).
-const openTrailer = (id) => {
-  window.location.search = new URLSearchParams({ editorJob: id, clip: '0' }).toString();
+const goTo = (params) => {
+  const query = new URLSearchParams(params).toString();
+  window.location.assign(`${window.location.pathname}${query && `?${query}`}#trailer`);
 };
+// Show an episode's trailers (TrailerPicker), or one of them in the editor (main.jsx).
+const openTrailers = (id) => goTo({ trailerJob: id });
+const editTrailer = (id, clip) => goTo({ editorJob: id, clip, trailers: '1' });
 const openWhenReady = (id, data) => {
-  if (data.result?.clips?.[0]) openTrailer(id);
+  if (data.result?.clips?.length) openTrailers(id);
 };
 
 // "3m 12s" once finished, "running 3m 12s" until then.
@@ -40,6 +45,13 @@ const durationText = (p, processing) => {
 
 // Rendered as a tab inside App (like SocialCalendar), not a standalone page.
 export default function TrailerPage({ onGoToSettings }) {
+  const id = new URLSearchParams(window.location.search).get('trailerJob');
+  return id
+    ? <TrailerPicker jobId={id} onBack={() => goTo({})} onEdit={(clip) => editTrailer(id, clip)} onGoToSettings={onGoToSettings} />
+    : <TrailerForm onGoToSettings={onGoToSettings} />;
+}
+
+function TrailerForm({ onGoToSettings }) {
   const sonioxKey = readSecret('soniox_key_v1');
   const video = useVideoSource();
   const job = useToolJob(isTrailerProject, openWhenReady);
@@ -48,6 +60,7 @@ export default function TrailerPage({ onGoToSettings }) {
   const [pace, setPace] = useState('standard');
   const [smartPlacement, setSmartPlacement] = useState(true);
   const [title, setTitle] = useState('');
+  const [count, setCount] = useState(3);
   const [notes, setNotes] = useState('');
   const [transcription, setTranscription] = useState({ engine: DEFAULT_ENGINE, whisperModel: 'base' });
 
@@ -75,6 +88,7 @@ export default function TrailerPage({ onGoToSettings }) {
       trailer_pace: pace,
       smart_placement: smartPlacement,
       trailer_title: title.trim(),
+      trailer_count: count,
       moment_prompt: notes.trim(),
       acknowledged: true,
       whisper_model: transcription.whisperModel,
@@ -91,9 +105,8 @@ export default function TrailerPage({ onGoToSettings }) {
             Podcast Trailer
           </h1>
           <p className="text-zinc-400 mt-2 leading-relaxed">
-            Turn a full podcast episode into one gripping cold-open trailer. The AI scripts the best
-            moments into a coherent Diary-of-a-CEO-style story that ends on a cliffhanger — then drops
-            you into the editor to fine-tune.
+            Turn a full podcast episode into a gripping trailer in the style of The Diary of a CEO. Get
+            a few to choose from, pick the one you like, then fine-tune it in the editor.
           </p>
         </div>
 
@@ -111,9 +124,13 @@ export default function TrailerPage({ onGoToSettings }) {
                 setting on you before you've even picked a video. */}
             {video.source && (
             <div className="animate-[optionsReveal_0.28s_ease-out]">
-            <label className="block mt-5">
-              <span className="block text-xs font-medium text-zinc-400 mb-2">Episode title (optional)</span>
+            <div className="mt-5">
+              <div className="flex items-center gap-1 mb-2">
+                <label htmlFor="trailer-title" className="text-xs font-medium text-zinc-400">Episode title (optional)</label>
+                <InfoTip label="Episode title:" text="Tells the AI what the trailer should be about. It builds up to your title's promise and leaves the answer for the episode. Leave it empty and the AI picks the strongest subject itself." />
+              </div>
               <input
+                id="trailer-title"
                 type="text"
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
@@ -121,10 +138,27 @@ export default function TrailerPage({ onGoToSettings }) {
                 placeholder="The title the episode goes out under"
                 className="input-field"
               />
-              <span className="block text-[11px] text-zinc-500 mt-2">
-                Sets the subject. The trailer builds up to it and leaves the answer for the episode.
-              </span>
-            </label>
+            </div>
+
+            <div className="mt-5">
+              <div className="flex items-center gap-1 mb-2">
+                <span className="text-xs font-medium text-zinc-400">How many trailers?</span>
+                <InfoTip label="How many trailers?" text="The first try isn't always the best one. The AI reads your episode once, then makes each trailer about a different part of the story. Watch them all, keep your favourite and edit it." />
+              </div>
+              <div role="group" aria-label="How many trailers?" className="grid grid-cols-3 gap-1 p-1 bg-white/5 border border-white/10 rounded-xl">
+                {[1, 2, 3].map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    aria-pressed={count === n}
+                    onClick={() => setCount(n)}
+                    className={`py-2 rounded-lg text-sm font-medium transition-colors ${count === n ? 'bg-white/15 text-fg' : 'text-muted hover:text-fg'}`}
+                  >
+                    {n}
+                  </button>
+                ))}
+              </div>
+            </div>
 
             <label className="block mt-5">
               <span className="block text-xs font-medium text-zinc-400 mb-2">Trailer instructions (optional)</span>
@@ -199,7 +233,7 @@ export default function TrailerPage({ onGoToSettings }) {
               className="w-full mt-4 py-3 rounded-lg bg-fg text-[#18181b] font-medium text-sm hover:bg-white active:scale-[0.99] transition-all disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-2"
             >
               <Film size={16} />
-              Generate trailer
+              {count > 1 ? `Generate ${count} trailers` : 'Generate trailer'}
             </button>
             </div>
             )}
@@ -215,7 +249,8 @@ export default function TrailerPage({ onGoToSettings }) {
         emptyHint="Drop a podcast link or upload an episode to get started."
         titleOf={(p) => (p.title || 'Trailer').replace(/^Trailer · /, '')}
         detailOf={durationText}
-        onOpen={(p) => openTrailer(p.id)}
+        partial
+        onOpen={(p) => openTrailers(p.id)}
         onReopen={(p) => job.reopen(p.id)}
       />
 
@@ -225,7 +260,10 @@ export default function TrailerPage({ onGoToSettings }) {
           onOpenSettings={onGoToSettings}
           canRetryYouTube={!!job.modal.retryFrom || video.mode === 'url'}
           onYouTubeSignIn={() => job.signInToYouTube(submit)}
-          onViewClips={() => job.jobId && openTrailer(job.jobId)}
+          doneTitle="Your trailers are ready"
+          doneText="Watch them and pick one to edit"
+          viewLabel="View trailers"
+          onViewClips={() => job.jobId && openTrailers(job.jobId)}
         />
       )}
     </>

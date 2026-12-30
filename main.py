@@ -2772,11 +2772,11 @@ def _trailer_cost(costs):
     return total
 
 
-def get_trailer(transcript_result, video_duration, pace='standard', title='', notes='',
-                max_retries=3, debug_dir=None):
-    """Have the AI pick and check the trailer's story (see trailer_story.py).
-    Returns its result plus 'cost_analysis'. Raises ClipAnalysisError when no
-    reply was usable (no silent fallback)."""
+def get_trailers(transcript_result, video_duration, pace='standard', title='', notes='',
+                 max_retries=3, debug_dir=None, count=1, made=()):
+    """Have the AI pick and check `count` trailers (see trailer_story.make_trailers,
+    which says what this yields). Raises ClipAnalysisError when the episode could
+    not be read (no silent fallback)."""
     lo, hi, target = TRAILER_PACE_PRESETS.get(pace, TRAILER_PACE_PRESETS['standard'])
     ai, client = _open_ai()
 
@@ -2790,11 +2790,9 @@ def get_trailer(transcript_result, video_duration, pace='standard', title='', no
                 raise ReplyShapeError(str(e))
         return _ask_ai_json(ai, client, prompt, read, goal, max_retries, debug_dir)
 
-    trailer = trailer_story.make_trailer(
+    return trailer_story.make_trailers(
         ask, _timed_words(transcript_result), video_duration, target, lo, hi,
-        title=title, notes=notes, language=transcript_result.get('language'))
-    trailer['cost_analysis'] = _trailer_cost(trailer.pop('costs'))
-    return trailer
+        title=title, notes=notes, language=transcript_result.get('language'), count=count, made=made)
 
 
 def snap_pieces(pieces, fps):
@@ -2950,27 +2948,74 @@ def _cut_trailer_piece(input_video, piece, fps, out_path, black=0):
     ]
 
 
-def assemble_trailer(input_video, output_dir, video_title, transcript, duration, fps, aspect_ratio,
-                     pace='standard', smart_placement=False, title='', notes=''):
-    """Build a Diary-of-a-CEO-style cold-open trailer: join the pieces, then frame once.
+def assemble_trailers(input_video, output_dir, video_title, transcript, duration, fps, aspect_ratio,
+                      pace='standard', smart_placement=False, title='', notes='', count=1, made=()):
+    """Make Diary-of-a-CEO-style cold-open trailers of one episode, each on its own
+    angle. Trailer N is clip N of the project, so app.py finds its files unchanged.
 
-    File naming uses the existing {video_title}_clip_1 convention so app.py's
-    _attach_editor_urls resolves source_url/framing_url/video_url unchanged.
+    The metadata is written again after every trailer: the app shows the finished
+    ones while the rest are being made, and one that fails leaves the others alone.
     """
-    base = video_title
+    metadata_file = os.path.join(output_dir, f"{video_title}_metadata.json")
+    metadata = {
+        'shorts': [{} for _ in range(count)],
+        'transcript': transcript,
+        'cost_analysis': None,
+        # What "Make another trailer" has to repeat.
+        'trailer': {'pace': pace, 'smart_placement': smart_placement, 'title': title, 'notes': notes},
+    }
 
-    # 1. Pick the story (raises ClipAnalysisError -> caller sys.exit(2))
+    def save():
+        with open(metadata_file + '.tmp', 'w') as f:
+            json.dump(metadata, f, indent=2)
+        os.replace(metadata_file + '.tmp', metadata_file)
+
+    costs, errors, ready = [], [], 0
     report_stage("analyze", "start")
-    trailer = get_trailer(transcript, duration, pace=pace, title=title, notes=notes, debug_dir=output_dir)
+    for number, trailer in get_trailers(transcript, duration, pace=pace, title=title, notes=notes,
+                                        debug_dir=output_dir, count=count, made=made):
+        if not ready and not errors:
+            report_stage("analyze", "done")
+            report_stage("extract", "start")
+        try:
+            if isinstance(trailer, Exception):
+                raise trailer
+            short = build_trailer(input_video, output_dir, f"{video_title}_clip_{number + 1}", trailer, fps,
+                                  aspect_ratio, smart_placement)
+        except Exception as e:
+            if count == 1:
+                raise
+            print(f"⚠️  Trailer {number + 1} could not be made: {e}")
+            errors.append(e)
+            continue
+        # The name tells several trailers apart; a single one goes by its episode.
+        short['video_title_for_youtube_short'] = (count > 1 or made) and trailer['name'] or title or video_title
+        metadata['shorts'][number] = short
+        costs += trailer['costs']
+        metadata['cost_analysis'] = _trailer_cost(costs)
+        save()
+        ready += 1
+        print(f"   ✅ Trailer {ready} of {count} ready.")
+    if not ready:
+        raise errors[0]
+    report_stage("extract", "done")
+    # A trailer that was not made keeps its place, like a deleted clip.
+    metadata['shorts'] = [s or {'deleted': True} for s in metadata['shorts']]
+    save()
+    if ready < count:
+        print(f"📦 {ready} of {count} trailers could be made.")
+    return metadata
+
+
+def build_trailer(input_video, output_dir, base, trailer, fps, aspect_ratio, smart_placement):
+    """Join a trailer's pieces, then frame them once. Returns its metadata entry."""
     pieces = snap_pieces(trailer['pieces'], fps)
-    report_stage("analyze", "done")
     total_frames = sum(p['frames'] for p in pieces)
     total_sec = total_frames / fps
     print(f"🎞️  Trailer: {trailer['moments']} moments in {len(pieces)} pieces, {total_sec:.1f}s.")
 
-    # 2. Cut the pieces (independent, so in parallel) and join them. The result
+    # 1. Cut the pieces (independent, so in parallel) and join them. The result
     #    is the editor's source AND what gets framed.
-    report_stage("extract", "start")
     piece_paths = [os.path.join(output_dir, f"trailer_seg_{k}.mov") for k in range(len(pieces))]
 
     def cut(k):
@@ -2983,7 +3028,7 @@ def assemble_trailer(input_video, output_dir, video_title, transcript, duration,
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(cut, range(len(pieces))))
 
-    trailer_source = os.path.join(output_dir, f"{base}_clip_1_source.mp4")
+    trailer_source = os.path.join(output_dir, f"{base}_source.mp4")
     concat_txt = os.path.join(output_dir, "trailer_concat.txt")
     write_concat_list(concat_txt, piece_paths)
     run_logged_command(
@@ -2991,11 +3036,10 @@ def assemble_trailer(input_video, output_dir, video_title, transcript, duration,
          '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', trailer_source],
         "Joining trailer pieces", trailer_source,
         check=True, failure_stage='extract', failure_code='ffmpeg_concat_error')
-    report_stage("extract", "done")
 
-    # 3. Frame the joined source once.
-    final_output = os.path.join(output_dir, f"{base}_clip_1.mp4")
-    framing_path = os.path.join(output_dir, f"{base}_clip_1.framing.json")
+    # 2. Frame the joined source once.
+    final_output = os.path.join(output_dir, f"{base}.mp4")
+    framing_path = os.path.join(output_dir, f"{base}.framing.json")
     try:
         process_video_to_vertical(
             trailer_source, final_output,
@@ -3013,7 +3057,7 @@ def assemble_trailer(input_video, output_dir, video_title, transcript, duration,
             model='opencv',
         ) from e
 
-    # 4. Add the captions to the framing it wrote.
+    # 3. Add the captions to the framing it wrote.
     with open(framing_path) as f:
         framing_data = json.load(f)
     captions = trailer_captions(pieces, fps)
@@ -3041,30 +3085,6 @@ def assemble_trailer(input_video, output_dir, video_title, transcript, duration,
         json.dump(framing_data, f)
     print(f"   🎯 Injected DOAC subtitles + transitions into {framing_path}")
 
-    # 5. Write the single-element metadata file. app.py's run_job turns shorts[0]
-    #    into result.clips[0] via _attach_editor_urls — no result-assembly change.
-    metadata = {
-        'shorts': [{
-            'start': 0,
-            'end': total_sec,
-            'video_title_for_youtube_short': title or video_title,
-            'viral_hook_text': '',
-            'video_description_for_tiktok': '',
-            'video_description_for_instagram': '',
-            # The editor's transcript when captions are switched off: 0..end is
-            # trailer time, not a stretch of the episode.
-            'trailer_captions': captions,
-            # Why the AI chose this, for finding out what went wrong.
-            'trailer_debug': {k: trailer[k] for k in ('script', 'notes', 'problems', 'history')},
-        }],
-        'transcript': transcript,
-        'cost_analysis': trailer.get('cost_analysis'),
-    }
-    metadata_file = os.path.join(output_dir, f"{base}_metadata.json")
-    with open(metadata_file, 'w') as f:
-        json.dump(metadata, f, indent=2)
-    print(f"   💾 Saved trailer metadata to {metadata_file}")
-
     # Cleanup intermediate segments + concat list (source/final/framing remain).
     for seg_path in piece_paths:
         if os.path.exists(seg_path):
@@ -3072,8 +3092,20 @@ def assemble_trailer(input_video, output_dir, video_title, transcript, duration,
     if os.path.exists(concat_txt):
         os.remove(concat_txt)
 
-    print(f"   ✅ Trailer ready: {final_output}")
-    return metadata
+    return {
+        'start': 0,
+        'end': total_sec,
+        'viral_hook_text': '',
+        'video_description_for_tiktok': '',
+        'video_description_for_instagram': '',
+        # The editor's transcript when captions are switched off: 0..end is
+        # trailer time, not a stretch of the episode.
+        'trailer_captions': captions,
+        'trailer_opening': trailer['opening'],
+        # Why the AI chose this, for finding out what went wrong.
+        'trailer_debug': {k: trailer[k] for k in ('script', 'notes', 'problems', 'history')},
+    }
+
 
 RESUME_FILE = "resume.json"
 RESUME_TRANSCRIPT_FILE = "resume_transcript.json"
@@ -3261,6 +3293,8 @@ if __name__ == '__main__':
     parser.add_argument('--translate-clips', action='store_true', help="Normal mode: find moments on the original speech, then show each clip's captions translated into --target-language as subtitles.")
     parser.add_argument('--trailer-pace', choices=sorted(TRAILER_PACE_PRESETS), default='standard', help="Trailer length/cut-density preset (trailer mode): punchy ~35s, standard ~60s, extended ~90s.")
     parser.add_argument('--trailer-title', type=str, default='', help="Trailer mode: the title the episode goes out under; the trailer is cut to prove it.")
+    parser.add_argument('--trailers', type=int, choices=(1, 2, 3), default=1, help="Trailer mode: how many different trailers to make of the episode.")
+    parser.add_argument('--trailers-made', type=str, default='[]', help="Trailer mode: JSON list describing the trailers that exist already, so that new ones differ.")
     parser.add_argument('--smart-placement', action='store_true', help="Trailer mode: auto-position captions to avoid the speaker's face (DOAC smart placement; effective on wide/square output).")
 
     parser.add_argument('--transcript-file', type=str, default=None, help="More-clips mode: load the transcript from this JSON file instead of transcribing (requires -i). Skips download + transcription; re-runs viral detection on a completed job's saved transcript.")
@@ -3470,7 +3504,7 @@ if __name__ == '__main__':
     # viral-clip detection + per-clip loop entirely (no silent fallback).
     if args.mode == 'trailer':
         try:
-            assemble_trailer(
+            assemble_trailers(
                 input_video, output_dir, video_title,
                 transcript, duration, fps,
                 aspect_ratio=args.aspect_ratio,
@@ -3478,6 +3512,8 @@ if __name__ == '__main__':
                 smart_placement=args.smart_placement,
                 title=args.trailer_title.strip(),
                 notes=args.moment_prompt.strip(),
+                count=args.trailers,
+                made=json.loads(args.trailers_made),
             )
         except PipelineFailure as e:
             report_failure(e.stage, e.code, e.provider, e.model)

@@ -1241,6 +1241,7 @@ async def process_endpoint(
     trailer_pace: Optional[str] = Form("standard"),
     smart_placement: Optional[str] = Form(None),
     trailer_title: Optional[str] = Form(None),
+    trailer_count: Optional[str] = Form("1"),
     source_language: Optional[str] = Form("auto"),
     target_language: Optional[str] = Form("English"),
     translate_notes: Optional[str] = Form(None),
@@ -1270,6 +1271,7 @@ async def process_endpoint(
         trailer_pace = body.get("trailer_pace", trailer_pace)
         smart_placement = body.get("smart_placement", smart_placement)
         trailer_title = body.get("trailer_title", trailer_title)
+        trailer_count = body.get("trailer_count", trailer_count)
         source_language = body.get("source_language", source_language)
         target_language = body.get("target_language", target_language)
         translate_notes = body.get("translate_notes", translate_notes)
@@ -1384,6 +1386,8 @@ async def process_endpoint(
     cmd.extend(["--trailer-pace", trailer_pace])
     if smart_placement_flag:
         cmd.append("--smart-placement")
+    if mode == "trailer" and str(trailer_count).strip() in ("2", "3"):
+        cmd.extend(["--trailers", str(trailer_count).strip()])
     if mode == "trailer" and trailer_title and str(trailer_title).strip():
         cmd.extend(["--trailer-title", str(trailer_title).strip()[:200]])
     if mode == "translate":
@@ -1884,6 +1888,31 @@ def _more_clips_summary(added: int, planned: int, code: Optional[str], stalled: 
     return f"No new clips were added{why}. Your existing clips are unchanged."
 
 
+def _is_trailer_project(meta: dict) -> bool:
+    return any("trailer_captions" in short for short in meta.get("shorts") or [])
+
+
+def _another_trailer_args(meta: dict) -> list:
+    """main.py options for one more trailer, made like the project's first ones."""
+    asked = meta.get("trailer") or {}  # missing in projects made before this existed
+    made = []
+    for short in meta.get("shorts") or []:
+        topic = ((short.get("trailer_debug") or {}).get("notes") or {}).get("topic")
+        if topic:
+            opening = short.get("trailer_opening")
+            made.append(f'{topic} (opens with "{opening}")' if opening else topic)
+    args = ["--mode", "trailer", "--trailers-made", json.dumps(made, ensure_ascii=False)]
+    if asked.get("pace"):
+        args += ["--trailer-pace", asked["pace"]]
+    if asked.get("title"):
+        args += ["--trailer-title", asked["title"]]
+    if asked.get("notes"):
+        args += ["--moment-prompt", asked["notes"]]
+    if asked.get("smart_placement", True):
+        args.append("--smart-placement")
+    return args
+
+
 def _more_clips_worker(job_id: str, ai: "llm.LLMSettings"):
     """Blocking worker (runs in an executor thread): spawn main.py in more-clips
     mode, stream its logs into the job, then merge the clips it finished, also
@@ -1950,10 +1979,14 @@ def _more_clips_worker(job_id: str, ai: "llm.LLMSettings"):
                     "--target-language", _language_arg(tr.get("target_language"), "English")]
             if tr.get("notes"):
                 cmd += ["--translate-notes", tr["notes"]]
+        is_trailer = _is_trailer_project(meta)
+        if is_trailer:
+            cmd += _another_trailer_args(meta)
         env = os.environ.copy()
         llm.settings_to_env(ai, env)
 
-        _log(f"Analyzing the transcript for new viral moments (excluding {len(exclude_ranges)} existing range(s))...")
+        _log("Looking for a different trailer in the episode..." if is_trailer else
+             f"Analyzing the transcript for new viral moments (excluding {len(exclude_ranges)} existing range(s))...")
         # Own process group and registered on the job, so a cancel stops it and
         # its ffmpeg children (see run_job).
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=os.getcwd(),
@@ -1984,7 +2017,8 @@ def _more_clips_worker(job_id: str, ai: "llm.LLMSettings"):
             return
 
         added, planned = _merge_more_clips(job_id, output_dir, meta_path, scratch_dir)
-        _log(_more_clips_summary(added, planned, job.get("failure_code"), stalled, job.get("failure_provider")))
+        summary = _more_clips_summary(added, planned, job.get("failure_code"), stalled, job.get("failure_provider"))
+        _log(summary.replace("clip", "trailer") if is_trailer else summary)
     except Exception as e:
         full = isinstance(e, OSError) and e.errno == errno.ENOSPC
         _log(f"⚠️ {e}")

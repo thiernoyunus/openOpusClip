@@ -66,6 +66,9 @@ felt slow and shapeless:
 - **The title sets a trailer's subject, not its first line.** In five real DOAC
   trailers only one opens on its title; the title's or thumbnail's promise comes
   up later, most often in the second half, and is left unanswered.
+- **Several trailers per episode, one reading.** The first try is often not the best, so the
+  app makes up to three, each on a different angle. The episode is read once and only the
+  writing and checking repeat, so three cost a bit over twice one, not three times.
 - **Prompt examples are made up.** Lines from a real episode leaked into other trailers.
 - Building the trailer slot by slot in code (branch `claude/project-thread-mxt07l`) was about
   2,000 lines tuned to one episode, and was not merged.

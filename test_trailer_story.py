@@ -176,14 +176,35 @@ def test_whole_job_retries_bad_replies_and_keeps_the_better_cut():
     bad = {'moments': GOOD[1:]}  # opens on the host's question
     prompts, ai = _fake_ai('{"people": [', NOTES, bad, {'moments': GOOD})
     with ai, patch.dict(main.TRAILER_PACE_PRESETS, standard=(3, 12, 25)):
-        out = main.get_trailer({'segments': [{'words': words}], 'language': 'en'}, duration, title='Bakeries fail')
+        [(_, out)] = main.get_trailers({'segments': [{'words': words}], 'language': 'en'}, duration, title='Bakeries fail')
     assert out['problems'] == [] and out['script'].startswith('1. [hook, guest')
-    assert out['cost_analysis']['input_tokens'] == 30  # notes, first cut, fixed cut: then nothing is left to fix
+    assert main._trailer_cost(out['costs'])['input_tokens'] == 30  # notes, first cut, fixed cut: then nothing is left to fix
     assert 'Bakeries fail' in prompts[0] and 'There are no speaker labels' in prompts[0]
     assert 'first line is a question' in prompts[3]
     # Captions: the hook's word is coloured and boxed once.
     marked = [w for p in out['pieces'] for w in p['words'] if w.get('box')]
     assert marked[0]['word'] == 'dead' and marked[0]['accentColor'] == ts.EMOTION_HEX['danger']
+
+
+def test_several_trailers_come_from_one_reading_and_one_failure_spares_the_rest():
+    words, duration = transcript()
+    angles = [{'tension': f'tension {k}', 'question': f'question {k}?', 'name': f'Name {k}', 'opening': [k + 3, k + 3]}
+              for k in range(3)]
+    prompts = []
+
+    def ask(prompt, parse, goal):
+        prompts.append(prompt)
+        if goal == 'read the episode':
+            return parse({**NOTES, 'angles': angles})
+        if 'tension 1' in prompt:
+            raise RuntimeError('out of requests')
+        return parse({'moments': GOOD})
+    got = dict(ts.make_trailers(ask, words, duration, 25, 3, 12, count=3, made=['the old one']))
+    assert sorted(got) == [0, 1, 2] and isinstance(got[1], RuntimeError)
+    assert [got[k]['name'] for k in (0, 2)] == ['Name 0', 'Name 2'] and got[0]['opening']
+    assert sum('the old one' in p for p in prompts) == 1  # one reading, and it knows what exists
+    third = next(p for p in prompts if 'Topic: tension 2' in p)
+    assert 'open on lines 3-3 and 4-4' in third
 
 
 def test_pieces_stay_in_sync_over_many_cuts(tmp_path):

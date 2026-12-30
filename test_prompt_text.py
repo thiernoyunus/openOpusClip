@@ -45,7 +45,7 @@ def _json_values(prompt):
 
 
 def test_trailer_prompt_sends_arabic_as_plain_lines(monkeypatch):
-    prompt = _capture_prompt(monkeypatch, main.get_trailer)
+    prompt = _capture_prompt(monkeypatch, lambda *args, **kw: next(main.get_trailers(*args, **kw)))
     assert "\\u06" not in prompt
     assert "\n0 السلام عليكم ورحمة الله.\n1 كيف حالكم اليوم؟\n" in prompt
 

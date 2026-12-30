@@ -124,8 +124,8 @@ export async function prepareClipFile({ clip, jobId, clipIndex, onProgress, onRe
             framing: null,
             durationInFrames: Math.round((durationSec || clip.end - clip.start || 30) * FPS),
             fps: FPS,
-            width: 1080,
-            height: 1920,
+            width: framing?.outputWidth ?? 1080,
+            height: framing?.outputHeight ?? 1920,
             subtitles,
         };
     }

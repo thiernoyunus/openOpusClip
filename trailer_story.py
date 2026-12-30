@@ -24,6 +24,7 @@ the provider filled in.
 """
 import difflib
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # Arabic, Chinese and Japanese marks included.
 QUESTION_MARKS = ('?', '؟', '？')
@@ -189,11 +190,11 @@ WRITE DOWN:
 1. people: everyone who speaks more than a few words: id (short, e.g. "host", "guest", "panelist1"), name (as it should be spelled, or null), role (host | guest | cohost | panelist), why_listen (their most specific credential, in a few words), labels (the speaker labels that are mostly this person, [] if there are none), clue (the sentence number that shows who they are).
 2. kind: "guest" when the episode is built around one or two people brought in as experts, "panel" when a group discusses and nobody is the main expert, "solo" for one voice.
 3. guest: the id of the main guest (null for panel or solo).
-4. angles: three different trailers this episode could have, best first. An interview about someone's life or work touches ten subjects, and a trailer about all of them is about nothing. An angle is ONE tension that people outside the show would argue about: a contradiction, an accusation, a price someone paid, a belief most people hold that the guest says is wrong. For each: tension (one plain sentence, at most 15 words, that names both sides), opening (the sentence numbers [from, to] of the guest's hardest line on it), story ([from, to] of one thing that really happened and shows it), ending ([from, to] of a question about it and the start of the reply). Take only angles with a real story in them. Judge them by the opening line: would a stranger stop, or shrug? "We need more unity" is a shrug.
+4. angles: three different trailers this episode could have, best first. An interview about someone's life or work touches ten subjects, and a trailer about all of them is about nothing. An angle is ONE tension that people outside the show would argue about: a contradiction, an accusation, a price someone paid, a belief most people hold that the guest says is wrong. For each: tension (one plain sentence, at most 15 words, that names both sides), opening (the sentence numbers [from, to] of the guest's hardest line on it), story ([from, to] of one thing that really happened and shows it), ending ([from, to] of a question about it and the start of the reply), question (what it leaves open), name (what to call this trailer in a list, 2 to 6 plain words, specific).{angles_note} Take only angles with a real story in them. Judge them by the opening line: would a stranger stop, or shrug? "We need more unity" is a shrug.
    topic: the tension of the best angle, in at most eight words. central_question: the question that angle leaves open.
 5. skip: every sponsor read or ad, and the housekeeping (subscribe, welcome back, goodbye), as [from, to] sentence numbers. A host praising a product, offer or service with a link or code is an ad, even when it is the guest's.
 6. fixes: names, brands and terms the transcript clearly misheard, as {{"heard": "...", "correct": "..."}}, one word each. Look hard at foreign, religious and trade words that came out as an ordinary English word. Only when you are sure from the title or the context.
-7. candidates: the 35 to 45 strongest lines from the beginning, middle AND end of the episode. At least 20 of them belong to the best angle, including its opening, story and ending; the rest are the strongest lines on the other two. For each: from, to (sentence numbers, 1 to 5 sentences in a row that build one point), who (the id of the person speaking), job, why (at most 10 words).
+7. candidates: the 35 to 45 strongest lines from the beginning, middle AND end of the episode. {share_note} For each: from, to (sentence numbers, 1 to 5 sentences in a row that build one point), who (the id of the person speaking), job, why (at most 10 words).
 
 JOBS a line can do (find at least two for each, and at least five hooks):
 - hook: the line nobody expects from this person. Bold, specific, about the topic, and clear to a stranger with no setup.
@@ -288,6 +289,24 @@ LINES YOU CAN USE
 Fix what is wrong and keep what works. {shape}"""
 
 
+def _angle_notes(count, title, made):
+    """What the reading step is told when it feeds more than one trailer."""
+    if count == 1:
+        share = ("At least 20 of them belong to the best angle, including its opening, story and ending; the rest "
+                 "are the strongest lines on the other two.")
+    else:
+        share = (f"Share them out evenly between the first {count} angles, each with its own opening, story and "
+                 "ending: every one of them becomes a trailer.")
+    note = ''
+    if count > 1:
+        note += (" The three must be clearly different trailers, with different opening lines"
+                 + (", all of them on the episode title's subject." if title else "."))
+    if made:
+        note += (" These trailers of the episode exist already, so choose angles and opening lines that are "
+                 "clearly different from them: " + '; '.join(made) + ".")
+    return dict(angles_note=note, share_note=share)
+
+
 def _brief(title, notes):
     # Measured on five real DOAC trailers: only one opens on its title. The title
     # sets the subject; its promise comes up later and stays unanswered.
@@ -349,14 +368,20 @@ def parse_notes(reply, sentences):
         guest = next((k for k, p in people.items() if p['role'] == 'guest'), '')
     if kind not in ('guest', 'panel', 'solo') or (kind == 'guest' and not guest):
         kind = 'solo' if len(people) == 1 else 'panel'
-    # The best angle's own lines go in front of the editor even when the model
-    # forgot to list them as candidates.
-    angles = [a for a in reply.get('angles') or [] if isinstance(a, dict) and a.get('tension')]
-    for part, job in (('opening', 'hook'), ('story', 'value'), ('ending', 'cliffhanger')) if angles else ():
-        span = _span(angles[0].get(part), count)
-        if span and span[1] - span[0] <= 12 and not skip.intersection(range(span[0], span[1] + 1)):
-            candidates.append({'from': span[0], 'to': span[1], 'who': guest if job != 'cliffhanger' else 'host, then guest',
-                               'job': job, 'why': f'the {part} of the best angle'})
+    angles = []
+    for a in reply.get('angles') or []:
+        if not isinstance(a, dict) or not a.get('tension'):
+            continue
+        # An angle's own lines go in front of the editor even when the model
+        # forgot to list them as candidates.
+        lines = []
+        for part, job in (('opening', 'hook'), ('story', 'value'), ('ending', 'cliffhanger')):
+            span = _span(a.get(part), count)
+            if span and span[1] - span[0] <= 12 and not skip.intersection(range(span[0], span[1] + 1)):
+                lines.append({'from': span[0], 'to': span[1], 'job': job, 'part': part, 'why': f'the {part} of this trailer',
+                              'who': guest if job != 'cliffhanger' else 'host, then guest'})
+        angles.append({'tension': str(a['tension']), 'question': str(a.get('question') or ''),
+                       'name': str(a.get('name') or '').strip()[:80], 'lines': lines})
     fixes = {}
     for f in reply.get('fixes') or []:
         heard, correct = (str(f.get(k) or '').strip() for k in ('heard', 'correct')) \
@@ -366,7 +391,7 @@ def parse_notes(reply, sentences):
                 None, norm(heard), norm(correct)).ratio() >= 0.4:
             fixes[norm(heard)] = correct
     return {'people': people, 'kind': kind, 'guest': guest if kind == 'guest' else None,
-            'topic': str(reply.get('topic') or ''), 'angles': [str(a['tension']) for a in angles], 'question': str(reply.get('central_question') or ''),
+            'topic': str(reply.get('topic') or ''), 'angles': angles, 'question': str(reply.get('central_question') or ''),
             'skip': skip, 'fixes': fixes, 'candidates': candidates}
 
 
@@ -697,7 +722,7 @@ def _mark_words(moment, words, fixes, box):
 
 
 def to_pieces(moments, words, fixes):
-    """The flat list assemble_trailer cuts: one entry per piece, in playback
+    """The flat list main.build_trailer cuts: one entry per piece, in playback
     order, each carrying the caption words said in it."""
     boxed, out = set(), []
     for k, m in enumerate(moments):
@@ -711,9 +736,13 @@ def to_pieces(moments, words, fixes):
     return out
 
 
-def make_trailer(ask, words, duration, target, lo, hi, title='', notes='', language='en', review_rounds=2):
-    """The whole job. ask(prompt, parse, goal) sends one prompt and returns
-    parse(decoded JSON reply), asking again when parse raises ValueError."""
+def make_trailers(ask, words, duration, target, lo, hi, title='', notes='', language='en', review_rounds=2,
+                  count=1, made=()):
+    """The whole job: read the episode once, then write `count` trailers, each on
+    its own angle and all at the same time. Yields (number, trailer or the
+    exception that stopped it), the first finished first. ask(prompt, parse, goal)
+    sends one prompt and returns parse(decoded JSON reply), asking again when
+    parse raises ValueError. `made` describes trailers that exist already."""
     words = mark_fillers(steady_speakers(join_numbers(words)), language)
     sentences = build_sentences(words)
     labelled = any('sp' in s for s in sentences)
@@ -724,16 +753,42 @@ def make_trailer(ask, words, duration, target, lo, hi, title='', notes='', langu
                   if labelled else "There are no speaker labels, so follow the conversation to know who is talking.")
     print(f"   📖 Reading the episode ({len(sentences)} sentences"
           f"{', with speaker labels' if labelled else ', working out who speaks from the words'})...")
-    story = ask(READ_PROMPT.format(brief=brief, label_note=label_note, transcript=as_lines(sentences)),
+    story = ask(READ_PROMPT.format(brief=brief, label_note=label_note, transcript=as_lines(sentences),
+                                   **_angle_notes(count, title, made)),
                 lambda r: parse_notes(r, sentences), "read the episode")
-    print(f"   🗣️  {story['kind']} episode. The trailer is about: {story['topic']}"
-          + ''.join(f"\n      angle: {a}" for a in story['angles']))
+    print(f"   🗣️  {story['kind']} episode. It is about: {story['topic']}"
+          + ''.join(f"\n      angle: {a['tension']}" for a in story['angles']))
     print('      ' + _people_text(story).replace('\n', '\n      '))
+
+    count = max(1, min(count, len(story['angles'])))
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        jobs = {pool.submit(_write_trailer, ask, story, n, count, brief, sentences, words, duration,
+                            target, lo, hi, review_rounds): n for n in range(count)}
+        for job in as_completed(jobs):
+            error = job.exception()
+            if error and not isinstance(error, Exception):
+                raise error
+            yield jobs[job], error or job.result()
+
+
+def _write_trailer(ask, story, number, count, brief, sentences, words, duration, target, lo, hi, review_rounds):
+    """Write, check and fix the trailer on one angle of the episode."""
+    angle = story['angles'][number] if story['angles'] else {'tension': story['topic'], 'question': '', 'name': '', 'lines': []}
+    # The notes name the topic and question of the first angle; the others bring their own.
+    topic, question = ((story['topic'], story['question']) if number == 0
+                       else (angle['tension'], angle['question'] or angle['tension']))
+    story = {**story, 'topic': topic, 'question': question, 'candidates': story['candidates'] + angle['lines']}
+    taken = [f"{x['from']}-{x['to']}" for k, a in enumerate(story['angles'][:count]) if k != number
+             for x in a['lines'] if x['part'] == 'opening']
+    if taken:
+        brief += ("Other trailers of this episode open on lines " + ' and '.join(taken)
+                  + ". Leave those lines to them, so that each trailer feels different.\n\n")
+    tag = f"Trailer {number + 1}: " if count > 1 else ''
 
     lead = (LEAD_GUEST.format(guest=story['people'][story['guest']]['name'] or 'The guest')
             if story['kind'] == 'guest' else LEAD_SOLO if story['kind'] == 'solo' else LEAD_PANEL)
     common = dict(
-        brief=brief, topic=story['topic'], question=story['question'], people=_people_text(story),
+        brief=brief, topic=topic, question=question, people=_people_text(story),
         rules=RULES.format(lead_rule=lead, target=target, limit=int(target * 1.2), lo=lo, hi=hi,
                            target_words=int(target * 3.3)),
         lines=_lines_text(story, sentences, words, duration),
@@ -744,15 +799,15 @@ def make_trailer(ask, words, duration, target, lo, hi, title='', notes='', langu
         for name in {pid.lower(), *p['name'].lower().split(), p['name'].lower(), *(f's{x}' for x in p['labels'])}:
             ids[name] = pid if ids.get(name, pid) == pid else name  # a shared label says nothing
     parse = lambda r: {'moments': parse_cut(r, sentences, words, duration, ids)}
-    print("   ✍️  Writing the trailer...")
-    replies = [story, ask(CUT_PROMPT.format(**common), parse, "write the trailer")]
+    print(f"   ✍️  {tag}Writing it, about: {topic}")
+    replies = [ask(CUT_PROMPT.format(**common), parse, "write the trailer")]
     best = replies[-1]['moments']
     broken = find_problems(best, story, sentences, words, target)
     history = [{'script': script_text(best), 'problems': broken}]
     for turn in range(review_rounds):
         if turn and not broken:
             break
-        print(f"   🔎 Editor's check {turn + 1}: {len(broken)} rule(s) broken"
+        print(f"   🔎 {tag}Editor's check {turn + 1}: {len(broken)} rule(s) broken"
               + ''.join(f"\n      - {p}" for p in broken))
         listed = ("RULES THIS CUT BREAKS (checked by a program, fix every one):\n"
                   + '\n'.join('- ' + p for p in broken) + '\n') if broken else ''
@@ -761,7 +816,7 @@ def make_trailer(ask, words, duration, target, lo, hi, title='', notes='', langu
                                              total=sum(seconds(m['pieces']) for m in best)),
                         parse, "check the trailer")
         except Exception as e:  # a finished cut is worth more than a perfect one
-            print(f"   ⚠️  The editor's check failed ({e}); keeping the cut as it is.")
+            print(f"   ⚠️  {tag}The editor's check failed ({e}); keeping the cut as it is.")
             break
         replies.append(reply)
         now = find_problems(reply['moments'], story, sentences, words, target)
@@ -770,10 +825,12 @@ def make_trailer(ask, words, duration, target, lo, hi, title='', notes='', langu
             best, broken = reply['moments'], now
     trim_reply(best, words, duration)
     broken = find_problems(best, story, sentences, words, target)
-    print("   📜 Final trailer:\n      " + script_text(best).replace('\n', '\n      '))
+    print(f"   📜 {tag}Final trailer:\n      " + script_text(best).replace('\n', '\n      '))
     for p in broken:
-        print(f"   ⚠️  Still open: {p}")
+        print(f"   ⚠️  {tag}Still open: {p}")
     return {'pieces': to_pieces(best, words, story['fixes']), 'script': script_text(best), 'moments': len(best),
-            'costs': [r['cost_analysis'] for r in replies if r.get('cost_analysis')],
-            'notes': {k: story[k] for k in ('kind', 'guest', 'topic', 'question', 'angles', 'people')},
+            'name': angle['name'], 'opening': best[0]['text'],
+            'costs': [r['cost_analysis'] for r in ([story] if number == 0 else []) + replies if r.get('cost_analysis')],
+            'notes': {**{k: story[k] for k in ('kind', 'guest', 'topic', 'question', 'people')},
+                      'angles': [a['tension'] for a in story['angles']]},
             'history': history, 'problems': broken}
