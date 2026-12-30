@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import cv2
+import pytest
 
 import main
 from ffmpeg_utils import concat_command, same_h264_settings, video_codec_args, write_concat_list
@@ -217,3 +218,25 @@ def test_clips_cut_by_an_older_version_are_not_joined_by_copying(tmp_path, monke
     assert same_h264_settings(paths['new'], paths['new2'])
     assert not same_h264_settings(paths['old'], paths['new'])
     assert not same_h264_settings(str(tmp_path / 'missing.mp4'), paths['new'])
+
+
+@pytest.mark.parametrize('reencode', [False, True])
+def test_joining_keeps_every_frame(tmp_path, monkeypatch, reencode):
+    """Saved framing counts frames, so one extra at the start shifts it all."""
+    monkeypatch.setenv('OPENSHORTS_HWACCEL', '0')
+    source = str(tmp_path / 'in.mp4')
+    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=s=320x180:d=4:r=30000/1001',
+                    '-f', 'lavfi', '-i', 'sine=d=4', '-pix_fmt', 'yuv420p', source], check=True)
+
+    def frames(path):
+        return int(subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-count_frames',
+                                   '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0', path],
+                                  check=True, capture_output=True, text=True).stdout)
+
+    parts = [str(tmp_path / f"part_{k}.mp4") for k in range(2)]
+    for k, part in enumerate(parts):
+        subprocess.run(main._cut_command(source, k + 0.5, k + 1.5, part), check=True, capture_output=True)
+    listing, joined = str(tmp_path / 'list.txt'), str(tmp_path / 'out.mp4')
+    write_concat_list(listing, parts)
+    subprocess.run(concat_command(listing, joined, reencode), check=True, capture_output=True)
+    assert frames(joined) == sum(map(frames, parts))

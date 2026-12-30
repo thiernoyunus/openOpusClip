@@ -2254,6 +2254,8 @@ def _probe_media(path: str) -> dict:
         "width": int(v.get("width") or 0),
         "height": int(v.get("height") or 0),
         "fps": fps,
+        # 0 = not recorded. An added part must say the same, or it can't be joined by copying.
+        "pixel_shape": (v.get("sample_aspect_ratio") or "0").replace(":", "/").replace("N/A", "0"),
         "audio_rate": int(a.get("sample_rate") or 48000) if a else 48000,
         "audio_channels": int(a.get("channels") or 2) if a else 2,
         "duration": duration,
@@ -2581,7 +2583,7 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
         tmp_paths.append(seg_path)
         vf = (
             f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps}"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar={src.get('pixel_shape', 0)},fps={fps}"
         )
         seg_cmd = [
             "ffmpeg", "-y",

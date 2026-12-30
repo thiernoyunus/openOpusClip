@@ -78,8 +78,10 @@ def write_concat_list(list_path, paths):
 
 def concat_command(list_path, out_path, reencode=False):
     """ffmpeg command that joins the listed videos, copying the streams unless
-    reencode is set (the fallback for parts whose streams don't match)."""
-    codecs = ([*video_codec_args('intermediate', keyframe_interval=15), '-c:a', 'aac']
+    reencode is set (for parts whose streams don't match). Neither way may add
+    a frame: saved framing counts them, and by default ffmpeg fills the few
+    milliseconds before the first one."""
+    codecs = ([*video_codec_args('intermediate', keyframe_interval=15), '-fps_mode', 'passthrough', '-c:a', 'aac']
               if reencode else ['-c', 'copy'])
     return ['ffmpeg', '-y', '-f', 'concat', '-safe', '0', '-i', list_path, *codecs, out_path]
 
