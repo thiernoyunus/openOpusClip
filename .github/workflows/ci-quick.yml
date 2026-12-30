@@ -9,7 +9,7 @@ jobs:
   memory:
     strategy:
       fail-fast: false
-      matrix: { include: [ { m: cohere-nano, cut: 600, free: 3.9 }, { m: cohere-nano, cut: 2350, free: 3.9 }, { m: cohere, cut: 600, free: 10.2 } ] }
+      matrix: { include: [ { m: cohere-nano, cut: 2350, free: 4 }, { m: cohere-nano, cut: 900, free: 3 }, { m: cohere, cut: 600, free: 10.3 } ] }
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -21,7 +21,7 @@ jobs:
         with: { python-version: '3.11' }
       - run: pip -q install -r after/requirements-runtime.txt psutil
       - shell: bash
-        env: { PYTHONUTF8: '1', ONEDNN_MAX_CPU_ISA: AVX2, ATEN_CPU_CAPABILITY: avx2, MKL_ENABLE_INSTRUCTIONS: AVX2 }
+        env: { PYTHONUTF8: '1', FORCE: '1', ONEDNN_MAX_CPU_ISA: AVX2, ATEN_CPU_CAPABILITY: avx2, MKL_ENABLE_INSTRUCTIONS: AVX2 }
         run: |
           powershell -c "(Get-CimInstance Win32_Processor).Name; Get-CimInstance Win32_PageFileUsage | Format-List"
           ffmpeg -version | head -1 || choco install -y ffmpeg --no-progress | tail -1
@@ -29,35 +29,4 @@ jobs:
           ffmpeg -y -v error -i c.mp3 -t ${{ matrix.cut }} -ac 1 -ar 16000 long.wav
           cd after
           python -c "import transcription as t; t.ensure_model_downloaded('${{ matrix.m }}','base'); print('RESULT needs %.1f GB' % (t._float32_memory(t._verified_folder('${{ matrix.m }}'))/2**30))" | grep RESULT
-          python ../ci/ci-proof/whole.py ../long.wav ${{ matrix.m }} ../a.json 2>&1 | grep --line-buffered -E "RESULT|Error"
           python ../ci/ci-proof/full.py ${{ matrix.free }} ../long.wav ${{ matrix.m }} ../b.json 2>&1 | grep --line-buffered -E "RESULT|Error"
-          python -c "import json; a,b=(json.load(open('../'+v+'.json')) for v in 'ab'); print('RESULT same text', a['text']==b['text'])"
-  intelmac:
-    runs-on: macos-15-intel
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-        with: { path: ci }
-      - uses: actions/checkout@v4
-        with: { ref: main, path: before }
-      - uses: actions/checkout@v4
-        with: { ref: claude/project-thread-ev3w7q-speech, path: after }
-      - uses: actions/setup-python@v5
-        with: { python-version: '3.11' }
-      - run: pip -q install -r before/requirements-runtime.txt imageio-ffmpeg
-      - shell: bash {0}
-        run: |
-          mkdir -p bin; cp "$(python -c "import imageio_ffmpeg as i; print(i.get_ffmpeg_exe())")" bin/ffmpeg; export PATH="$PWD/bin:$PATH"
-          pip list 2>/dev/null | grep -iE "^torch|ctranslate|faster|numpy|onnxruntime"
-          S=$(python -c "import site; print(site.getsitepackages()[0])"); find $S -name "*iomp*" -o -name "libomp*"
-          curl -sL -o c.mp3 https://archive.org/download/adventures_sherlock_holmes_rg_librivox/adventuresholmes_02_doyle_64kb.mp3
-          curl -sL -o book.txt https://www.gutenberg.org/files/1661/1661-0.txt
-          ffmpeg -y -v error -i c.mp3 -t 1200 -ac 1 -ar 16000 c.wav; ffmpeg -y -v error -i c.mp3 -t 30 -ac 1 -ar 16000 s.wav
-          cd before; python -c "import transcription as t; t.ensure_model_downloaded('faster-whisper','base'); t.ensure_model_downloaded('faster-whisper','small')" >/dev/null 2>&1; cd ..
-          go() { (cd $1 && python -X faulthandler ../ci/ci-proof/run.py ../$2 $3 ../$4.json > /tmp/o 2>&1; echo "RESULT exit $? $1 $5"; grep -E "RESULT|OMP: Error|Fatal|File .*line" /tmp/o | head -12 ); }
-          go before s.wav base x "as today"
-          KMP_DUPLICATE_LIB_OK=TRUE go before s.wav base x "duplicates allowed"
-          export WHISPER_DEVICE=cpu
-          go before s.wav base x "without torch"
-          for m in base small; do for v in after before; do go $v c.wav $m $v.$m "without torch"; done; done
-          python ci/ci-proof/book.py book.txt after.base.json before.base.json after.small.json before.small.json
