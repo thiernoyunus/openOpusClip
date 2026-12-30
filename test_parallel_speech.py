@@ -56,14 +56,17 @@ def recording(seconds):
 
 @pytest.fixture
 def run(monkeypatch):
+    loads = []
+
     def start(model, seconds, workers=4, video_seconds=None, name="base", **kw):
         monkeypatch.setitem(sys.modules, "faster_whisper",
                             types.SimpleNamespace(decode_audio=lambda path: recording(seconds)))
         monkeypatch.setattr(t, "media_duration", lambda path: video_seconds or seconds)
         monkeypatch.setattr(t, "_faster_whisper_device", lambda: ("cpu", "int8"))
-        monkeypatch.setattr(t, "_load_faster_whisper", lambda *a: model)
+        monkeypatch.setattr(t, "_load_faster_whisper", lambda *a: loads.append(a[3:]) or model)
         monkeypatch.setenv("OPENSHORTS_SPEECH_WORKERS", str(workers))
         return t._transcribe_faster_whisper("x.mp4", name, **kw)
+    start.loads = loads
     return start
 
 
@@ -83,6 +86,7 @@ def test_every_word_once_in_order_at_its_own_time(run, seconds, workers, parts):
 @pytest.mark.parametrize("seconds, workers, video_seconds", [(359, 4, None), (2000, 1, None), (100, 4, 2000)])
 def test_short_recordings_and_one_core_work_as_before(run, seconds, workers, video_seconds):
     result = run(Model(), seconds, workers, video_seconds)
+    assert run.loads[-1] in [(), (1,)]  # the model for one stream, with all its threads
     assert result["text"] == "whole" and result["language"] == "en"
 
 
@@ -110,13 +114,14 @@ def test_a_sentence_made_up_where_a_part_stops_is_dropped(run, monkeypatch):
     assert result["text"].split()[:1500] == [str(n) for n in range(1500)]
 
 
-def test_a_failing_part_fails_the_job_and_stops_the_others(run):
-    model = Model(fail_at=10, delay=0.02)
+@pytest.mark.parametrize("second", [10, 1000])  # in the first and in a later part
+def test_a_failing_part_fails_the_job_and_stops_the_others(run, second):
+    model = Model(fail_at=second, delay=0.02)
     before = threading.active_count()
     with pytest.raises(RuntimeError, match="out of memory"):
         run(model, 2000)
     assert threading.active_count() == before
-    assert model.heard < 20
+    assert model.heard < 90  # of about 330
 
 
 def test_a_cancelled_job_stops_all_parts(run):

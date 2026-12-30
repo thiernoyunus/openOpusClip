@@ -337,7 +337,8 @@ def _parallel_segments(model, audio, workers, language, options):
                 out.put(seg)
             out.put(None)
         except BaseException as e:  # raised again by the caller
-            out.put(e)
+            for waiting in outs:  # noticed now, not once the parts before it are done
+                waiting.put(e)
 
     with ThreadPoolExecutor(workers) as pool:
         outs = [queue.Queue() for _ in cuts[1:]]
@@ -367,8 +368,9 @@ def _transcribe_faster_whisper(video_path, model_size, on_segment=None):
     if workers > 1:
         from faster_whisper import decode_audio
         audio = decode_audio(video_path)
-        # Sound can be shorter than the video.
-        workers = workers if len(audio) >= 2 * MIN_PART_SECONDS * 16000 else 1
+        if len(audio) < 2 * MIN_PART_SECONDS * 16000:  # sound shorter than the video
+            workers = 1
+            model = _load_faster_whisper(model_size, device, compute_type)
     if workers > 1:
         # One language for the whole video, as a single pass picks it.
         language, probability, _ = model.detect_language(audio, vad_filter=_vad_enabled())
