@@ -24,12 +24,17 @@ async function fetchStatus(id) {
 }
 
 // What a status reply changes on the job's card.
-function cardPatch(data) {
+export function cardPatch(data) {
+  const clips = (data.result?.clips || []).filter((c) => !c.deleted);
+  const readyClips = clips.filter((c) => !c.pending).length;
   if (data.status === 'completed') {
-    return { status: 'completed', clipCount: data.result?.clips?.length || 0, duration_seconds: data.duration_seconds ?? null };
+    return { status: 'completed', clipCount: clips.length, readyClips, duration_seconds: data.duration_seconds ?? null };
   }
-  if (data.status === 'failed') return { status: 'error', failureTitle: data.failure?.title };
+  if (data.status === 'failed') return { status: 'error', failureTitle: data.failure?.title, clipCount: clips.length, readyClips };
   return {
+    status: 'processing',
+    clipCount: clips.length,
+    readyClips,
     progress: progressFromLogs(data.logs, data.status),
     phase: data.logs?.length ? phaseFromLogs(data.logs) : undefined,
   };

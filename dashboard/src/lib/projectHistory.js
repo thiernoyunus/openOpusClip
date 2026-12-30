@@ -122,7 +122,7 @@ export function clipsNotice(logs) {
   const start = (logs || []).lastIndexOf(MORE_CLIPS_LINE);
   const run = (logs || []).slice(start + 1).map(String);
   const last = run.at(-1) || '';
-  if (start >= 0 && !/^Added \d+ new clip\(s\)\.$/.test(last)) return last;
+  if (start >= 0 && !/^Added \d+ new (clip|trailer)\(s\)\.$/.test(last)) return last;
   return run.filter((line) => line.startsWith('📦 ')).map((line) => line.slice(3)).join(' ') || null;
 }
 

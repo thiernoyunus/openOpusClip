@@ -1,7 +1,7 @@
 import { ArrowLeft, Save, Loader2, Undo2, Redo2 } from 'lucide-react';
 
 /**
- * Top bar: [← Title] ........ [Undo Redo] [Save changes] [Export]
+ * Top bar: [← Title] [other trailers] ........ [Undo Redo] [Save changes] [Export]
  */
 export default function EditorTopBar({
     title,
@@ -16,6 +16,9 @@ export default function EditorTopBar({
     onBack,
     onSave,
     onExport,
+    siblings,
+    currentIndex,
+    onSwitch,
 }) {
     return (
         <header data-tour="editor-topbar" className="h-[48px] shrink-0 bg-[#0b0b0d] border-b border-white/[0.05] flex items-center px-3 gap-2">
@@ -37,6 +40,21 @@ export default function EditorTopBar({
                     />
                 )}
             </h1>
+
+            {siblings?.length > 1 && (
+                <select
+                    value={currentIndex}
+                    onChange={(e) => onSwitch(Number(e.target.value))}
+                    aria-label="Switch to another trailer"
+                    className="ph-mask h-8 w-[126px] rounded-md bg-[#17171a] border border-white/[0.08] px-2 text-[12px] text-zinc-300 hover:text-white"
+                >
+                    {siblings.map((s, k) => (
+                        <option key={s.index} value={s.index}>
+                            {s.index === currentIndex ? `Trailer ${k + 1} of ${siblings.length}` : `Trailer ${k + 1}: ${s.name}`}
+                        </option>
+                    ))}
+                </select>
+            )}
 
             <div className="ml-auto flex items-center gap-1.5">
                 <button

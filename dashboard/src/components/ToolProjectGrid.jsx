@@ -4,8 +4,9 @@ import { coverFromString, deleteProject, MISSING_FOLDER_PROMPT, phaseFromLogs, p
 import ProjectThumb from './ProjectThumb';
 
 // The "Recent ..." cards of a tool page (Trailer, Translate). `job` comes from
-// useToolJob. `onReopen` shows an unfinished or failed one again.
-export default function ToolProjectGrid({ job, noun, icon: Icon, emptyText, emptyHint, titleOf = (p) => p.title, detailOf, onOpen, onReopen }) {
+// useToolJob. `onReopen` shows an unfinished or failed one again. `partial`: a
+// project opens as soon as one of its videos is ready.
+export default function ToolProjectGrid({ job, noun, icon: Icon, emptyText, emptyHint, titleOf = (p) => p.title, detailOf, onOpen, onReopen, partial = false }) {
   const { projects, jobId, logs, status } = job;
 
   const remove = async (id) => {
@@ -37,7 +38,7 @@ export default function ToolProjectGrid({ job, noun, icon: Icon, emptyText, empt
             const failed = p.status === 'error' || p.status === 'expired';
             const processing = !done && !failed;
             const inFront = p.id === jobId;
-            const open = done ? onOpen : onReopen;
+            const open = done || (partial && p.readyClips > 0) ? onOpen : onReopen;
             const detail = detailOf(p, processing);
             return (
               <div key={p.id} className="text-left group relative">
@@ -52,18 +53,21 @@ export default function ToolProjectGrid({ job, noun, icon: Icon, emptyText, empt
                     progress={inFront ? progressFromLogs(logs, status) : (p.progress ?? 0.03)}
                     fallback={<Icon size={20} className="text-zinc-700" />}
                   >
+                    {done && p.readyClips > 1 && (
+                      <span className="absolute right-2 bottom-2 bg-black/80 text-[11px] font-medium px-2 py-0.5 rounded-md">{p.readyClips} {noun}s</span>
+                    )}
                     {processing && (
                       <div className="absolute inset-0 flex items-center justify-center p-2">
                         <span className="flex items-center gap-2 max-w-full min-w-0 bg-black/70 border border-viral/50 text-viral text-xs px-2.5 py-1.5 rounded-lg">
                           <span className="w-3 h-3 shrink-0 rounded-full border-2 border-viral/30 border-t-viral animate-spin" />
-                          <span className="truncate">{inFront ? phaseFromLogs(logs) : (p.phase || 'Processing')}…</span>
+                          <span className="truncate">{partial && p.readyClips > 0 ? `${p.readyClips} of ${p.clipCount} ready` : (inFront ? phaseFromLogs(logs) : (p.phase || 'Processing'))}…</span>
                         </span>
                       </div>
                     )}
                     {failed && (
                       <div className="absolute inset-0 bg-black/55 flex items-center justify-center">
-                        <span className="flex items-center gap-1.5 text-red-400 text-xs">
-                          <AlertTriangle size={13} /> Failed
+                        <span className={`flex items-center gap-1.5 text-xs ${partial && p.readyClips ? 'text-amber-300' : 'text-red-400'}`}>
+                          <AlertTriangle size={13} /> {partial && p.readyClips ? 'Partly done' : 'Failed'}
                         </span>
                       </div>
                     )}

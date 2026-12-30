@@ -8,9 +8,11 @@ import TranslateEditor from './components/translate/TranslateEditor.jsx'
 import { analyticsClient, analyticsRuntime, captureError, initAnalytics, track } from './analytics.js'
 import { getApiUrl } from './config'
 
-/** Loads a real processed clip from the status API and opens the editor on it. */
-function EditorJobLoader({ jobId, clipIndex, onClose }) {
+/** Loads a real processed clip from the status API and opens the editor on it.
+ *  With `onSwitch` the editor offers the project's other videos (trailers). */
+function EditorJobLoader({ jobId, clipIndex, onClose, onSwitch }) {
   const [clip, setClip] = useState(null);
+  const [siblings, setSiblings] = useState([]);
   const [error, setError] = useState(null);
   useEffect(() => {
     fetch(getApiUrl(`/api/status/${jobId}`))
@@ -24,6 +26,8 @@ function EditorJobLoader({ jobId, clipIndex, onClose }) {
         const clips = d?.result?.clips || [];
         if (!clips[clipIndex]) throw new Error('clip not found in job');
         setClip(clips[clipIndex]);
+        setSiblings(clips.map((c, index) => ({ ...c, index })).filter((c) => !c.deleted && !c.pending)
+          .map((c) => ({ index: c.index, name: c.video_title_for_youtube_short })));
       })
       .catch((e) => setError(e));
   }, [jobId, clipIndex]);
@@ -51,7 +55,7 @@ function EditorJobLoader({ jobId, clipIndex, onClose }) {
     );
   }
   if (!clip) return <div style={{ color: '#fff', padding: 24 }}>Loading clip…</div>;
-  return <EditorView clip={clip} index={clipIndex} jobId={jobId} onClose={onClose} />;
+  return <EditorView clip={clip} index={clipIndex} jobId={jobId} onClose={onClose} siblings={onSwitch && siblings} onSwitch={onSwitch} />;
 }
 
 function Root() {
@@ -69,11 +73,17 @@ function Root() {
   // Open the editor on a real processed clip: /?editorJob=<jobId>&clip=<index>
   const editorJob = params.get('editorJob');
   if (editorJob) {
+    const fromTrailers = params.has('trailers');
     return (
       <EditorJobLoader
         jobId={editorJob}
         clipIndex={Number(params.get('clip') || 0)}
-        onClose={() => window.location.assign(window.location.pathname + window.location.hash)}
+        onClose={() => window.location.assign(window.location.pathname
+          + (fromTrailers ? `?trailerJob=${encodeURIComponent(editorJob)}#trailer` : window.location.hash))}
+        onSwitch={fromTrailers ? (index) => {
+          params.set('clip', index);
+          window.location.assign(`${window.location.pathname}?${params}#trailer`);
+        } : undefined}
       />
     );
   }

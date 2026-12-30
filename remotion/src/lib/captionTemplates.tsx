@@ -1,6 +1,6 @@
 import React from "react";
 import { interpolate, spring, random, Easing } from "remotion";
-import type { SubtitleStyle, SubtitleAnimation } from "./types";
+import type { SubtitleStyle, SubtitleAnimation, CaptionWord } from "./types";
 import type { GroupingOptions } from "./captions";
 import { isRTL } from "./rtl";
 
@@ -29,6 +29,9 @@ export interface WordRenderArgs {
   isEmphasis?: boolean; // the one "key" word in the block (drives size-contrast styles)
   accentColor?: string; // per-word color override (e.g. DOAC emotion accent)
   rtl?: boolean; // the caption line reads right to left
+  role?: string; // per-word layout role from template.assignRoles (e.g. DOAC lead/big/tail)
+  box?: boolean; // DOAC: white on a red box
+  blockDurationFrames?: number; // how long the block is on screen (for exit animations)
 }
 
 /** A per-template tunable surfaced as a slider in the customize panel. */
@@ -98,6 +101,19 @@ export interface CaptionTemplate {
   growFrom?: "center" | "left";
   /** Extra px a word's paint reaches past its box on each side (e.g. a 3D extrusion). */
   spreadPx?: number;
+  /**
+   * Optional per-block pass that gives every word a layout role (passed back
+   * to renderWord as `role`). A word whose role is "big" claims its own line.
+   */
+  assignRoles?: (words: Pick<CaptionWord, "text" | "highlight" | "accentColor">[]) => string[];
+  /**
+   * Optional per-block colour pass, run after assignRoles: a colour per word
+   * (undefined = the template's normal colour). Overrides nothing the word
+   * already carries in accentColor.
+   */
+  assignAccents?: (words: Pick<CaptionWord, "text" | "accentColor" | "box">[], roles: string[] | undefined) => (string | undefined)[];
+  /** Side-placed blocks (smart placement) align toward the frame edge instead of centering. */
+  sideAligns?: boolean;
   renderWord: (args: WordRenderArgs) => React.ReactNode;
 }
 
@@ -912,40 +928,147 @@ const PodcastWord: React.FC<WordRenderArgs> = ({ word, isEmphasis, frame, fps, w
   );
 };
 
-// doac — Diary-of-a-CEO podcast-trailer style: white all-caps base, the
-// emphasis word slightly bigger; the per-phrase accent word lights up in its
-// emotion color and STAYS lit from its own timestamp onward (a persistent
-// highlight, not gated on isActive). Each word springs in with a subtle scale
-// pop + quick opacity fade over a duplicated drop shadow.
-const DoACWord: React.FC<WordRenderArgs> = ({ word, isEmphasis, frame, fps, wordStartFrame, style, fontStack, uppercase, accentColor }) => {
+// doac — Diary-of-a-CEO trailer captions, ported from the Imran HyperFrames
+// build (the look the user signed off on). Captions are graphic design, not
+// subtitles: each block is a small stack that mixes three typefaces —
+//   lead: small Montserrat 800, sentence case — the run-up words ("you've already had")
+//   big:  huge Anton caps on its own line — the power word ("THREE", "ZERO"),
+//         in its emotion colour when it is the moment's accent word
+//   tail: Playfair Display italic — the words after the punch ("to anyone.")
+// Every word resolves in on its own timestamp (fade + rise + de-blur, 0.28s,
+// power3.out) and the whole block blurs out over its last 0.14s. No box, no
+// darkening of the footage: a soft shadow hugs the letters only.
+const DOAC_STOPWORDS = new Set(
+  "the a an and or but so to of in on at for with from by as is are was were be been being it its this that these those there their they them i you he she we me my your our his her not no do does did have has had just really very about into than then what when where which who how why can could would should will because actually providing through however whether another already basically literally something someone everyone everything anything between before".split(" ")
+);
+const DOAC_SHADOW = "0 0 3px rgba(0,0,0,.5), 0 2px 10px rgba(0,0,0,.75), 0 0 34px rgba(0,0,0,.55)";
+
+function doacRoles(words: Pick<CaptionWord, "text" | "highlight" | "accentColor">[]): string[] {
+  const core = (t: string) => t.replace(/[^\p{L}\p{N}$%]/gu, "");
+  let big = words.flatMap((w, i) => (w.highlight === true || w.accentColor ? [i] : []));
+  if (big.length === 0) {
+    // No keyword marked: promote the most striking word — a number, else the
+    // longest real word of 6+ letters. Blocks of small talk get no big word.
+    let best = -1;
+    let score = 0;
+    words.forEach((w, i) => {
+      const c = core(w.text);
+      const sc = /\d/.test(c) ? 100 : c.length >= 6 && !DOAC_STOPWORDS.has(c.toLowerCase()) ? c.length : 0;
+      if (sc > score) { score = sc; best = i; }
+    });
+    if (best >= 0) big = [best];
+  }
+  if (big.length === 0) {
+    // lead-in in sans, the final word as the italic punch ("build the / store")
+    return words.map((_, i) => (i === words.length - 1 ? "tail" : "lead"));
+  }
+  // Every big word takes its own row, and a tall stack climbs over the speaker's
+  // mouth. Demote the weakest (no colour first, then the shortest) until it fits.
+  // ponytail: counts rows in font sizes; a run that wraps onto two rows counts once.
+  const rows = () => big.reduce((h, b, k) => h + 0.95 + (b > (k ? big[k - 1] + 1 : 0) ? (k ? 0.59 : 0.34) : 0), 0)
+    + (big[big.length - 1] < words.length - 1 ? 0.59 : 0);
+  const weight = (i: number) => (words[i].accentColor ? 100 : 0) + core(words[i].text).length;
+  while (big.length > 1 && rows() > 2.6) {
+    const weakest = big.reduce((a, b) => (weight(b) <= weight(a) ? b : a));
+    big = big.filter((i) => i !== weakest);
+  }
+  const first = big[0];
+  const last = big[big.length - 1];
+  const after = words.length - 1 - last;
+  return words.map((_, i) => {
+    if (big.includes(i)) return "big";
+    if (i > last) return after <= 3 ? "tail" : "lead";
+    return i < first ? "lead" : "tail";
+  });
+}
+
+// Colour by meaning, in almost every block (DOAC sheets colour a word nearly
+// every time: red "HATE", yellow "AI", green "RESULTS"). Red = danger, loss,
+// negatives, pushback; green = money, results, wins; pink = love, family;
+// yellow = the topic word, names, numbers, emphasis. Word lists mirror the
+// doac-podcast-trailer skill's captions.py.
+export const DOAC_COLORS = { red: "#FF2B2B", green: "#3EE06E", yellow: "#FFD21F", pink: "#FF7AC6" };
+const DOAC_RED = new Set(
+  "not no never nothing nobody zero lose losing lost loss fail failed failing failure hate hated wrong worst waste wasting wasted risk risky broke broken banned ban scam dead die dying death fear scared afraid stop quit lie lies fake greed ego debt fired crash war danger dangerous problem problems less can't don't won't isn't aren't shouldn't bad hard struggle pain poor burning burn replaced replace angry mistake mistakes".split(" ")
+);
+const DOAC_GREEN = new Set(
+  "money millionaire millionaires rich wealth wealthy profit profits profitable win winning won success successful results growth grow grew more free best better sold selling sales revenue income paid earn earning earned yes good great solution solutions help works worked working opportunity freedom invest investment asset".split(" ")
+);
+const DOAC_PINK = new Set("love loved loving heart family wife husband kids children mother father mum mom dad beautiful".split(" "));
+
+function doacMood(text: string): string | undefined {
+  const c = text.toLowerCase().replace(/’/g, "'").replace(/[^\p{L}\p{N}'$%-]/gu, "").replace(/^'+|'+$/g, "");
+  if (DOAC_RED.has(c)) return DOAC_COLORS.red;
+  if (DOAC_GREEN.has(c)) return DOAC_COLORS.green;
+  if (DOAC_PINK.has(c)) return DOAC_COLORS.pink;
+  return undefined;
+}
+
+/** One or two coloured words per block: meaning words first (any role, so a
+ *  small red "not" counts), else the big word in yellow. A block with neither
+ *  (a quiet setup line) stays white, which keeps the colour meaningful. */
+function doacAccents(words: Pick<CaptionWord, "text" | "accentColor" | "box">[], roles: string[] | undefined): (string | undefined)[] {
+  const out: (string | undefined)[] = words.map(() => undefined);
+  let used = words.filter((w) => w.accentColor || w.box).length;
+  const bigs = (roles ?? []).flatMap((r, i) => (r === "big" ? [i] : []));
+  const order = [...bigs, ...words.map((_, i) => i).filter((i) => !bigs.includes(i))];
+  for (const i of order) {
+    if (used >= 2) break;
+    if (words[i].accentColor || words[i].box) continue;
+    const mood = doacMood(words[i].text);
+    if (mood) { out[i] = mood; used += 1; }
+  }
+  if (used === 0 && bigs.length) out[bigs[0]] = DOAC_COLORS.yellow;
+  return out;
+}
+
+const DoACWord: React.FC<WordRenderArgs> = ({ word, role, isEmphasis, frame, fps, wordStartFrame, style, accentColor, box, blockDurationFrames }) => {
+  const r = role ?? (isEmphasis ? "big" : "lead");
   const t = frame - wordStartFrame;
-  const shown = t >= 0;
-  // subtle entrance: a short spring scale 0.82->1 (~0.14s) + opacity 0->1 (~0.05s)
-  const p = shown
-    ? spring({ frame: t, fps, config: { mass: 0.5, stiffness: 220, damping: 12 }, durationInFrames: Math.max(1, Math.round(0.14 * fps)) })
+  const inFrames = Math.max(1, Math.round(0.28 * fps));
+  const p = t < 0 ? 0 : interpolate(t, [0, inFrames], [0, 1], { extrapolateRight: "clamp", easing: Easing.out(Easing.cubic) });
+  const outFrames = Math.max(1, Math.round(0.14 * fps));
+  const exit = blockDurationFrames && blockDurationFrames > outFrames * 2
+    ? interpolate(frame, [blockDurationFrames - outFrames, blockDurationFrames], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp", easing: Easing.in(Easing.quad) })
     : 0;
-  const scale = shown ? interpolate(p, [0, 1], [0.82, 1]) : 0.82;
-  const opacity = shown ? interpolate(t, [0, Math.max(1, Math.round(0.05 * fps))], [0, 1], { extrapolateRight: "clamp" }) : 0;
-  const size = isEmphasis ? style.fontSize : style.fontSize * 0.85;
-  // Persistent accent: once the word has appeared, it wears its emotion color
-  // for the rest of the phrase (not just while it's the active word).
-  const color = shown && accentColor ? accentColor : style.fontColor;
+  const base = style.fontSize;
+  const letters = word.replace(/[^\p{L}\p{N}]/gu, "").length;
+  let fontSize: number;
+  let typeface: React.CSSProperties;
+  if (r === "big") {
+    // Anton caps are ~0.47em wide: shrink long words so one line still fits.
+    fontSize = base * Math.max(0.55, Math.min(1, 9 / Math.max(letters, 1)));
+    typeface = { fontFamily: "'Anton', Impact, sans-serif", fontWeight: 400, textTransform: "uppercase", lineHeight: 0.95, letterSpacing: "0.005em" };
+  } else if (r === "tail") {
+    fontSize = base * 0.56;
+    typeface = { fontFamily: "'Playfair Display', Georgia, serif", fontStyle: "italic", fontWeight: 600, lineHeight: 1.05 };
+  } else {
+    fontSize = base * 0.31;
+    typeface = { fontFamily: "'Montserrat', system-ui, sans-serif", fontWeight: 800, letterSpacing: "-0.01em", lineHeight: 1.1 };
+  }
+  const color = box ? "#FFFFFF" : accentColor ?? (r === "big" ? style.highlightColor || style.fontColor : style.fontColor);
+  const glow = accentColor && !box && r === "big" ? `, 0 0 40px ${withAlpha(accentColor, 0.4)}` : "";
+  // Painted on an inner span: the outer one fills the whole line for a big word.
+  const boxStyle: React.CSSProperties | null = box
+    ? { display: "inline-block", backgroundColor: DOAC_COLORS.red, padding: "0 0.14em", borderRadius: "0.06em", textShadow: "none", boxShadow: "0 4px 18px rgba(0,0,0,.45)" }
+    : null;
   return (
     <span
       style={{
-        fontFamily: fontStack,
-        fontSize: size,
-        fontWeight: style.fontWeight ?? 900,
-        textTransform: uppercase ? "uppercase" : "none",
-        lineHeight: 1,
+        ...typeface,
+        fontSize,
         display: "inline-block",
-        opacity,
-        transform: `scale(${scale.toFixed(3)})`,
+        // a big word takes its own line; lead/tail runs flow and wrap around it
+        flexBasis: r === "big" ? "100%" : "auto",
+        textAlign: "inherit",
         color,
-        textShadow: "0 3px 10px rgba(0,0,0,0.6), 0 1px 2px rgba(0,0,0,0.9)",
+        opacity: p * (1 - exit),
+        transform: `translateY(${((1 - p) * base * 0.1).toFixed(2)}px) scale(${(1.12 - 0.12 * p).toFixed(3)})`,
+        filter: `blur(${(14 * (1 - p) + 10 * exit).toFixed(2)}px)`,
+        textShadow: DOAC_SHADOW + glow,
       }}
     >
-      {word}
+      {boxStyle ? <span style={boxStyle}>{word}</span> : word}
     </span>
   );
 };
@@ -1203,9 +1326,15 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     id: "doac",
     label: "Podcast (DOAC)",
     category: "effects",
-    uppercase: true,
-    grouping: { maxWords: 5, maxChars: 30 },
-    defaultStyle: { template: "doac", animation: "none", fontFamily: "Inter", fontSize: 88, fontColor: "#FFFFFF", highlightColor: "#FFFFFF", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0, fontWeight: 900 },
+    // Phrase-sized blocks (a run-up, a punch, a tail), like the Imran edit.
+    grouping: { maxWords: 7, maxChars: 44, maxDurationMs: 2800 },
+    // Must match main.DOAC_STYLE exactly (the trailer writes it verbatim).
+    defaultStyle: { template: "doac", animation: "none", fontFamily: "Montserrat", fontSize: 150, fontColor: "#FFFFFF", highlightColor: "#FFFFFF", borderColor: "#000000", borderWidth: 0, bgColor: "#000000", bgOpacity: 0, fontWeight: 800 },
+    // Tight word spacing: the three sizes set their own rhythm.
+    containerStyle: (style) => ({ gap: `${Math.round(style.fontSize * 0.03)}px ${Math.round(style.fontSize * 0.1 * (style.wordSpacing ?? 1))}px` }),
+    assignRoles: doacRoles,
+    assignAccents: doacAccents,
+    sideAligns: true,
     renderWord: (args) => <DoACWord {...args} />,
   },
   effect({

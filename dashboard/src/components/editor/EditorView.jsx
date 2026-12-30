@@ -311,7 +311,7 @@ function EditorCanvasControls({ framing, selectedIds, trackerOn, onToggleTracker
  * reframe + captions live in a Remotion Player; per-segment layout editing,
  * caption styling, transcript-based seeking and word editing.
  */
-export default function EditorView({ clip, index, jobId, onClose, onExported }) {
+export default function EditorView({ clip, index, jobId, onClose, onExported, siblings, onSwitch }) {
     const [state, dispatch] = useEditorState();
     const [loadError, setLoadError] = useState(null);
     const [actionError, setActionError] = useState(null);
@@ -471,12 +471,12 @@ export default function EditorView({ clip, index, jobId, onClose, onExported }) 
         handleUpdateCaptions((words) => words.map((w, i) => (set.has(i) ? { ...w, captionHidden: hidden } : w)));
     }, [handleUpdateCaptions]);
 
-    const handleBack = useCallback(() => {
-        if (state.dirty && !window.confirm('You have unsaved changes. Leave the editor anyway?')) {
-            return;
-        }
-        onClose();
-    }, [state.dirty, onClose]);
+    const mayLeave = useCallback(
+        () => !state.dirty || window.confirm('You have unsaved changes. Leave the editor anyway?'),
+        [state.dirty],
+    );
+    const handleBack = useCallback(() => { if (mayLeave()) onClose(); }, [mayLeave, onClose]);
+    const handleSwitch = useCallback((to) => { if (mayLeave()) onSwitch(to); }, [mayLeave, onSwitch]);
 
     const showError = useCallback((message) => {
         setActionError(message);
@@ -734,6 +734,9 @@ export default function EditorView({ clip, index, jobId, onClose, onExported }) 
                 onBack={handleBack}
                 onSave={framing ? handleSave : undefined}
                 onExport={framing ? handleExport : undefined}
+                siblings={siblings}
+                currentIndex={index}
+                onSwitch={handleSwitch}
             />
 
             {actionError && (

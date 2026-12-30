@@ -44,11 +44,10 @@ def _json_values(prompt):
     return values
 
 
-def test_trailer_prompt_sends_arabic_verbatim_and_same_data(monkeypatch):
-    prompt = _capture_prompt(monkeypatch, main.get_trailer_moments)
+def test_trailer_prompt_sends_arabic_as_plain_lines(monkeypatch):
+    prompt = _capture_prompt(monkeypatch, lambda *args, **kw: next(main.get_trailers(*args, **kw)))
     assert "\\u06" not in prompt
-    # What the model reads parses to exactly what the old escaped form did.
-    assert json.loads(json.dumps(main._build_sentence_transcript(TRANSCRIPT))) in _json_values(prompt)
+    assert "\n0 السلام عليكم ورحمة الله.\n1 كيف حالكم اليوم؟\n" in prompt
 
 
 def test_clip_prompt_sends_arabic_as_plain_timed_lines(monkeypatch):

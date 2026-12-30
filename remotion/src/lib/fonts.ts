@@ -17,6 +17,7 @@ const FONT_FILES: [family: string, file: string, weight: string, style?: string]
   ["Instrument Serif", "InstrumentSerif-Regular.ttf", "100 900"],
   ["Instrument Serif", "InstrumentSerif-Italic.ttf", "100 900", "italic"], // a real italic instead of a faked slant
   ["Playfair Display", "PlayfairDisplay-Variable.ttf", "400 900"],
+  ["Playfair Display", "PlayfairDisplay-Italic-latin.woff2", "400 900", "italic"], // the DOAC style's last words
   ["Press Start 2P", "PressStart2P-Regular.ttf", "100 900"], // pixel font for the Arcade style
   ["Fredoka", "Fredoka-Variable.ttf", "300 700"],
   ["Bebas Neue", "BebasNeue-Regular.ttf", "100 900"],
@@ -32,7 +33,7 @@ export const captionFontFaces = FONT_FILES.map(
   ([family, file, weight, style = "normal"]) => `
 @font-face {
   font-family: '${family}';
-  src: url('${staticFile(`fonts/${file}`)}') format('truetype');
+  src: url('${staticFile(`fonts/${file}`)}') format('${file.endsWith("woff2") ? "woff2" : "truetype"}');
   font-weight: ${weight};
   font-style: ${style};
   font-display: block;
@@ -41,6 +42,9 @@ export const captionFontFaces = FONT_FILES.map(
 
 /** Caption font families that need a load wait before render. */
 export const BUNDLED_CAPTION_FONTS = [...new Set(FONT_FILES.map(([family]) => family))];
+
+/** document.fonts.load() specs that make the render wait for every bundled face. */
+export const CAPTION_FONT_LOAD_SPECS = FONT_FILES.map(([family, , , style = "normal"]) => `${style} 700 64px "${family}"`);
 
 /**
  * Map of subtitle font families to their CSS-safe stacks. The last six are

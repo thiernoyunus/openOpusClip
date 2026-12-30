@@ -22,11 +22,12 @@ from tqdm import tqdm
 import yt_dlp
 from dotenv import load_dotenv
 import json
-from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, SONIOX_SENTENCE_END, refine_ranges, release_models, resolve_backend, transcribe
+from transcription import COHERE_MODELS, WHISPER_MODELS, SONIOX_MODEL, refine_ranges, release_models, resolve_backend, transcribe
 from ffmpeg_utils import concat_command, lock_folder, video_codec_args, write_concat_list
 from gemini_models import DEFAULT_GEMINI_MODEL
 import failures
 import llm
+import trailer_story
 from llm import classify_provider_error, get_gemini_retry_delay, is_temporary_error
 
 import warnings
@@ -156,59 +157,12 @@ OUTPUT — RETURN ONLY VALID JSON (no markdown, no comments). Order clips by pre
 The virality_score MUST be consistent with the ordering (higher score = earlier in the list) and roughly the average of the four breakdown components.
 """
 
-# --- Podcast Trailer mode ---
-# Prompt for the AI trailer editor. SCRIPT-FIRST: the model drafts a coherent
-# cold-open script from verbatim transcript spans, THEN maps each line to
-# timestamps. This is what real Diary-of-a-CEO intros do — complete thoughts,
-# question->answer pairs, a spoken identity card, and exactly one open loop at
-# the very end. (A "rapid 2-4s fragment montage" prompt produces
-# unintelligible word-salad; see docs/decisions.md.)
-# Format placeholders: {transcript} {duration} {min_moments} {max_moments}
-# {target_seconds} {speaker_context}. speaker_context is the diarization-aware
-# SPEAKERS block from _trailer_speaker_context ('' when the transcript has no
-# speaker labels, e.g. local Whisper). The JSON shape is described in words (no
-# literal braces) so .format() can never raise KeyError on stray { }.
-TRAILER_PROMPT_TEMPLATE = """You are the trailer editor for 'The Diary of a CEO'. From ONE podcast transcript you build a single gripping cold-open trailer of about {target_seconds} seconds by selecting and RE-ORDERING moments. The order is a deliberate narrative, NOT chronological.
-
-WORK IN TWO STEPS.
-
-STEP 1 — WRITE THE SCRIPT. Draft the trailer as one continuous script using ONLY verbatim spans copied from the transcript (you may re-order them, but never invent or paraphrase words). Then READ IT BACK: it must read as ONE coherent, gripping piece a listener can follow with NO video. If it reads like disconnected fragments, fix it before continuing.
-
-STEP 2 — MAP TO TIMESTAMPS. Turn each script line into a moment with start/end seconds taken from the transcript.
-{speaker_context}
-RULES FOR MOMENTS:
-- Each moment is a COMPLETE THOUGHT — a full clause or sentence(s), normally 3 to 10 seconds. Hold up to ~15s only for one emotionally heavy story. NEVER sub-second word-splinters. Pace comes from dialogue volleys, not machine-gun cuts. Aim for {min_moments} to {max_moments} moments total.
-- QUESTION -> ANSWER STAY TOGETHER: if you include a host question, the guest's ACTUAL answer must be the very next moment. Never leave a question with no answer, or an answer with no question.
-- THE HOOK (first moment) IS THE SINGLE MOST SHOCKING LINE IN THE WHOLE EPISODE. Its theme is THE UNEXPECTED — the "did they really just say that?" line that stops a bored scroller cold: a raw taboo opinion, a violent confession, a stunning admission, a jaw-dropping number. Pick the biggest emotional gut-punch even if it is the most controversial or vulnerable thing said — put it FIRST, do not save it for the middle. It MUST land emotionally ON ITS OWN with zero setup: if it only makes sense once the NEXT line explains it, it is NOT your hook. NEVER open on an abstract thesis, a topic-definition, a "here's what this is about" framing, or a scene-setting statement — those are what you put AFTER the shock, never before it. (E.g. open on "The modern woman, I hate." — NOT on "There's a conspiracy to turn men and women against each other.")
-- IDENTITY CARD (conditional, HIGH BAR): Only include an identity-card moment if the transcript contains a line with real DRAMATIC WEIGHT about who the guest is — a specific achievement, a striking credential, a track record, a title that signals authority or stakes (e.g. "21 years of counseling, tens of thousands of cases," "a globally recognized voice on AI safety"). If it clears that bar, place it as the 2nd or 3rd moment. DO NOT use a flat, listy, as-spoken roll-call introduction ("to my right I have X, to my left I have Y, we also have Z") — that is podcast housekeeping, not a hook, and it belongs in the full episode, never the trailer, even though it "introduces" someone. If there is no introduction that clears the bar, SKIP the identity card entirely — no identity card beats a boring one. Many episodes have no special guest, or no usable intro line; that is fine.
-- END ON A REAL CLIFFHANGER — the single most important ending rule, and the one most often gotten wrong. The FINAL moment must leave a BURNING, UNRESOLVED question that can ONLY be answered by watching the full episode. Do it ONE of two ways: (a) cut a line off the instant BEFORE its payoff lands — right before the answer, the number, the name, the reason, or the list (e.g. "and the number one reason men fail is—", "what you actually have to do is—", "80% of women need—"); or (b) end on an open question the guest raises but never answers on screen (e.g. "so where do you even start?"). The viewer must feel a GAP they need filled. NEVER end on a resolved, complete, or conclusive statement, however punchy it sounds — a line like "they're afraid to take that risk" ANSWERS and kills the pull; it is NOT a cliffhanger. Actively HUNT the transcript for the strongest withheld-payoff line or unanswered question and place it LAST. Only this final moment may cut mid-thought (on a word boundary); every OTHER moment ends cleanly on a sentence/clause boundary.
-- EXCLUDE: sponsor reads / ads, "welcome back", "subscribe", channel housekeeping, crosstalk, throat-clearing, and trailing filler. Never cut on an ad.
-
-EMOTIONAL ARC (guidance, not a quota — do NOT scatter unrelated fragments to hit it): shocking hook -> the topic/context it opened up -> credibility or proof (a number, a named result, a hard-won lesson) -> an emotional rollercoaster of highs and lows -> a final cliffhanger. Ant Smith's rule: the trailer is an EMOTIONAL ROLLERCOASTER — alternate tension and release, controversy and payoff. The single most shocking line always leads (see THE HOOK); everything after it is arranged for MAXIMUM TENSION FIRST, coherence second. Seed unanswered questions / open loops throughout (good DOAC trailers carry several), and land the biggest one LAST as the cliffhanger. A few coherent turns beat many disjoint ones.
-
-For EACH moment choose ONE accent word — the single most emotionally loaded word in that moment's spoken text — and label its emotion: danger (conflict/threat/failure/stakes/fear), payoff (a win/result/money/breakthrough), power (authority/scale/expertise/dominance/certainty), curiosity (mystery/question/open loop), neutral (none). The accent_word MUST literally appear in that moment's transcript text.
-
-TRANSCRIPT (sentences as {{i, s, e, text}} where s/e are start/end seconds): {transcript}
-Video duration: {duration} seconds.
-
-Return ONLY valid JSON, no prose, no markdown fences, with this shape: an object with key script (string — the full assembled trailer read from step 1, for review) and key moments_ordered (array, in PLAYBACK order, of objects each having start (sec number), end (sec number), p (int 1-5), accent_word (string), emotion (one of danger|payoff|power|curiosity|neutral), reason (string), text (the verbatim spoken text of that moment))."""
-
-# Trailer pace presets: (min_moments, max_moments, target_seconds). Moments are
-# COMPLETE THOUGHTS (~4-10s each). The preset scales how many coherent beats the
-# trailer holds. Surfaced to the user on the trailer page.
+# Trailer pace presets: (min_moments, max_moments, target_seconds). A moment is a
+# finished thought of about 2-8 seconds, pauses already cut out of it.
 TRAILER_PACE_PRESETS = {
-    'punchy':   (5, 9, 35),
-    'standard': (8, 14, 60),
-    'extended': (12, 18, 90),
-}
-
-# Single source of truth for accent colors. None == neutral (no accent applied).
-EMOTION_HEX = {
-    'danger': '#FF4444',
-    'payoff': '#3DD68C',
-    'power': '#FFD23F',
-    'curiosity': '#4EA8FF',
-    'neutral': None,
+    'punchy':   (6, 10, 35),
+    'standard': (10, 16, 60),
+    'extended': (14, 22, 90),
 }
 
 # Backend writes this verbatim into framing.subtitles.style. The remotion 'doac'
@@ -216,15 +170,15 @@ EMOTION_HEX = {
 DOAC_STYLE = {
     'template': 'doac',
     'animation': 'none',
-    'fontFamily': 'Inter',
-    'fontSize': 88,
+    'fontFamily': 'Montserrat',
+    'fontSize': 150,
     'fontColor': '#FFFFFF',
     'highlightColor': '#FFFFFF',
     'borderColor': '#000000',
     'borderWidth': 0,
     'bgColor': '#000000',
     'bgOpacity': 0,
-    'fontWeight': 900,
+    'fontWeight': 800,
 }
 
 # Translated clips (--translate-clips): subtitle look written into each clip's
@@ -2274,7 +2228,7 @@ def _build_clip_lines(transcript_result):
     A line ends at sentence punctuation, before a pause over 0.6 s or a speaker
     change, or after 12 words. Speaker labels are added when known. Words that
     lack timings stay in the text of the line around them. Returns '' when no
-    word has timings. (The trailer has its own _build_sentence_transcript.)
+    word has timings. (The trailer has its own, trailer_story.build_sentences.)
     """
     segments = transcript_result.get('segments') or []
     if not any(_has_times(w) for seg in segments for w in seg.get('words') or []):
@@ -2807,442 +2761,67 @@ def _timed_words(transcript_result):
             if w.get('start') is not None and w.get('end') is not None]
 
 
-# Arabic marks come with Soniox's list; the last three are Chinese/Japanese.
-SENTENCE_END = tuple(SONIOX_SENTENCE_END) + ('。', '？', '！')
+def _trailer_cost(costs):
+    """What the trailer's AI calls cost together, or None when unknown."""
+    if not costs:
+        return None
+    total = dict(costs[-1])
+    for key in ('input_tokens', 'output_tokens', 'input_cost', 'output_cost', 'total_cost', 'latency_ms'):
+        values = [c.get(key) for c in costs]
+        total[key] = None if None in values else sum(values)
+    return total
 
 
-def _build_sentence_transcript(transcript_result):
-    """Group transcript words into sentences for script-first trailer selection.
-
-    Returns a list of {i, s, e, text}: sentence index, start sec, end sec, and
-    the verbatim joined text. A sentence ends on a word carrying terminal
-    punctuation (SENTENCE_END), after a >1.2s pause, after ~22 words (so a rambling
-    unpunctuated ASR stream still splits), or on a speaker change. When the
-    transcript carries diarization labels (Soniox), each sentence also gets
-    'sp' — its speaker id — so the trailer model knows who said what; a
-    sentence never spans two voices. Feeding sentences instead of raw word
-    timings nudges the model to pick coherent, boundary-aligned spans and cuts
-    prompt tokens ~10x.
-    """
-    sentences = []
-    cur = []
-
-    def flush():
-        if not cur:
-            return
-        text = ' '.join(w['word'].strip() for w in cur).strip()
-        if text:
-            sentence = {
-                'i': len(sentences),
-                's': round(float(cur[0]['start']), 2),
-                'e': round(float(cur[-1]['end']), 2),
-                'text': text,
-            }
-            if cur[0].get('speaker') is not None:
-                sentence['sp'] = cur[0]['speaker']  # single-voice by construction
-            sentences.append(sentence)
-        cur.clear()
-
-    prev_end = None
-    for w in _timed_words(transcript_result):
-        if cur and prev_end is not None and float(w['start']) - prev_end > 1.2:
-            flush()
-        if cur and w.get('speaker') is not None and cur[-1].get('speaker') is not None \
-                and w['speaker'] != cur[-1]['speaker']:
-            flush()
-        cur.append(w)
-        prev_end = float(w['end'])
-        if w['word'].strip().endswith(SENTENCE_END) or len(cur) >= 22:
-            flush()
-    flush()
-    return sentences
-
-
-# Question punctuation across the languages we transcribe: ASCII '?', Arabic
-# '؟' (U+061F), fullwidth '？' (U+FF1F, CJK). Each must also be in SENTENCE_END, or sentences are not
-# split at it — the host of an interview is
-# identified by question COUNT, so a missing mark would report 0 questions for
-# every speaker and silently kill host detection in that language.
-# ponytail: no Greek ';' (U+037E) — it NFC-normalizes to ASCII ';' (U+003B), so
-# matching it would count every English semicolon as a question. Add it only if
-# Greek transcripts show up, and gate it on the detected language.
-QUESTION_MARKS = ('?', '؟', '？')
-
-
-def _trailer_speaker_context(sentences):
-    """Build the SPEAKERS block for the trailer prompt, or '' when the
-    transcript carries no diarization labels (local Whisper is speaker-blind,
-    so the prompt then reads exactly as before — graceful degradation).
-
-    Gives the model ground truth it previously had to guess from text alone:
-    how many voices there are, each voice's talk share and question count
-    (the host is reliably the low-talk-share, high-question voice), plus
-    conversation-shape rules keyed to the speaker count. The 1- and 2-speaker
-    rules are grounded in real DOAC intro analysis
-    (docs/decisions.md); the 3+ panel rule is our own
-    extrapolation — no published breakdown of panel cold-opens exists.
-    """
-    talk = {}
-    questions = {}
-    for s in sentences:
-        sp = s.get('sp')
-        if sp is None:
-            continue
-        talk[sp] = talk.get(sp, 0.0) + (s['e'] - s['s'])
-        if s['text'].rstrip().endswith(QUESTION_MARKS):
-            questions[sp] = questions.get(sp, 0) + 1
-    if not talk:
-        return ""
-    total = sum(talk.values()) or 1.0
-    stats = ", ".join(
-        f"speaker {sp}: {100 * secs / total:.0f}% of talk time, "
-        f"{questions.get(sp, 0)} questions asked"
-        for sp, secs in sorted(talk.items(), key=lambda kv: -kv[1]))
-    n = len(talk)
-    if n == 1:
-        shape = (
-            "This is a MONOLOGUE — one voice, no interview dynamics. The "
-            "QUESTION -> ANSWER rule does not apply (there is no second voice). "
-            "Rhetorical questions the speaker poses to themselves are your open "
-            "loops: include the question and its striking answer, or — for the "
-            "final moment only — the question with the answer withheld. The arc "
-            "comes from the speaker's own contrast: confident claim -> "
-            "vulnerable admission -> stakes -> withheld payoff.")
-    elif n == 2:
-        shape = (
-            "This is an INTERVIEW. The HOST is the voice with less talk time "
-            "and more questions (see the stats above); sanity-check that "
-            "against content. The trailer's voice is the GUEST: the hook, the "
-            "identity card, every confession and claim, and the cliffhanger all "
-            "come from the guest. Host lines are CONNECTIVE TISSUE ONLY — a "
-            "short punchy question that sets up the guest line right after it. "
-            "Use the sp labels to enforce QUESTION -> ANSWER literally: a "
-            "host-question moment must be immediately followed by the guest's "
-            "actual reply from the transcript (the sp MUST change between "
-            "them). Never include a host monologue, a host opinion, or two "
-            "host lines in a row.")
-    else:
-        shape = (
-            f"This is a MULTI-VOICE conversation ({n} speakers). Anchor the "
-            "trailer on ONE dominant voice — the guest with the most gripping "
-            "material — so a listener who cannot see the room is never lost "
-            "about who is talking. Other voices appear only as short "
-            "connective questions or ONE sharp interjection; a genuine "
-            "disagreement between two guests is trailer gold and makes the "
-            "best rollercoaster turn. QUESTION -> ANSWER pairs must be real "
-            "cross-speaker pairs per the sp labels — never stitch a question "
-            "from one exchange onto an answer from another.")
-    return (
-        f"\nSPEAKERS: every sentence carries sp — its diarized speaker id. "
-        f"{n} distinct voice(s) detected ({stats}).\n{shape}\n")
-
-
-def _refine_trailer_moments(moments, words, duration):
-    """Snap AI moment boundaries to real word edges, pad into silence, and drop
-    incoherent picks. Returns a new cleaned list (playback order preserved).
-
-    Guards the failure that made trailers unwatchable — sub-second cuts and words
-    sliced mid-utterance:
-      - snap start -> nearest word start, end -> nearest word end
-      - enforce >= MIN_DUR (2.0s); a too-short non-final moment is extended to the
-        first sentence end that makes it long enough, else dropped. The FINAL moment (the open-loop
-        cliffhanger) may stay short, down to MIN_FINAL (1.2s).
-      - pad start/end outward ONLY into real silence (never into an adjacent word,
-        which would clip it), clamped to [0, duration]
-      - drop a moment whose snapped span duplicates one already kept
-    """
-    MIN_DUR = 2.0
-    MIN_FINAL = 1.2
-    MAX_DUR = 15.0  # the longest moment the prompt allows
-    PAD = 0.15
-    if not words:
-        return moments
-    ws = sorted(words, key=lambda w: float(w['start']))
-    starts = [float(w['start']) for w in ws]
-    ends = [float(w['end']) for w in ws]
-
-    def nearest(vals, t):
-        best_i, best_d = 0, None
-        for i, v in enumerate(vals):
-            d = abs(v - t)
-            if best_d is None or d < best_d:
-                best_i, best_d = i, d
-        return best_i
-
-    out = []
-    seen = set()
-    n = len(moments)
-    for idx, m in enumerate(moments):
-        is_final = idx == n - 1
-        si = nearest(starts, float(m['start']))
-        ei = nearest(ends, float(m['end']))
-        if ei < si:
-            ei = si
-        s = starts[si]
-        e = ends[ei]
-
-        # Extend a too-short non-final moment to a sentence end, else drop. Speech
-        # without punctuation has none, so there any word past the floor will do.
-        floor = MIN_FINAL if is_final else MIN_DUR
-        if (e - s) < floor and not is_final:
-            reach = [j for j in range(ei + 1, len(ws)) if MIN_DUR <= ends[j] - s <= MAX_DUR]
-            if reach:
-                ei = next((j for j in reach if ws[j]['word'].strip().endswith(SENTENCE_END)), reach[0])
-                e = ends[ei]
-        if (e - s) < floor:
-            print(f"   ⚠️  Trailer moment {idx} too short after refine "
-                  f"({e - s:.2f}s); dropping.")
-            continue
-
-        # Pad outward into silence only.
-        left = s - PAD
-        prev_end = ends[si - 1] if si > 0 else 0.0
-        s = max(left, prev_end, 0.0)
-        right = e + PAD
-        next_start = starts[ei + 1] if ei + 1 < len(starts) else duration
-        e = min(right, next_start, duration)
-
-        key = (round(s, 2), round(e, 2))
-        if key in seen:
-            continue
-        seen.add(key)
-
-        refined = dict(m)
-        refined['start'] = s
-        refined['end'] = e
-        out.append(refined)
-    return out
-
-
-def _norm_text(s):
-    """Lowercase, strip punctuation, collapse whitespace — for fuzzy matching."""
-    return re.sub(r'\s+', ' ', re.sub(r'[^\w ]', ' ', str(s).lower())).strip()
-
-
-def _span_text(words, start, end):
-    """Verbatim transcript text for words overlapping [start, end)."""
-    return ' '.join(
-        w['word'].strip() for w in words
-        if float(w['end']) > start and float(w['start']) < end
-    ).strip()
-
-
-def _verbatim_align_moments(moments, sentences, words, match_threshold=0.85):
-    """Catch the model paraphrasing (or mistiming) a moment: compare its stated
-    `text` to the ACTUAL transcript at its timestamps, and when they diverge,
-    snap the moment to the enclosing sentence boundaries so the cut starts/ends
-    on a real, coherent edge instead of mid-phrase.
-
-    Root cause this fixes: the script-first prompt sometimes returns a moment
-    whose `text` is a coherent line ("We can just double our labour force...")
-    but whose start timestamp lands a few words in ("labour force..."), producing
-    an awkward joint. Snapping start to the sentence that contains the model's
-    text recovers the clean line. The FINAL moment keeps its model `end` (the
-    intended mid-sentence cliffhanger). Returns a new list; logs every snap.
-    """
-    if not moments or not sentences:
-        return moments
-    import difflib
-    out = []
-    n = len(moments)
-    for idx, m in enumerate(moments):
-        model_text = m.get('text', '')
-        s = float(m['start'])
-        e = float(m['end'])
-        if not model_text:
-            out.append(m)
-            continue
-        actual = _span_text(words, s, e)
-        ratio = difflib.SequenceMatcher(
-            None, _norm_text(actual), _norm_text(model_text)).ratio()
-        if ratio >= match_threshold:
-            out.append(m)
-            continue
-
-        overlap = [snt for snt in sentences if snt['e'] > s and snt['s'] < e]
-        if not overlap:
-            print(f"   ⚠️  Trailer moment {idx}: text mismatch (ratio {ratio:.2f}), "
-                  f"no sentence overlap; keeping model span.")
-            out.append(m)
-            continue
-        new_s = overlap[0]['s']
-        # Preserve the final open-loop's mid-sentence cut; snap end for the rest.
-        new_e = e if idx == n - 1 else overlap[-1]['e']
-        if new_e <= new_s:
-            new_e = e
-        aligned = dict(m)
-        aligned['start'] = new_s
-        aligned['end'] = new_e
-        print(f"   ⚠️  Trailer moment {idx}: text mismatch (ratio {ratio:.2f}); "
-              f"snapped to sentence bounds [{new_s:.2f},{new_e:.2f}].")
-        out.append(aligned)
-    return out
-
-
-def _parse_trailer_reply(text, sentences, refine_words, video_duration, lo, hi):
-    """Turn a model reply into {moments_ordered, script} with cleaned-up moments,
-    or raise json.JSONDecodeError / ReplyShapeError."""
-    reply = _decode_first_json(text)
-    if not isinstance(reply, dict):
-        raise ReplyShapeError("the trailer reply is not a JSON object")
-    moments = reply.get('moments_ordered')
-    if not isinstance(moments, list):
-        raise ReplyShapeError("the trailer reply has no 'moments_ordered' array")
-    if not (lo <= len(moments) <= hi):
-        raise ReplyShapeError(f"a trailer needs {lo}-{hi} moments, got {len(moments)}")
-    for idx, m in enumerate(moments):
-        try:
-            start, end = float(m['start']), min(float(m['end']), video_duration)
-        except (KeyError, TypeError, ValueError):
-            raise ReplyShapeError(f"moment {idx} has no valid start/end")
-        if not 0 <= start < end:
-            raise ReplyShapeError(
-                f"moment {idx} is out of range: start={start}, end={m['end']}, duration={video_duration}")
-        m['end'] = end
-
-    moments = _verbatim_align_moments(moments, sentences, refine_words)
-    moments = _refine_trailer_moments(moments, refine_words, video_duration)
-    if len(moments) < lo:
-        raise ReplyShapeError(f"only {len(moments)} usable moments survived refine (need >= {lo})")
-
-    script = reply.get('script')
-    if not isinstance(script, str) or not script.strip():
-        script = ' '.join(str(m.get('text', '')).strip() for m in moments).strip()
-    return {'moments_ordered': moments, 'script': script}
-
-
-def get_trailer_moments(transcript_result, video_duration, pace='standard', max_retries=3):
-    """Ask Gemini to SCRIPT+ORDER coherent moments into a DOAC cold-open trailer.
-
-    Script-first: the model drafts a readable trailer from verbatim sentence
-    spans, then maps each to timestamps (TRAILER_PROMPT_TEMPLATE). `pace` picks a
-    TRAILER_PACE_PRESETS entry (moment count + target seconds). moments_ordered is
-    PLAYBACK order (may be non-chronological). Validates bounds, then
-    _refine_trailer_moments snaps to word edges / enforces min durations / drops
-    incoherent picks. Returns {moments_ordered, script[, cost_analysis]}. Raises
-    ClipAnalysisError when no reply was usable (no silent fallback).
-    """
-    min_moments, max_moments, target_seconds = TRAILER_PACE_PRESETS.get(
-        pace, TRAILER_PACE_PRESETS['standard'])
-    print(f"🎬  Analyzing trailer moments (pace={pace}, "
-          f"~{target_seconds}s, {min_moments}-{max_moments} cuts)...")
-
+def get_trailers(transcript_result, video_duration, pace='standard', title='', notes='',
+                 max_retries=3, debug_dir=None, count=1, made=()):
+    """Have the AI pick and check `count` trailers (see trailer_story.make_trailers,
+    which says what this yields). Raises ClipAnalysisError when the episode could
+    not be read (no silent fallback)."""
+    lo, hi, target = TRAILER_PACE_PRESETS.get(pace, TRAILER_PACE_PRESETS['standard'])
     ai, client = _open_ai()
 
-    # Sentence-grouped transcript for the model (script-first selection), plus a
-    # flat full-word list kept ONLY for deterministic boundary snapping afterward.
-    sentences = _build_sentence_transcript(transcript_result)
-    refine_words = _timed_words(transcript_result)
-    print(f"   🧩 Grouped transcript into {len(sentences)} sentences "
-          f"from {len(refine_words)} words.")
+    def ask(prompt, parse, goal):
+        def read(text):
+            try:
+                return parse(_decode_first_json(text))
+            except json.JSONDecodeError:
+                raise
+            except (ValueError, TypeError, AttributeError) as e:
+                raise ReplyShapeError(str(e))
+        return _ask_ai_json(ai, client, prompt, read, goal, max_retries, debug_dir)
 
-    speaker_context = _trailer_speaker_context(sentences)
-    if speaker_context:
-        n_speakers = len({s['sp'] for s in sentences if 'sp' in s})
-        print(f"   🗣️  Diarization: {n_speakers} speaker(s) detected — "
-              f"using speaker-aware trailer rules.")
-    else:
-        print("   🗣️  No speaker labels in transcript (local Whisper?) — "
-              "model will infer host/guest from text alone.")
+    return trailer_story.make_trailers(
+        ask, _timed_words(transcript_result), video_duration, target, lo, hi,
+        title=title, notes=notes, language=transcript_result.get('language'), count=count, made=made)
 
-    prompt = TRAILER_PROMPT_TEMPLATE.format(
-        transcript=json.dumps(sentences, separators=(',', ':'), ensure_ascii=False),
-        duration=video_duration,
-        min_moments=min_moments,
-        max_moments=max_moments,
-        target_seconds=target_seconds,
-        speaker_context=speaker_context,
-    )
 
-    # lo/hi guard against DEGENERATE responses, not the exact pace window — the
-    # prompt drives the target. A slightly-short response must not fail a job that
-    # already paid for download + transcription.
-    lo = 3
-    hi = max_moments + 12
+def snap_pieces(pieces, fps):
+    """Put every piece on the video's frame grid, so each cut is exactly
+    `frames` long and picture, sound and captions stay together over 50 cuts."""
+    out = []
+    for p in pieces:
+        first = int(round(p['start'] * fps))
+        frames = max(1, int(round(p['end'] * fps)) - first)
+        out.append({**p, 'start': first / fps, 'end': (first + frames) / fps, 'frames': frames})
+    return out
 
-    trailer = _ask_ai_json(
-        ai, client, prompt,
-        lambda text: _parse_trailer_reply(text, sentences, refine_words, video_duration, lo, hi),
-        "build a trailer", max_retries)
 
-    print("   📜 Trailer script:")
-    print("      " + trailer['script'].replace("\n", "\n      "))
-    durs = [round(float(m['end']) - float(m['start']), 1) for m in trailer['moments_ordered']]
-    print(f"   ⏱️  {len(durs)} moments, ~{round(sum(durs), 1)}s, durations(s)={durs}")
-    return trailer
-
-def _accent_normalize(token):
-    """Case- and punctuation-insensitive normalization for accent matching."""
-    return re.sub(r'[^\w]', '', str(token).lower(), flags=re.UNICODE)
-
-def retime_captions(transcript_result, moments_ordered, offsets_frames, seg_frames, fps):
-    """Map original transcript words into trailer (concat-frame) time.
-
-    Pure, import-safe function. For each moment k in PLAYBACK order, collect the
-    transcript words that OVERLAP [s_k, e_k) (a word straddling the cut start is
-    kept, its timing clamped to the segment). A word overlapping no moment is
-    DROPPED. Coordinates are frames first, then ms.
-
-      trailer_start_frame = O_k + round((t_start - s_k) * fps)
-      trailer_end_frame   = O_k + round((t_end   - s_k) * fps), clamped <= O_k + F_k
-      startMs = trailer_start_frame / fps * 1000
-      endMs   = max(trailer_end_frame / fps * 1000, startMs + 60)
-
-    For each moment's accent_word (case+punctuation-insensitive, FIRST occurrence
-    within that moment) set accentColor=EMOTION_HEX[emotion], unless the emotion
-    is neutral/None or no token matches. All other words get no accentColor.
-
-    Returns a list of CaptionWord dicts {text, startMs, endMs[, accentColor]} in
-    trailer time order (monotonic by construction).
-    """
-    all_words = _timed_words(transcript_result)
-
-    captions = []
-    for k, moment in enumerate(moments_ordered):
-        s_k = float(moment['start'])
-        e_k = float(moment['end'])
-        O_k = offsets_frames[k]
-        F_k = seg_frames[k]
-
-        emotion = moment.get('emotion')
-        accent_color = EMOTION_HEX.get(emotion) if emotion else None
-        accent_target = _accent_normalize(moment.get('accent_word', '')) if accent_color else ''
-        accent_assigned = False
-
-        for word in all_words:
-            t_start = float(word['start'])
-            t_end = float(word['end'])
-            # Overlap membership: keep any word that OVERLAPS [s_k, e_k) — not only
-            # words STARTING inside it — so a word straddling the cut's start isn't
-            # dropped (missing first subtitle). Its timing is clamped to the
-            # segment bounds, so trailer_start_frame stays >= O_k.
-            if not (t_end > s_k and t_start < e_k):
-                continue
-
-            trailer_start_frame = O_k + round((max(t_start, s_k) - s_k) * fps)
-            trailer_end_frame = O_k + round((min(t_end, e_k) - s_k) * fps)
-            # Clamp the tail inside this segment's frames.
-            if trailer_end_frame > O_k + F_k:
-                trailer_end_frame = O_k + F_k
-
-            start_ms = trailer_start_frame / fps * 1000
-            end_ms = max(trailer_end_frame / fps * 1000, start_ms + 60)
-
-            cap = {
-                'text': word['word'],
-                'startMs': start_ms,
-                'endMs': end_ms,
-            }
-
-            # First occurrence of the accent word within this moment.
-            if (accent_color and not accent_assigned and accent_target
-                    and _accent_normalize(word['word']) == accent_target):
-                cap['accentColor'] = accent_color
-                accent_assigned = True
-
-            captions.append(cap)
-
+def trailer_captions(pieces, fps):
+    """The words of each piece in trailer time: CaptionWord dicts."""
+    captions, offset = [], 0
+    for p in pieces:
+        at = offset / fps - p['start']
+        end = (offset + p['frames']) / fps
+        for w in p['words']:
+            start_s = min(max(float(w['start']) + at, offset / fps), end)
+            end_s = min(float(w['end']) + at, end)
+            captions.append({
+                'text': w['word'], 'startMs': start_s * 1000,
+                'endMs': max(end_s * 1000, start_s * 1000 + 60),
+                **{k: w[k] for k in ('accentColor', 'highlight', 'box') if k in w}})
+        offset += p['frames']
     return captions
+
 
 def compute_smart_placements(framing_data):
     """DOAC 'smart placement': per segment, place captions in the WIDEST
@@ -3348,109 +2927,119 @@ def _cut_command(input_video, start, end, out_path, audio_filter=None):
     ]
 
 
-def assemble_trailer(input_video, output_dir, video_title, transcript, duration, fps, aspect_ratio, pace='standard', smart_placement=False):
-    """Build a Diary-of-a-CEO-style cold-open trailer (Option B: concat-then-frame-once).
+def _cut_trailer_piece(input_video, piece, fps, out_path, black=0):
+    """ffmpeg command for one piece: exactly piece['frames'] frames, with sound
+    of exactly that length. PCM sound, because AAC pads every file a little and
+    that adds up over dozens of pieces. `black` adds silent black frames after it."""
+    length = piece['frames'] / fps
+    # 12ms fades keep the hard joints from clicking.
+    sound = (f"apad,atrim=0:{length:.6f},afade=t=in:st=0:d=0.012,"
+             f"afade=t=out:st={max(0.0, length - 0.012):.6f}:d=0.012")
+    picture = f'fps={fps},scale=trunc(iw/2)*2:trunc(ih/2)*2'
+    if black:
+        sound += f",apad,atrim=0:{(piece['frames'] + black) / fps:.6f}"
+        picture += f",trim=end_frame={piece['frames']},tpad=stop={black}:color=black"
+    return [
+        'ffmpeg', '-y', '-ss', f"{max(0.0, piece['start'] - 0.001):.6f}", '-i', input_video,
+        '-map', '0:v:0', '-map', '0:a:0?',
+        '-vf', picture, '-frames:v', str(piece['frames'] + black),
+        *video_codec_args('intermediate', keyframe_interval=15),
+        '-af', sound, '-c:a', 'pcm_s16le', '-ar', '48000', out_path,
+    ]
 
-    File naming uses the existing {video_title}_clip_1 convention so app.py's
-    _attach_editor_urls resolves source_url/framing_url/video_url unchanged.
+
+def assemble_trailers(input_video, output_dir, video_title, transcript, duration, fps, aspect_ratio,
+                      pace='standard', smart_placement=False, title='', notes='', count=1, made=()):
+    """Make Diary-of-a-CEO-style cold-open trailers of one episode, each on its own
+    angle. Trailer N is clip N of the project, so app.py finds its files unchanged.
+
+    The metadata is written again after every trailer: the app shows the finished
+    ones while the rest are being made, and one that fails leaves the others alone.
     """
-    base = video_title
+    metadata_file = os.path.join(output_dir, f"{video_title}_metadata.json")
+    metadata = {
+        'shorts': [{} for _ in range(count)],
+        'transcript': transcript,
+        'cost_analysis': None,
+        # What "Make another trailer" has to repeat.
+        'trailer': {'pace': pace, 'smart_placement': smart_placement, 'title': title, 'notes': notes},
+    }
 
-    # 2. Select + order moments (raises ClipAnalysisError -> caller sys.exit(2))
+    def save():
+        with open(metadata_file + '.tmp', 'w') as f:
+            json.dump(metadata, f, indent=2)
+        os.replace(metadata_file + '.tmp', metadata_file)
+
+    costs, errors, ready = [], [], 0
     report_stage("analyze", "start")
-    trailer = get_trailer_moments(transcript, duration, pace=pace)
-    moments_ordered = trailer['moments_ordered']
-    report_stage("analyze", "done")
-    print(f"🎞️  Trailer: {len(moments_ordered)} ordered moments.")
-
-    # 3. Cut each moment (playback order) as a re-encoded segment. The cuts are
-    #    independent ffmpeg subprocesses, so run them in parallel (~3-5x on the
-    #    cut phase); frame counts are then measured serially in playback order
-    #    because the concat offset math depends on that ordering.
-    def _cut_segment(k, moment):
-        start = float(moment['start'])
-        end = float(moment['end'])
-        seg_path = os.path.join(output_dir, f"trailer_seg_{k}.mp4")
-        # 12ms audio fade in/out on every segment declicks the hard concat joints
-        # (exact-timestamp cuts otherwise pop and sound like clipped words). Kept
-        # tiny + per-segment so frame counts/durations are unchanged — the concat
-        # offset math depends on them. Video stays a hard cut (the DOAC feel).
-        seg_dur = max(end - start, 0.05)
-        fade_out_st = max(0.0, seg_dur - 0.012)
-        afade = f"afade=t=in:st=0:d=0.012,afade=t=out:st={fade_out_st:.3f}:d=0.012"
-        run_logged_command(
-            _cut_command(input_video, start, end, seg_path, audio_filter=afade),
-            f"Cutting trailer segment {k}",
-            seg_path,
-            check=True,
-            failure_stage='extract',
-            failure_code='ffmpeg_cut_error',
-        )
-        return seg_path
-
-    report_stage("extract", "start")
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        # list() preserves playback order regardless of completion order.
-        seg_paths = list(pool.map(lambda km: _cut_segment(*km), enumerate(moments_ordered)))
-
-    seg_frames = []
-    for k, (seg_path, moment) in enumerate(zip(seg_paths, moments_ordered)):
-        start = float(moment['start'])
-        end = float(moment['end'])
-        # Record EXACT frame count via cv2 — do NOT compute (end-start)*fps
-        # because ffmpeg -ss/-to are not frame-exact. If cv2 can't open the seg
-        # (codec/corrupt cut), fall back to the duration*fps estimate so a 0/neg
-        # count can't corrupt the offset math; fail loudly if even that is empty.
-        seg_cap = cv2.VideoCapture(seg_path)
-        f_k = int(seg_cap.get(cv2.CAP_PROP_FRAME_COUNT)) if seg_cap.isOpened() else 0
-        seg_cap.release()
-        if f_k <= 0:
-            f_k = int(round((end - start) * fps))
-            print(f"   ⚠️  Segment {k}: cv2 frame count unavailable; estimated {f_k} from duration.")
-        if f_k <= 0:
-            raise PipelineFailure(
-                'extract',
-                'ffmpeg_cut_error',
-                f"Trailer segment {k} produced no frames ({start:.3f}s-{end:.3f}s).",
-                provider='ffmpeg',
-                model='ffmpeg',
-            )
-        print(f"   📐 Segment {k}: {f_k} frames ({start:.3f}s-{end:.3f}s)")
-        seg_frames.append(f_k)
-
-    # 4. Concat (lossless stream copy; re-encode fallback). The trailer source
-    #    is the editor source AND the bake input — name it with the _clip_1
-    #    convention so app.py resolves its URL.
-    trailer_source = os.path.join(output_dir, f"{base}_clip_1_source.mp4")
-    concat_txt = os.path.join(output_dir, "trailer_concat.txt")
-    write_concat_list(concat_txt, seg_paths)
-    concat_result = run_logged_command(
-        concat_command(concat_txt, trailer_source), "Concatenating trailer segments", trailer_source)
-    if (concat_result.returncode != 0 or not os.path.exists(trailer_source)
-            or os.path.getsize(trailer_source) == 0):
-        print("   ⚠️  Concat -c copy failed; re-encoding with libx264.")
-        run_logged_command(
-            concat_command(concat_txt, trailer_source, reencode=True),
-            "Re-encoding trailer concat",
-            trailer_source,
-            check=True,
-            failure_stage='extract',
-            failure_code='ffmpeg_concat_error',
-        )
+    for number, trailer in get_trailers(transcript, duration, pace=pace, title=title, notes=notes,
+                                        debug_dir=output_dir, count=count, made=made):
+        if not ready and not errors:
+            report_stage("analyze", "done")
+            report_stage("extract", "start")
+        try:
+            if isinstance(trailer, Exception):
+                raise trailer
+            short = build_trailer(input_video, output_dir, f"{video_title}_clip_{number + 1}", trailer, fps,
+                                  aspect_ratio, smart_placement)
+        except Exception as e:
+            if count == 1:
+                raise
+            print(f"⚠️  Trailer {number + 1} could not be made: {e}")
+            errors.append(e)
+            continue
+        # The name tells several trailers apart; a single one goes by its episode.
+        short['video_title_for_youtube_short'] = (count > 1 or made) and trailer['name'] or title or video_title
+        metadata['shorts'][number] = short
+        costs += trailer['costs']
+        metadata['cost_analysis'] = _trailer_cost(costs)
+        save()
+        ready += 1
+        print(f"   ✅ Trailer {ready} of {count} ready.")
+    if not ready:
+        raise errors[0]
     report_stage("extract", "done")
+    # A trailer that was not made keeps its place, like a deleted clip.
+    metadata['shorts'] = [s or {'deleted': True} for s in metadata['shorts']]
+    save()
+    if ready < count:
+        print(f"📦 {ready} of {count} trailers could be made.")
+    return metadata
 
-    # 5. Concat offsets in FRAMES (authoritative coordinate space).
-    offsets_frames = [0] * len(seg_frames)
-    for k in range(1, len(seg_frames)):
-        offsets_frames[k] = offsets_frames[k - 1] + seg_frames[k - 1]
-    total_frames = sum(seg_frames)
-    total_sec = total_frames / fps if fps > 0 else 0.0
-    print(f"   🧮 Offsets(frames)={offsets_frames}, total={total_frames} frames ({total_sec:.2f}s)")
 
-    # 6. Frame the concatenated source ONCE. offset=0 => native concat-frame
-    #    coords; source.file=basename(trailer_source); durationFrames=sum(F_k).
-    final_output = os.path.join(output_dir, f"{base}_clip_1.mp4")
-    framing_path = os.path.join(output_dir, f"{base}_clip_1.framing.json")
+def build_trailer(input_video, output_dir, base, trailer, fps, aspect_ratio, smart_placement):
+    """Join a trailer's pieces, then frame them once. Returns its metadata entry."""
+    pieces = snap_pieces(trailer['pieces'], fps)
+    total_frames = sum(p['frames'] for p in pieces)
+    total_sec = total_frames / fps
+    print(f"🎞️  Trailer: {trailer['moments']} moments in {len(pieces)} pieces, {total_sec:.1f}s.")
+
+    # 1. Cut the pieces (independent, so in parallel) and join them. The result
+    #    is the editor's source AND what gets framed.
+    piece_paths = [os.path.join(output_dir, f"trailer_seg_{k}.mov") for k in range(len(pieces))]
+
+    def cut(k):
+        run_logged_command(
+            _cut_trailer_piece(input_video, pieces[k], fps, piece_paths[k],
+                               black=round(fps * 0.7) if k == len(pieces) - 1 else 0),
+            f"Cutting trailer piece {k + 1}/{len(pieces)}", piece_paths[k],
+            check=True, failure_stage='extract', failure_code='ffmpeg_cut_error')
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(cut, range(len(pieces))))
+
+    trailer_source = os.path.join(output_dir, f"{base}_source.mp4")
+    concat_txt = os.path.join(output_dir, "trailer_concat.txt")
+    write_concat_list(concat_txt, piece_paths)
+    run_logged_command(
+        ['ffmpeg', '-y', '-f', 'concat', '-safe', '0', '-i', concat_txt,
+         '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', trailer_source],
+        "Joining trailer pieces", trailer_source,
+        check=True, failure_stage='extract', failure_code='ffmpeg_concat_error')
+
+    # 2. Frame the joined source once.
+    final_output = os.path.join(output_dir, f"{base}.mp4")
+    framing_path = os.path.join(output_dir, f"{base}.framing.json")
     try:
         process_video_to_vertical(
             trailer_source, final_output,
@@ -3468,28 +3057,22 @@ def assemble_trailer(input_video, output_dir, video_title, transcript, duration,
             model='opencv',
         ) from e
 
-    # 7-8. Read back the framing.json process_video_to_vertical wrote, retime
-    #    captions using the EXACT source fps it recorded (the value the editor's
-    #    remapCaptions uses for ms->frame), then inject the DOAC subtitles. Using
-    #    framing.source.fps — not the original-video fps — keeps caption frame
-    #    math from drifting if the concat re-encode changed the effective fps.
+    # 3. Add the captions to the framing it wrote.
     with open(framing_path) as f:
         framing_data = json.load(f)
-    caption_fps = (framing_data.get('source') or {}).get('fps') or fps
-    captions = retime_captions(transcript, moments_ordered, offsets_frames, seg_frames, caption_fps)
-    print(f"   📝 Retimed {len(captions)} caption words into trailer time (fps={caption_fps}).")
+    captions = trailer_captions(pieces, fps)
     framing_data['subtitles'] = {
         'captions': captions,
         'position': 'bottom',
         'style': DOAC_STYLE,
     }
     # Transitions: HARD cuts between montage moments (the rapid DOAC feel; the
-    # animated captions mask them), and a single fade-to-black at the very end —
-    # the "cut to black" that signals the intro is over (DOAC outro convention).
+    # animated captions mask them). The end is a hard cut too: the last piece
+    # carries its own black, because a fade darkened the last words.
     # No fade-in: open immediately on the most arresting line.
     framing_data['transitions'] = {
         'fadeIn': False,
-        'fadeOut': True,
+        'fadeOut': False,
         'cutCrossfade': False,
     }
     # Smart placement (opt-in): position captions per segment to avoid the
@@ -3502,34 +3085,27 @@ def assemble_trailer(input_video, output_dir, video_title, transcript, duration,
         json.dump(framing_data, f)
     print(f"   🎯 Injected DOAC subtitles + transitions into {framing_path}")
 
-    # 9. Write the single-element metadata file. app.py's run_job turns shorts[0]
-    #    into result.clips[0] via _attach_editor_urls — no result-assembly change.
-    metadata = {
-        'shorts': [{
-            'start': 0,
-            'end': total_sec,
-            'video_title_for_youtube_short': video_title,
-            'viral_hook_text': '',
-            'video_description_for_tiktok': '',
-            'video_description_for_instagram': '',
-        }],
-        'transcript': transcript,
-        'cost_analysis': trailer.get('cost_analysis'),
-    }
-    metadata_file = os.path.join(output_dir, f"{base}_metadata.json")
-    with open(metadata_file, 'w') as f:
-        json.dump(metadata, f, indent=2)
-    print(f"   💾 Saved trailer metadata to {metadata_file}")
-
     # Cleanup intermediate segments + concat list (source/final/framing remain).
-    for seg_path in seg_paths:
+    for seg_path in piece_paths:
         if os.path.exists(seg_path):
             os.remove(seg_path)
     if os.path.exists(concat_txt):
         os.remove(concat_txt)
 
-    print(f"   ✅ Trailer ready: {final_output}")
-    return metadata
+    return {
+        'start': 0,
+        'end': total_sec,
+        'viral_hook_text': '',
+        'video_description_for_tiktok': '',
+        'video_description_for_instagram': '',
+        # The editor's transcript when captions are switched off: 0..end is
+        # trailer time, not a stretch of the episode.
+        'trailer_captions': captions,
+        'trailer_opening': trailer['opening'],
+        # Why the AI chose this, for finding out what went wrong.
+        'trailer_debug': {k: trailer[k] for k in ('script', 'notes', 'problems', 'history')},
+    }
+
 
 RESUME_FILE = "resume.json"
 RESUME_TRANSCRIPT_FILE = "resume_transcript.json"
@@ -3716,6 +3292,9 @@ if __name__ == '__main__':
     parser.add_argument('--translate-notes', type=str, default='', help="Translate mode: extra instructions or a glossary for the translator.")
     parser.add_argument('--translate-clips', action='store_true', help="Normal mode: find moments on the original speech, then show each clip's captions translated into --target-language as subtitles.")
     parser.add_argument('--trailer-pace', choices=sorted(TRAILER_PACE_PRESETS), default='standard', help="Trailer length/cut-density preset (trailer mode): punchy ~35s, standard ~60s, extended ~90s.")
+    parser.add_argument('--trailer-title', type=str, default='', help="Trailer mode: the title the episode goes out under; the trailer is cut to prove it.")
+    parser.add_argument('--trailers', type=int, choices=(1, 2, 3), default=1, help="Trailer mode: how many different trailers to make of the episode.")
+    parser.add_argument('--trailers-made', type=str, default='[]', help="Trailer mode: JSON list describing the trailers that exist already, so that new ones differ.")
     parser.add_argument('--smart-placement', action='store_true', help="Trailer mode: auto-position captions to avoid the speaker's face (DOAC smart placement; effective on wide/square output).")
 
     parser.add_argument('--transcript-file', type=str, default=None, help="More-clips mode: load the transcript from this JSON file instead of transcribing (requires -i). Skips download + transcription; re-runs viral detection on a completed job's saved transcript.")
@@ -3925,12 +3504,16 @@ if __name__ == '__main__':
     # viral-clip detection + per-clip loop entirely (no silent fallback).
     if args.mode == 'trailer':
         try:
-            assemble_trailer(
+            assemble_trailers(
                 input_video, output_dir, video_title,
                 transcript, duration, fps,
                 aspect_ratio=args.aspect_ratio,
                 pace=args.trailer_pace,
                 smart_placement=args.smart_placement,
+                title=args.trailer_title.strip(),
+                notes=args.moment_prompt.strip(),
+                count=args.trailers,
+                made=json.loads(args.trailers_made),
             )
         except PipelineFailure as e:
             report_failure(e.stage, e.code, e.provider, e.model)

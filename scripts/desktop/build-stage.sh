@@ -320,7 +320,7 @@ rm -rf "${BACKEND}"
 mkdir -p "${BACKEND}"
 # Exact set of local modules the app imports (grep-verified in app.py/main.py/etc.).
 for f in app.py main.py failures.py editor.py gemini_models.py llm.py chatgpt_auth.py translate.py reburn.py \
-         transcription.py transcription_worker.py word_align.py ffmpeg_utils.py keep_awake.py requirements-runtime.txt; do
+         transcription.py transcription_worker.py word_align.py trailer_story.py ffmpeg_utils.py keep_awake.py requirements-runtime.txt; do
   cp "${REPO_ROOT}/${f}" "${BACKEND}/${f}"
 done
 # app.py mounts <module dir>/dashboard/dist as the SPA root.

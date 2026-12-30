@@ -24,7 +24,7 @@ Turn on captions and pick a style: big bold words, a word-by-word bounce, a type
 
 ## Make a trailer for the whole episode
 
-Give it a full episode and it writes one gripping trailer from the best moments, in the style of *The Diary of a CEO*: a strong opening line, the story, and a cliffhanger at the end. Then it opens in the editor so you can fine-tune it.
+Give it a full episode and it writes up to three gripping trailers from the best moments, in the style of *The Diary of a CEO*: a strong opening line, the story, and a cliffhanger at the end. Watch them, pick your favourite and fine-tune it in the editor.
 
 <p align="center"><img src="docs/images/trailer.jpg" width="650" alt="The Podcast Trailer screen with a box to paste a YouTube link or upload an episode"></p>
 
