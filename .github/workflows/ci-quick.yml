@@ -1,4 +1,4 @@
-# Temporary: 10WH number format of the default speech model on Apple chips. Never merge.
+# Temporary: 10WH faster editing copies on Windows. Never merge.
 name: CI quick
 on:
   push:
@@ -6,27 +6,24 @@ on:
 permissions:
   contents: read
 jobs:
-  mlx:
-    strategy:
-      fail-fast: false
-      matrix: { os: [macos-14, macos-15, macos-26] }
-    runs-on: ${{ matrix.os }}
+  cut:
+    runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with: { path: ci }
       - uses: actions/checkout@v4
         with: { ref: main, path: before }
+      - uses: actions/checkout@v4
+        with: { ref: claude/project-thread-ev3w7q-cut, path: after }
       - uses: actions/setup-python@v5
         with: { python-version: '3.11' }
-      - run: pip -q install "mlx-audio>=0.6.10" numpy huggingface_hub imageio-ffmpeg httpx
-      - shell: bash {0}
+      - run: pip -q install -r after/requirements-runtime.txt pytest
+      - shell: bash
+        env: { PYTHONUTF8: '1' }
         run: |
-          sysctl -n machdep.cpu.brand_string hw.ncpu; sw_vers -productVersion
-          mkdir -p bin; cp "$(python -c "import imageio_ffmpeg as i; print(i.get_ffmpeg_exe())")" bin/ffmpeg; export PATH="$PWD/bin:$PATH"
-          curl -sL -o c.mp3 https://archive.org/download/adventures_sherlock_holmes_rg_librivox/adventuresholmes_02_doyle_64kb.mp3
-          curl -sL -o book.txt https://www.gutenberg.org/files/1661/1661-0.txt
-          ffmpeg -y -v error -i c.mp3 -t 300 -ac 1 -ar 16000 c.wav
-          cd before
-          for f in asis float16 float32 asis float16; do python ../ci/ci-proof/mlx.py $f ../c.wav ../$f.json > /tmp/o 2>&1; echo "RESULT exit $?"; grep -E "RESULT|Error" /tmp/o; done
-          cd ..; python ci/ci-proof/book.py book.txt asis.json float16.json float32.json; python ci/ci-proof/cmp.py asis.json float16.json
+          ffmpeg -version | head -1 || choco install -y ffmpeg --no-progress | tail -1
+          curl -sfL -o v.mp4 https://download.blender.org/durian/trailer/sintel_trailer-1080p.mp4
+          ls -l v.mp4; mkdir out
+          for i in 1 2 3; do for v in before after; do (cd $v && python ../ci/ci-proof/cut.py ../v.mp4 ../out 2>&1 | grep -E "RESULT|Error"); done; done
+          cd after && python -m pytest -q test_trailer_refine.py test_trim_transcript.py 2>&1 | tail -5
