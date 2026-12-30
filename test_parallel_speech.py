@@ -56,14 +56,14 @@ def recording(seconds):
 
 @pytest.fixture
 def run(monkeypatch):
-    def start(model, seconds, workers=4, video_seconds=None, **kw):
+    def start(model, seconds, workers=4, video_seconds=None, name="base", **kw):
         monkeypatch.setitem(sys.modules, "faster_whisper",
                             types.SimpleNamespace(decode_audio=lambda path: recording(seconds)))
         monkeypatch.setattr(t, "media_duration", lambda path: video_seconds or seconds)
         monkeypatch.setattr(t, "_faster_whisper_device", lambda: ("cpu", "int8"))
         monkeypatch.setattr(t, "_load_faster_whisper", lambda *a: model)
         monkeypatch.setenv("OPENSHORTS_SPEECH_WORKERS", str(workers))
-        return t._transcribe_faster_whisper("x.mp4", "base", **kw)
+        return t._transcribe_faster_whisper("x.mp4", name, **kw)
     return start
 
 
@@ -84,6 +84,30 @@ def test_every_word_once_in_order_at_its_own_time(run, seconds, workers, parts):
 def test_short_recordings_and_one_core_work_as_before(run, seconds, workers, video_seconds):
     result = run(Model(), seconds, workers, video_seconds)
     assert result["text"] == "whole" and result["language"] == "en"
+
+
+def test_large_models_work_as_before(run):
+    assert run(Model(), 2000, name="large-v3-turbo")["text"] == "whole"
+
+
+def test_a_sentence_made_up_where_a_part_stops_is_dropped(run, monkeypatch):
+    """Large models do this: the sentence is timed in the sound's last moment."""
+    model, hear = Model(), Model.transcribe
+
+    def transcribe(self, audio, **options):
+        segments, info = hear(self, audio, **options)
+
+        def with_extra():
+            yield from segments
+            if len(audio) < 560 * RATE:  # not the end of the recording itself
+                end = len(audio) / RATE
+                word = types.SimpleNamespace(word=" 999999", start=end - 0.3, end=end, probability=0.1)
+                yield types.SimpleNamespace(start=end - 0.3, end=end, text=" 999999", words=[word])
+        return with_extra(), info
+
+    monkeypatch.setattr(Model, "transcribe", transcribe)
+    result = run(model, 2000)
+    assert result["text"].split()[:1500] == [str(n) for n in range(1500)]
 
 
 def test_a_failing_part_fails_the_job_and_stops_the_others(run):

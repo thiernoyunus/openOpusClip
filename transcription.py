@@ -269,8 +269,12 @@ def _segment_dict(segment):
     }
 
 
+# The larger models already keep 4 cores busy on one stream: no gain measured there.
+PARALLEL_MODELS = {"tiny", "base", "small"}
 LEAD_SECONDS = 60       # speech a part hears again before its start, for context
-TAIL_SECONDS = 3        # and after its end, so its last word isn't cut short
+# And after its end: where the sound stops, Whisper may make up a sentence and time
+# it in the last moment (Large v3 Turbo did, at 2 of 3 joints). There it is dropped.
+TAIL_SECONDS = 15
 PART_SECONDS = 600      # long enough that hearing the lead again costs little
 MIN_PART_SECONDS = 180
 
@@ -294,7 +298,8 @@ def _split_at_quiet(audio, parts, rate=16000):
         lo = max(0, len(audio) * k // parts - 12 * rate)
         window = audio[lo:lo + 24 * rate]
         power = np.square(window[:len(window) // hop * hop].reshape(-1, hop)).mean(axis=1)
-        quiet = np.convolve(power, np.ones(6), "valid").argmin()
+        # The last quietest spot: the next part's speech should follow soon.
+        quiet = len(power) - 6 - np.convolve(power, np.ones(6), "valid")[::-1].argmin()
         cuts.append(lo + int(quiet + 3) * hop)
     return cuts + [len(audio)]
 
@@ -356,7 +361,7 @@ def _transcribe_faster_whisper(video_path, model_size, on_segment=None):
     if _vad_enabled():
         options["vad_filter"] = True
     workers = 1
-    if device == "cpu" and (media_duration(video_path) or 0) >= 2 * MIN_PART_SECONDS:
+    if device == "cpu" and model_size in PARALLEL_MODELS and (media_duration(video_path) or 0) >= 2 * MIN_PART_SECONDS:
         workers = _speech_workers()
     model = _load_faster_whisper(model_size, device, compute_type, workers)
     if workers > 1:
