@@ -53,15 +53,16 @@ def video_codec_args(quality='intermediate', keyframe_interval=None):
         if keyframe_interval:
             args += ['-g', str(keyframe_interval)]
         return args
-    # ponytail: CPU fallback. At veryfast/crf17 a final looks the same as the old
-    # medium/crf18 (within 0.5 dB, ~10-18% bigger) for under half the CPU.
-    # Every clip gets an intermediate, so these skip more: half the CPU of
-    # veryfast/crf16 for the same quality (within 0.2 dB, 15-40% bigger).
+    # ponytail: CPU fallback. veryfast for both: at crf17 a final looks the same
+    # as the old medium/crf18 (within 0.5 dB, ~10-18% bigger) for under half the CPU.
+    # Every clip gets an intermediate, so those skip some searches: a third less CPU
+    # than plain veryfast at the same size (within 0.7 dB, at about 50 dB). Extend
+    # joins new cuts to older ones by copying, so the stream header must not change.
     if quality == 'final':
         args = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '17', '-pix_fmt', 'yuv420p']
     else:
-        args = ['-c:v', 'libx264', '-preset', 'superfast', '-crf', '17', '-pix_fmt', 'yuv420p',
-                '-x264-params', 'aq-mode=0:subme=0:partitions=none:b-adapt=0']
+        args = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16', '-pix_fmt', 'yuv420p',
+                '-x264-params', 'aq-strength=0.7:subme=1:partitions=none:b-adapt=0']
     if keyframe_interval:
         args += ['-g', str(keyframe_interval), '-keyint_min', str(keyframe_interval), '-sc_threshold', '0']
     return args
@@ -78,27 +79,10 @@ def write_concat_list(list_path, paths):
 
 def concat_command(list_path, out_path, reencode=False):
     """ffmpeg command that joins the listed videos, copying the streams unless
-    reencode is set (for parts whose streams don't match). Neither way may add
-    a frame: saved framing counts them, and by default ffmpeg fills the few
-    milliseconds before the first one."""
-    codecs = ([*video_codec_args('intermediate', keyframe_interval=15), '-fps_mode', 'passthrough', '-c:a', 'aac']
+    reencode is set (the fallback for parts whose streams don't match)."""
+    codecs = ([*video_codec_args('intermediate', keyframe_interval=15), '-c:a', 'aac']
               if reencode else ['-c', 'copy'])
     return ['ffmpeg', '-y', '-f', 'concat', '-safe', '0', '-i', list_path, *codecs, out_path]
-
-
-def same_h264_settings(a, b):
-    """Can these videos be joined without re-encoding? Clips cut by an older
-    version were encoded differently, and not every player copes with a change
-    halfway. VideoToolbox (macOS) was never changed."""
-    if 'libx264' not in video_codec_args():
-        return True
-
-    def settings(path):
-        return subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_data_hash", "md5",
-             "-show_entries", "stream=extradata_hash", "-of", "csv=p=0", path],
-            capture_output=True, text=True).stdout.strip()
-    return settings(a) == settings(b)
 
 
 def ffprobe_json(path):

@@ -2254,8 +2254,6 @@ def _probe_media(path: str) -> dict:
         "width": int(v.get("width") or 0),
         "height": int(v.get("height") or 0),
         "fps": fps,
-        # 0 = not recorded. An added part must say the same, or it can't be joined by copying.
-        "pixel_shape": (v.get("sample_aspect_ratio") or "0").replace(":", "/").replace("N/A", "0"),
         "audio_rate": int(a.get("sample_rate") or 48000) if a else 48000,
         "audio_channels": int(a.get("channels") or 2) if a else 2,
         "duration": duration,
@@ -2532,7 +2530,7 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
 
     tmp_paths = []
     try:
-        from ffmpeg_utils import concat_command, same_h264_settings, video_codec_args, write_concat_list  # matches how _source.mp4 was encoded
+        from ffmpeg_utils import concat_command, video_codec_args, write_concat_list  # matches how _source.mp4 was encoded
 
         output_dir = os.path.join(OUTPUT_DIR, job_id)
         original_path = os.path.join(output_dir, "original.mp4")
@@ -2583,7 +2581,7 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
         tmp_paths.append(seg_path)
         vf = (
             f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar={src.get('pixel_shape', 0)},fps={fps}"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps}"
         )
         seg_cmd = [
             "ffmpeg", "-y",
@@ -2609,7 +2607,7 @@ def _run_extend_task(task_id: str, job_id: str, clip_index: int, start_sec: floa
             cmd = concat_command(list_path, combined_path, reencode)
             return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
-        cat = _concat(reencode=not same_h264_settings(source_path, seg_path))
+        cat = _concat(reencode=False)
         if cat.returncode != 0 or not os.path.exists(combined_path) or os.path.getsize(combined_path) == 0:
             cat = _concat(reencode=True)
             if cat.returncode != 0 or not os.path.exists(combined_path) or os.path.getsize(combined_path) == 0:
