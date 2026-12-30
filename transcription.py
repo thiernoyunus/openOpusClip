@@ -697,9 +697,12 @@ def _free_memory():
 
 
 def _float32_memory(repo):
-    """Bytes a Cohere model takes as float32: twice its file, plus the work."""
+    """Bytes that must be free to run a Cohere model as float32: twice its file,
+    plus the work. That peaks at 2.5 GB for a second per window; Windows moves
+    idle programs to disk for it, elsewhere it has to fit."""
     from transformers.utils import cached_file
-    return 2 * os.path.getsize(cached_file(repo, "model.safetensors")) + 3 * 1024 ** 3
+    work = 1 if platform.system() == "Windows" else 3
+    return 2 * os.path.getsize(cached_file(repo, "model.safetensors")) + work * 1024 ** 3
 
 
 @lru_cache(maxsize=1)

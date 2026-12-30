@@ -11,7 +11,7 @@ GB = 1024 ** 3
 
 @pytest.mark.parametrize("faster, free, cuda, expected", [
     (True, 8 * GB, False, "float32"),
-    (True, 4 * GB, False, "auto"),   # would swap: slower than leaving it
+    (True, 2 * GB, False, "auto"),   # no room
     (False, 8 * GB, False, "auto"),  # a recent processor
     (True, 8 * GB, True, "auto"),    # an NVIDIA card
 ])
