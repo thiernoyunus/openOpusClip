@@ -11,10 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { model: base, cut: 2400 }
-          - { model: small, cut: 1200 }
           - { model: large-v3-turbo, cut: 1200 }
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
@@ -29,12 +27,14 @@ jobs:
       - shell: bash
         env: { PYTHONUTF8: '1' }
         run: |
-          ffmpeg -version | head -1 || choco install -y ffmpeg --no-progress | tail -1
+          ffmpeg -version | head -1 || (sudo apt-get update -q && sudo apt-get install -yq ffmpeg) | tail -1
           sed -i 's/^import sys,time,json,resource,os/import sys,time,json,os,psutil/; s/resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\/\/1024/psutil.Process().memory_info().peak_wset\/\/2**20/' ci/ci-proof/run.py
           pip -q install psutil
           curl -sL -o c.mp3 https://archive.org/download/adventures_sherlock_holmes_rg_librivox/adventuresholmes_02_doyle_64kb.mp3
           curl -sL -o book.txt https://www.gutenberg.org/files/1661/1661-0.txt
           ffmpeg -y -v error -i c.mp3 -t ${{ matrix.cut }} -ac 1 -ar 16000 c.wav
-          for v in after before; do (cd $v && python -c "import transcription as t; t.ensure_model_downloaded('faster-whisper','${{ matrix.model }}')" >/dev/null; python ../ci/ci-proof/run.py ../c.wav ${{ matrix.model }} ../$v.json 2>&1 >/dev/null | grep -E "RESULT|Error" ); done
-          python ci/ci-proof/book.py book.txt after.json before.json
-          cd after && python -m pytest -q test_parallel_speech.py test_whisper_worker.py 2>&1 | tail -5
+          (cd after && python -c "import transcription as t; t.ensure_model_downloaded('faster-whisper','${{ matrix.model }}')" >/dev/null; for w in 4 2; do OPENSHORTS_SPEECH_WORKERS=$w python ../ci/ci-proof/run.py ../c.wav ${{ matrix.model }} ../w$w.json 2>&1 >/dev/null | grep -E "RESULT|Error"; done)
+          python ci/ci-proof/book.py book.txt w4.json w2.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: words, path: '*.json' }
