@@ -11,6 +11,7 @@ import platform
 import socket as _socket
 import subprocess
 import sys
+import time
 import uuid
 import zlib
 from functools import lru_cache
@@ -658,6 +659,49 @@ def _load_cohere_mlx(repo):
     return load(repo)
 
 
+def _float32_is_faster():
+    """The Cohere weights are bfloat16. Only recent processors compute with that
+    directly; the others are 4 to 8 times faster with float32. Timed rather
+    than looked up, because it differs by processor and by PyTorch build."""
+    import torch
+
+    def seconds(dtype):
+        a = torch.ones(320, 320, dtype=dtype)
+        took = []
+        for _ in range(4):
+            start = time.perf_counter()
+            a @ a
+            took.append(time.perf_counter() - start)
+        return min(took)
+    return seconds(torch.float32) < seconds(torch.bfloat16)
+
+
+def _free_memory():
+    """Bytes of memory that programs can still get without swapping."""
+    if platform.system() == "Windows":
+        import ctypes
+
+        class Status(ctypes.Structure):  # MEMORYSTATUSEX
+            _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+                (name, ctypes.c_ulonglong) for name in
+                ("total", "free", "page_total", "page_free", "virtual_total", "virtual_free", "extended")]
+        status = Status()
+        status.length = ctypes.sizeof(status)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
+        return status.free
+    try:
+        with open("/proc/meminfo", encoding="ascii") as f:
+            return next(int(line.split()[1]) * 1024 for line in f if line.startswith("MemAvailable"))
+    except (OSError, StopIteration):
+        return 0  # unknown: use the weights as they are
+
+
+def _float32_memory(repo):
+    """Bytes a Cohere model takes as float32: twice its file, plus the work."""
+    from transformers.utils import cached_file
+    return 2 * os.path.getsize(cached_file(repo, "model.safetensors")) + 3 * 1024 ** 3
+
+
 @lru_cache(maxsize=1)
 def _load_cohere_torch(repo):
     import torch
@@ -665,7 +709,9 @@ def _load_cohere_torch(repo):
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     processor = AutoProcessor.from_pretrained(repo)
-    model = AutoModelForSpeechSeq2Seq.from_pretrained(repo).to(device)
+    use_float32 = device == "cpu" and _float32_is_faster() and _free_memory() > _float32_memory(repo)
+    model = AutoModelForSpeechSeq2Seq.from_pretrained(
+        repo, dtype=torch.float32 if use_float32 else "auto").to(device)
     model.eval()
     return processor, model
 
@@ -1362,7 +1408,7 @@ def _transcribe_cohere(video_path, backend="cohere"):
     if words is None:
         print(f"🎙️  Transcribing with Cohere '{repo}' (PyTorch)...")
         try:
-            words = _cohere_words_torch(repo, audio, on_progress=progress)
+            words = _cohere_words_torch(_verified_folder(backend) or repo, audio, on_progress=progress)
         except ImportError as exc:
             raise RuntimeError(
                 "Cohere Transcribe 2 needs transformers>=5.27 and torchaudio. "
