@@ -1,4 +1,4 @@
-# Temporary: 10WH default speech model with little memory and a long recording, on Windows. Never merge.
+# Temporary: 10WH speech in parts on an Intel Mac. Never merge.
 name: CI quick
 on:
   push:
@@ -6,30 +6,33 @@ on:
 permissions:
   contents: read
 jobs:
-  memory:
+  speech:
     strategy:
       fail-fast: false
-      matrix: { os: [windows-latest, windows-2022] }
-    runs-on: ${{ matrix.os }}
+      matrix:
+        include:
+          - { model: base, cut: 2400 }
+          - { model: small, cut: 1200 }
+    runs-on: macos-15-intel
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
         with: { path: ci }
       - uses: actions/checkout@v4
-        with: { ref: claude/project-thread-ev3w7q-nano, path: after }
+        with: { ref: main, path: before }
+      - uses: actions/checkout@v4
+        with: { ref: claude/project-thread-ev3w7q-speech, path: after }
       - uses: actions/setup-python@v5
         with: { python-version: '3.11' }
-      - run: pip -q install -r after/requirements-runtime.txt psutil pytest
+      - run: pip -q install -r after/requirements-runtime.txt pytest
       - shell: bash
-        env: { PYTHONUTF8: '1' }
         run: |
-          powershell -c "(Get-CimInstance Win32_Processor).Name"
-          ffmpeg -version | head -1 || choco install -y ffmpeg --no-progress | tail -1
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          pip -q install imageio-ffmpeg; mkdir -p bin; cp "$(python -c "import imageio_ffmpeg as i; print(i.get_ffmpeg_exe())")" bin/ffmpeg; export PATH="$PWD/bin:$PATH"; ffmpeg -version | head -1
+          export WHISPER_BACKEND=faster-whisper
           curl -sL -o c.mp3 https://archive.org/download/adventures_sherlock_holmes_rg_librivox/adventuresholmes_02_doyle_64kb.mp3
-          ffmpeg -y -v error -i c.mp3 -t 600 -ac 1 -ar 16000 long.wav; ffmpeg -y -v error -i c.mp3 -t 60 -ac 1 -ar 16000 c.wav
-          cd after
-          python -c "import transcription as t; t.ensure_model_downloaded('cohere-nano','base')" >/dev/null 2>&1
-          python ../ci/ci-proof/whole.py ../long.wav cohere-nano ../a.json 2>&1 | grep -E "RESULT|Error"
-          python ../ci/ci-proof/full.py 3.2 ../long.wav cohere-nano ../b.json 2>&1 | grep -E "RESULT|Error"
-          python ../ci/ci-proof/full.py 2 ../c.wav cohere-nano ../c.json 2>&1 | grep -E "RESULT|Error"
-          python -m pytest -q test_cohere_speed.py 2>&1 | tail -3
+          curl -sL -o book.txt https://www.gutenberg.org/files/1661/1661-0.txt
+          ffmpeg -y -v error -i c.mp3 -t ${{ matrix.cut }} -ac 1 -ar 16000 c.wav
+          for v in after before; do (cd $v && python -c "import transcription as t; t.ensure_model_downloaded('faster-whisper','${{ matrix.model }}')" >/dev/null; python ../ci/ci-proof/run.py ../c.wav ${{ matrix.model }} ../$v.json 2>&1 >/dev/null | grep -E "RESULT|Error" ); done
+          python ci/ci-proof/book.py book.txt after.json before.json
+          cd after && python -m pytest -q test_parallel_speech.py test_whisper_worker.py test_transcription.py 2>&1 | tail -5
