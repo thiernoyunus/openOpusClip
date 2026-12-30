@@ -42,6 +42,7 @@ test("only exports the fast path can reproduce are let through", () => {
     props({ framing: null, height: 1081 }),
     props({ height: 1081 }),
     props({ subtitles: { style: { template: "blend-difference" } } }),
+    props({ subtitles: { style: { template: "script-blend" } } }),
     props({}, { broll: [{}] }),
     props({}, { overlays: [{ kind: "video", url: "/a/b.mp4" }] }),
     props({}, { overlays: [{ kind: "image", url: "/a/b.gif" }] }),

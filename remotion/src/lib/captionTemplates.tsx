@@ -2,6 +2,8 @@ import React from "react";
 import { interpolate, spring, random, Easing } from "remotion";
 import type { SubtitleStyle, SubtitleAnimation, CaptionWord } from "./types";
 import type { GroupingOptions } from "./captions";
+import { CAPTION_STOPWORDS } from "./captions";
+import { LIBRARY_TEMPLATES } from "./captionLibrary";
 import { isRTL } from "./rtl";
 
 /**
@@ -32,6 +34,34 @@ export interface WordRenderArgs {
   role?: string; // per-word layout role from template.assignRoles (e.g. DOAC lead/big/tail)
   box?: boolean; // DOAC: white on a red box
   blockDurationFrames?: number; // how long the block is on screen (for exit animations)
+}
+
+/** One word of a caption, for styles that draw the whole caption themselves. */
+export interface BlockWord {
+  text: string;
+  start: number; // block-relative frames
+  end: number;
+  active: boolean;
+  past: boolean;
+  highlight: boolean;
+  /** Opacity from a "Typewriter" caption animation; undefined = none chosen. */
+  gate?: number;
+}
+
+export interface BlockRenderArgs {
+  words: BlockWord[];
+  frame: number; // block-relative
+  fps: number;
+  style: SubtitleStyle;
+  fontStack: string;
+  rtl: boolean;
+  durationFrames: number;
+  /** Which caption of the clip this is, counted from 0. */
+  index?: number;
+  /** The caption just before this one, when it was still up a moment ago. */
+  previous?: string;
+  /** A small picker tile rather than the video. */
+  compact?: boolean;
 }
 
 /** A per-template tunable surfaced as a slider in the customize panel. */
@@ -115,6 +145,12 @@ export interface CaptionTemplate {
   /** Side-placed blocks (smart placement) align toward the frame edge instead of centering. */
   sideAligns?: boolean;
   renderWord: (args: WordRenderArgs) => React.ReactNode;
+  /**
+   * Draws the whole caption instead of one word at a time, for looks where the
+   * words share a layout (rows of different sizes, a box that grows). renderWord
+   * and everything built around it (spacing, push, word animation) is then unused.
+   */
+  renderBlock?: (args: BlockRenderArgs) => React.ReactNode;
 }
 
 // --- shared helpers ---------------------------------------------------------
@@ -938,9 +974,6 @@ const PodcastWord: React.FC<WordRenderArgs> = ({ word, isEmphasis, frame, fps, w
 // Every word resolves in on its own timestamp (fade + rise + de-blur, 0.28s,
 // power3.out) and the whole block blurs out over its last 0.14s. No box, no
 // darkening of the footage: a soft shadow hugs the letters only.
-const DOAC_STOPWORDS = new Set(
-  "the a an and or but so to of in on at for with from by as is are was were be been being it its this that these those there their they them i you he she we me my your our his her not no do does did have has had just really very about into than then what when where which who how why can could would should will because actually providing through however whether another already basically literally something someone everyone everything anything between before".split(" ")
-);
 const DOAC_SHADOW = "0 0 3px rgba(0,0,0,.5), 0 2px 10px rgba(0,0,0,.75), 0 0 34px rgba(0,0,0,.55)";
 
 function doacRoles(words: Pick<CaptionWord, "text" | "highlight" | "accentColor">[]): string[] {
@@ -953,7 +986,7 @@ function doacRoles(words: Pick<CaptionWord, "text" | "highlight" | "accentColor"
     let score = 0;
     words.forEach((w, i) => {
       const c = core(w.text);
-      const sc = /\d/.test(c) ? 100 : c.length >= 6 && !DOAC_STOPWORDS.has(c.toLowerCase()) ? c.length : 0;
+      const sc = /\d/.test(c) ? 100 : c.length >= 6 && !CAPTION_STOPWORDS.has(c.toLowerCase()) ? c.length : 0;
       if (sc > score) { score = sc; best = i; }
     });
     if (best >= 0) big = [best];
@@ -1723,6 +1756,7 @@ export const CAPTION_TEMPLATES: CaptionTemplate[] = [
     category: "effects",
     uppercase: true,
   },
+  ...LIBRARY_TEMPLATES.map((t) => effect({ ...t, renderWord: () => null })),
 ];
 
 const ANIMATION_TO_TEMPLATE: Record<SubtitleAnimation, string> = {

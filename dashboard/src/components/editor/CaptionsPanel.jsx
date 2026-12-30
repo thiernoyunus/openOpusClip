@@ -400,7 +400,13 @@ function CaptionsPanel({ framing, captions, dispatch, captionScope = 'all', setC
         </div>
     );
 
-    const applyTemplate = (tpl) => setStyle(tpl.defaultStyle);
+    // What the old style brought along and the new one doesn't set (one word at a
+    // time, wide letters) goes with it, unless the user has changed it since.
+    const applyTemplate = (tpl) => {
+        const old = subs ? getCaptionTemplate(resolveTemplateId(subs.style)).defaultStyle : {};
+        const leftover = Object.keys(old).filter((k) => !(k in tpl.defaultStyle) && subs.style[k] === old[k]);
+        setStyle({ ...Object.fromEntries(leftover.map((k) => [k, undefined])), ...tpl.defaultStyle });
+    };
 
     // AI pass: ask the backend for contextual emojis + keyword highlights and
     // merge them into the active subtitle captions. If captions aren't

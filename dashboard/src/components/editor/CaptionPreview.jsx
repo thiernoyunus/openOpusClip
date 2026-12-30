@@ -186,11 +186,28 @@ export default function CaptionPreview({ templateId, animate = false }) {
                     justifyContent: 'center',
                     // Cap the line width so long captions wrap to 2–3 lines
                     // instead of one very wide line (which would scale tiny).
-                    maxWidth: `${Math.round(style.fontSize * 5.5)}px`,
+                    maxWidth: template.renderBlock ? undefined : `${Math.round(style.fontSize * 5.5)}px`,
                     ...containerStyle,
                 }}
             >
-                {SAMPLE_WORDS.map((word, i) => {
+                {template.renderBlock?.({
+                    words: SAMPLE_WORDS.map((text, i) => ({
+                        text,
+                        start: animate ? wordStart(i) : 0,
+                        end: animate ? wordStart(i + 1) : 12,
+                        active: i === activeIndex,
+                        past: i < activeIndex,
+                        highlight: false,
+                    })),
+                    frame: animate ? frame : FROZEN_FRAME,
+                    fps: FPS,
+                    style,
+                    fontStack,
+                    rtl: false,
+                    durationFrames: LOOP_SECONDS * FPS,
+                    compact: true,
+                })}
+                {!template.renderBlock && SAMPLE_WORDS.map((word, i) => {
                     // Same spacing as the export: room for thick outlines at
                     // rest, and neighbours nudged aside while a word is big.
                     const after = spacing.after[i];
