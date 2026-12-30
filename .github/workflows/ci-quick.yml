@@ -1,4 +1,4 @@
-# Temporary: 10WH Cohere models at the edge of the memory limit with a long recording, on Windows. Never merge.
+# Temporary: 10WH Whisper on an Intel Mac, crash fix and speech in parts. Never merge.
 name: CI quick
 on:
   push:
@@ -6,27 +6,29 @@ on:
 permissions:
   contents: read
 jobs:
-  memory:
-    strategy:
-      fail-fast: false
-      matrix: { include: [ { m: cohere-nano, cut: 2350, free: 4 }, { m: cohere-nano, cut: 900, free: 3 }, { m: cohere, cut: 600, free: 10.3 } ] }
-    runs-on: windows-latest
-    timeout-minutes: 40
+  intelmac:
+    runs-on: macos-15-intel
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
         with: { path: ci }
       - uses: actions/checkout@v4
-        with: { ref: claude/project-thread-ev3w7q-nano, path: after }
+        with: { ref: claude/project-thread-ev3w7q-intelmac, path: before }
+      - uses: actions/checkout@v4
+        with: { ref: claude/project-thread-ev3w7q-speech, path: after }
       - uses: actions/setup-python@v5
         with: { python-version: '3.11' }
-      - run: pip -q install -r after/requirements-runtime.txt psutil
-      - shell: bash
-        env: { PYTHONUTF8: '1', FORCE: '1', ONEDNN_MAX_CPU_ISA: AVX2, ATEN_CPU_CAPABILITY: avx2, MKL_ENABLE_INSTRUCTIONS: AVX2 }
+      - run: pip -q install -r before/requirements-runtime.txt static-ffmpeg pytest
+      - shell: bash {0}
         run: |
-          powershell -c "(Get-CimInstance Win32_Processor).Name; Get-CimInstance Win32_PageFileUsage | Format-List"
-          ffmpeg -version | head -1 || choco install -y ffmpeg --no-progress | tail -1
+          export PATH="$(python -c "import static_ffmpeg.run as r,os; print(os.path.dirname(r.get_or_fetch_platform_executables_else_raise()[0]))"):$PATH"; ffprobe -version | head -1
           curl -sL -o c.mp3 https://archive.org/download/adventures_sherlock_holmes_rg_librivox/adventuresholmes_02_doyle_64kb.mp3
-          ffmpeg -y -v error -i c.mp3 -t ${{ matrix.cut }} -ac 1 -ar 16000 long.wav
-          cd after
-          python -c "import transcription as t; t.ensure_model_downloaded('${{ matrix.m }}','base'); print('RESULT needs %.1f GB' % (t._float32_memory(t._verified_folder('${{ matrix.m }}'))/2**30))" | grep RESULT
-          python ../ci/ci-proof/full.py ${{ matrix.free }} ../long.wav ${{ matrix.m }} ../b.json 2>&1 | grep --line-buffered -E "RESULT|Error"
+          curl -sL -o book.txt https://www.gutenberg.org/files/1661/1661-0.txt
+          ffmpeg -y -v error -i c.mp3 -t 1200 -ac 1 -ar 16000 c.wav; ffmpeg -y -v error -i c.mp3 -t 30 -ac 1 -ar 16000 s.wav
+          cd before; python -c "import transcription as t; t.ensure_model_downloaded('faster-whisper','base'); t.ensure_model_downloaded('faster-whisper','small')" >/dev/null 2>&1; cd ..
+          go() { (cd $1 && python -X faulthandler ../ci/ci-proof/run.py ../$2 $3 ../$4.json > /tmp/o 2>&1; echo "RESULT exit $? $1 $5"; grep -E "RESULT|OMP: Error|Fatal|File .*line" /tmp/o | head -12 ); }
+          go before s.wav base x "with the fix, nothing set"
+          export WHISPER_DEVICE=cpu
+          for m in base small; do for v in after before; do go $v c.wav $m $v.$m "$m"; done; done
+          python ci/ci-proof/book.py book.txt after.base.json before.base.json after.small.json before.small.json
+          cd before && python -m pytest -q test_transcription.py test_whisper_worker.py 2>&1 | tail -3
