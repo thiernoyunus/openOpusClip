@@ -9,8 +9,7 @@ jobs:
   nano:
     strategy:
       fail-fast: false
-      matrix:
-        os: [windows-latest, windows-2022, windows-2025]
+      matrix: { os: [windows-latest, windows-2022, windows-2025], n: [1, 2] }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 50
     steps:
@@ -18,16 +17,20 @@ jobs:
         with: { path: ci }
       - uses: actions/checkout@v4
         with: { ref: main, path: before }
+      - uses: actions/checkout@v4
+        with: { ref: claude/project-thread-ev3w7q-nano, path: after }
       - uses: actions/setup-python@v5
         with: { python-version: '3.11' }
-      - run: pip -q install -r before/requirements-runtime.txt psutil
+      - run: pip -q install -r before/requirements-runtime.txt psutil pytest
       - shell: bash
         env: { PYTHONUTF8: '1' }
         run: |
           powershell -c "(Get-CimInstance Win32_Processor).Name; (Get-CimInstance Win32_Processor).NumberOfLogicalProcessors"
           ffmpeg -version | head -1 || choco install -y ffmpeg --no-progress | tail -1
           curl -sL -o c.mp3 https://archive.org/download/adventures_sherlock_holmes_rg_librivox/adventuresholmes_02_doyle_64kb.mp3
-          ffmpeg -y -v error -ss 60 -i c.mp3 -t 120 -ac 1 -ar 16000 c.wav
-          cd before
-          python -c "import transcription as t; t.ensure_model_downloaded('cohere-nano','base')" | tail -1
-          for d in asis float32 asis float32; do python ../ci/ci-proof/nano.py ../c.wav $d ../$d.json 2>&1 | grep -E "RESULT|Error"; done
+          ffmpeg -y -v error -ss 60 -i c.mp3 -t 180 -ac 1 -ar 16000 c.wav
+          for v in before after before after; do (cd $v && python -c "import transcription as t; t.ensure_model_downloaded('cohere-nano','base')" >/dev/null 2>&1; python ../ci/ci-proof/whole.py ../c.wav cohere-nano ../$v.json 2>&1 | grep -E "RESULT|Error"); done
+          python -c "import json; a,b=(json.load(open(v+'.json')) for v in ('before','after')); print('RESULT same text', a['text']==b['text'])"
+          cd after && python ../ci/ci-proof/dec.py | grep RESULT
+          python -m pytest -q test_cohere_speed.py test_transcription.py 2>&1 | tail -4
+          python -c "import transcription as t; t.ensure_model_downloaded('cohere','base')" >/dev/null 2>&1; python ../ci/ci-proof/whole.py ../c.wav cohere ../full.json 2>&1 | grep -E "RESULT|Error"
