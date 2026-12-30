@@ -691,9 +691,27 @@ def _free_memory():
         return status.free
     try:
         with open("/proc/meminfo", encoding="ascii") as f:
-            return next(int(line.split()[1]) * 1024 for line in f if line.startswith("MemAvailable"))
+            free = next(int(line.split()[1]) * 1024 for line in f if line.startswith("MemAvailable"))
     except (OSError, StopIteration):
         return 0  # unknown: use the weights as they are
+    return min(free, _container_memory())
+
+
+def _container_memory(folder="/sys/fs/cgroup"):
+    """Bytes left of a Docker container's own memory limit, which /proc/meminfo
+    doesn't show. Infinite without a limit."""
+    def read(name):
+        with open(os.path.join(folder, name), encoding="ascii") as f:
+            return f.read()
+    for limit, used, cache in (("memory.max", "memory.current", "inactive_file"),
+                               ("memory/memory.limit_in_bytes", "memory/memory.usage_in_bytes", "total_inactive_file")):
+        try:
+            # Files kept in memory count as used, but make way when needed.
+            stat = dict(line.split() for line in read(os.path.join(os.path.dirname(limit), "memory.stat")).splitlines())
+            return int(read(limit)) - int(read(used)) + int(stat.get(cache, 0))
+        except (OSError, ValueError):  # not there, or "max"
+            continue
+    return float("inf")
 
 
 def _float32_memory(repo):

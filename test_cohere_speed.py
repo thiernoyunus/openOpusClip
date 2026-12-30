@@ -69,3 +69,25 @@ def test_a_downloaded_model_is_loaded_from_its_folder(monkeypatch):
     result = t._transcribe_cohere("v.mp4", "cohere-nano")
     assert loaded == ["/models/nano"]
     assert result["backend"] == "cohere:cohere-transcribe-2.0-nano:torch"
+
+
+def test_a_containers_own_memory_limit_counts(monkeypatch, tmp_path):
+    assert t._container_memory(tmp_path) == float("inf")
+    (tmp_path / "memory.stat").write_text(f"anon 5\ninactive_file {GB}\n")
+    (tmp_path / "memory.current").write_text(f"{2 * GB}\n")
+    (tmp_path / "memory.max").write_text("max\n")
+    assert t._container_memory(tmp_path) == float("inf")
+    (tmp_path / "memory.max").write_text(f"{4 * GB}\n")
+    assert t._container_memory(tmp_path) == 3 * GB
+    if sys.platform == "linux":
+        monkeypatch.setattr(t, "_container_memory", lambda: 5)
+        assert t._free_memory() == 5
+
+
+def test_older_containers_too(tmp_path):
+    folder = tmp_path / "memory"
+    folder.mkdir()
+    (folder / "memory.stat").write_text(f"total_inactive_file {GB}\n")
+    (folder / "memory.usage_in_bytes").write_text(f"{2 * GB}\n")
+    (folder / "memory.limit_in_bytes").write_text(f"{4 * GB}\n")
+    assert t._container_memory(tmp_path) == 3 * GB
