@@ -627,6 +627,8 @@ export const Subtitles: React.FC<SubtitlesProps> = ({ config }) => {
               config={config}
               durationFrames={durationFrames}
               spanStarts={spanStarts[i]}
+              index={i}
+              previous={i > 0 && block.startMs - blocks[i - 1].endMs < 1000 ? blocks[i - 1] : undefined}
             />
           </Sequence>
         );
@@ -641,6 +643,9 @@ interface SubtitleBlockProps {
   durationFrames: number;
   /** emojiSpan -> ms its phrase emoji first appeared (for continuing blocks). */
   spanStarts: Map<string, number>;
+  index: number;
+  /** The caption before this one, unless there was a pause in between. */
+  previous?: ReturnType<typeof groupCaptionsIntoBlocks>[number];
 }
 
 const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
@@ -648,6 +653,8 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
   config,
   durationFrames,
   spanStarts,
+  index,
+  previous,
 }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
@@ -766,13 +773,12 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
       .join(" ") || undefined;
 
   // Text as drawn (punctuation stripped unless enabled, inline emoji added).
+  const drawn = (text: string) =>
+    // Off by default: captions read cleaner without trailing periods and
+    // commas, and that is what people want the moment they turn them on.
+    style.punctuation !== true ? text.replace(/[.,!?;:…؟،؛۔]+$/u, "") : text;
   const wordTexts = block.words.map((word, i) => {
-    const text =
-      // Off by default: captions read cleaner without trailing periods and
-      // commas, and that is what people want the moment they turn them on.
-      style.punctuation !== true
-        ? word.text.replace(/[.,!?;:…؟،؛۔]+$/u, "")
-        : word.text;
+    const text = drawn(word.text);
     // Inline keeps the emoji baked into the word; above/below are rendered
     // once per line in the emoji row below, so the word renders plain here.
     return firstOfSpan[i] && emojiPlacement === "inline" ? `${text} ${word.emoji}` : text;
@@ -842,7 +848,29 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
           ...containerStyle,
         }}
       >
-        {block.words.map((word, i) => {
+        {template.renderBlock?.({
+          words: block.words.map((w, i) => {
+            const start = Math.round(((w.startMs - block.startMs) / 1000) * fps);
+            return {
+              text: wordTexts[i],
+              start,
+              end: Math.round(((w.endMs - block.startMs) / 1000) * fps),
+              active: i === activeIndex,
+              past: i < activeIndex,
+              highlight: w.highlight === true,
+              gate: typewriterGate(entrance, frame, start, fps) ?? undefined,
+            };
+          }),
+          frame,
+          fps,
+          style,
+          fontStack,
+          rtl: blockDir === "rtl",
+          durationFrames,
+          index,
+          previous: previous?.words.map((w) => drawn(w.text)).join(" "),
+        })}
+        {!template.renderBlock && block.words.map((word, i) => {
           const wordStartFrame = Math.round(
             ((word.startMs - block.startMs) / 1000) * fps
           );

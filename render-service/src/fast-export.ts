@@ -66,7 +66,7 @@ export const whyNotFast = (p: any): string | null => {
   if (p?.framing && !p.sourceVideoUrl) return "edits without their source";
   if (p.width % 2 || p.height % 2) return "odd canvas size";
   // Its colours depend on the footage underneath.
-  if (p.subtitles?.style?.template === "blend-difference") return "blend caption style";
+  if (["blend-difference", "script-blend"].includes(p.subtitles?.style?.template)) return "blend caption style";
   const f = p.framing;
   if (!f) return null; // never edited: see untouchedPlan()
   const clips = [...(f.clips ?? []), ...(f.segments ?? [])];
