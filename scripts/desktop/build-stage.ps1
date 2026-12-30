@@ -304,7 +304,7 @@ if (Test-Path $Backend) { Remove-Item -Recurse -Force $Backend }
 New-Item -ItemType Directory -Force -Path $Backend | Out-Null
 # Exact set of local modules the app imports (grep-verified in app.py/main.py/etc.).
 foreach ($f in @('app.py', 'main.py', 'failures.py', 'editor.py', 'gemini_models.py', 'llm.py', 'chatgpt_auth.py', 'translate.py', 'reburn.py',
-                 'transcription.py', 'transcription_worker.py', 'word_align.py', 'trailer_story.py',
+                 'transcription.py', 'transcription_worker.py', 'word_align.py', 'trailer_story.py', 'edit_style.py',
                  'ffmpeg_utils.py', 'keep_awake.py', 'requirements-runtime.txt')) {
     Copy-Item -Force (Join-Path $RepoRoot $f) (Join-Path $Backend $f)
 }
@@ -338,6 +338,10 @@ Invoke-Native { & $ffmpeg -version | Out-Null } 'staged ffmpeg -version'
 Invoke-Native { & (Join-Path $BinDir 'ffprobe.exe') -version | Out-Null } 'staged ffprobe -version'
 if (-not (& $ffmpeg -hide_banner -encoders 2>$null | Select-String -SimpleMatch 'libx264')) {
     Die 'staged ffmpeg lacks libx264'
+}
+# Edit Styles writes the cut-out speaker as VP9 with transparency.
+if (-not (& $ffmpeg -hide_banner -encoders 2>$null | Select-String -SimpleMatch 'libvpx-vp9')) {
+    Die 'staged ffmpeg lacks libvpx-vp9'
 }
 $FfTest = Join-Path $env:TEMP 'openopusclip-x264-test.mp4'
 Invoke-Native {

@@ -4,6 +4,7 @@ import { Video, Audio } from "@remotion/media";
 import type { FramingConfig, ShortVideoProps } from "../lib/types";
 import { FontLoader, Subtitles } from "./Subtitles";
 import { ReframedVideo } from "./ReframedVideo";
+import { EditorialGrid } from "./EditorialGrid";
 import { BrollLayer } from "./BrollLayer";
 import { OverlaysLayer } from "./OverlaysLayer";
 import { AudioLayer } from "./AudioLayer";
@@ -81,7 +82,9 @@ export const ShortVideo: React.FC<Record<string, unknown>> = (rawProps) => {
       {framing ? (
         <TransitionZoom framing={framing}>
           {/* Layer 1: Base video */}
-          {sourceVideoUrl ? (
+          {sourceVideoUrl && framing.look && !framing.look.hidden ? (
+            <EditorialGrid src={sourceVideoUrl} framing={framing} look={framing.look} />
+          ) : sourceVideoUrl ? (
             <ReframedVideo src={sourceVideoUrl} framing={framing} />
           ) : (
             <Video

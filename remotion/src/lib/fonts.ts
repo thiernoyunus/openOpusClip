@@ -8,6 +8,7 @@ import { staticFile } from "remotion";
  */
 const FONT_FILES: [family: string, file: string, weight: string, style?: string][] = [
   ["Inter", "Inter-Variable.ttf", "100 900"],
+  ["Inter Tight", "InterTight-latin.woff2", "100 900"], // the Editorial Grid editing style
   ["Space Grotesk", "SpaceGrotesk-Variable.ttf", "300 700"],
   ["Outfit", "Outfit-Variable.ttf", "100 900"],
   ["Montserrat", "Montserrat-Variable.ttf", "100 900"],
@@ -53,6 +54,7 @@ export const CAPTION_FONT_LOAD_SPECS = FONT_FILES.map(([family, , , style = "nor
  */
 export const SUBTITLE_FONTS: Record<string, string> = {
   Inter: "'Inter', system-ui, -apple-system, sans-serif",
+  "Inter Tight": "'Inter Tight', 'Inter', system-ui, sans-serif",
   "Space Grotesk": "'Space Grotesk', system-ui, sans-serif",
   Outfit: "'Outfit', system-ui, sans-serif",
   Montserrat: "'Montserrat', system-ui, sans-serif",

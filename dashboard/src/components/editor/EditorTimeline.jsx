@@ -2,7 +2,7 @@ import React, { useEffect, useLayoutEffect, useState, useCallback, useRef, useMe
 import {
     Play, Pause, SkipBack, SkipForward, Scissors, Trash2, Copy, ZoomIn, ZoomOut, Plus,
     Type, Clapperboard, Music, Volume2, VolumeX, Image as ImageIcon, PanelBottomClose,
-    MousePointer2, Undo2, Redo2, Magnet, Lock, Unlock, MoveHorizontal,
+    MousePointer2, Undo2, Redo2, Magnet, Lock, Unlock, MoveHorizontal, Wand2,
 } from 'lucide-react';
 import { getApiUrl } from '../../config';
 import { readJson, writeJson } from '../../lib/storage';
@@ -51,7 +51,10 @@ const C = {
     wave: 'rgba(160,240,240,0.75)',
     text: '#a8662c',
     overlay: '#5b4bb3',
+    graphics: '#4d7a12',
 };
+
+const momentLabel = (m) => [m.value, m.title, m.kind === 'headline' && m.accent].filter(Boolean).join(' ') || (m.items || []).join(', ') || 'Graphic';
 
 const clampHeight = (h) => Math.max(MIN_TL_HEIGHT, Math.min(MAX_TL_HEIGHT, h));
 const clampPps = (z) => Math.max(MIN_PPS, Math.min(MAX_PPS, z));
@@ -97,7 +100,7 @@ function buildSnapCandidates(framing, fps, excludeId) {
         set.add(p.outStart);
         set.add(p.outStart + p.outDuration);
     }
-    for (const item of [...(framing.textOverlays || []), ...(framing.overlays || [])]) {
+    for (const item of [...(framing.textOverlays || []), ...(framing.overlays || []), ...(framing.look?.moments || [])]) {
         if (item.id === excludeId) continue;
         if (item.anchor === 'output') {
             set.add(item.startFrame);
@@ -628,8 +631,8 @@ export default function EditorTimeline({
     }, [pxPerFrame, totalOut]);
 
     const itemsOf = useCallback(
-        (lane) => ({ audio: framing.audio, text: framing.textOverlays, overlay: framing.overlays }[lane] || []),
-        [framing.audio, framing.textOverlays, framing.overlays]
+        (lane) => ({ audio: framing.audio, text: framing.textOverlays, overlay: framing.overlays, graphics: framing.look?.moments }[lane] || []),
+        [framing.audio, framing.textOverlays, framing.overlays, framing.look]
     );
     // The original audio is part of the main clips, so locking V1 locks A1 too.
     const isLaneLocked = useCallback(
@@ -710,7 +713,7 @@ export default function EditorTimeline({
 
     const handleDelete = useCallback(() => {
         if (canDeleteItem) {
-            const type = { audio: 'REMOVE_AUDIO', overlay: 'REMOVE_OVERLAY', text: 'REMOVE_TEXT_OVERLAY' }[selectedItem.lane];
+            const type = { audio: 'REMOVE_AUDIO', overlay: 'REMOVE_OVERLAY', text: 'REMOVE_TEXT_OVERLAY', graphics: 'REMOVE_MOMENT' }[selectedItem.lane];
             dispatch({ type, id: selectedItem.id });
             setSelectedItem(null);
         } else if (canDeleteClip) {
@@ -913,7 +916,7 @@ export default function EditorTimeline({
             if (d.lane === 'audio' && d.kind === 'item-trim' && d.edge === 'in') {
                 patch.trimBefore = Math.max(0, (item.trimBefore || 0) + (patch.startFrame - item.startFrame));
             }
-            const type = { audio: 'UPDATE_AUDIO', text: 'UPDATE_TEXT_OVERLAY', overlay: 'UPDATE_OVERLAY' }[d.lane];
+            const type = { audio: 'UPDATE_AUDIO', text: 'UPDATE_TEXT_OVERLAY', overlay: 'UPDATE_OVERLAY', graphics: 'UPDATE_MOMENT' }[d.lane];
             dispatch({ type, id: d.itemId, patch });
             return;
         }
@@ -1044,6 +1047,7 @@ export default function EditorTimeline({
         });
     const textWindows = laneWindows('text');
     const overlayWindows = laneWindows('overlay');
+    const graphicsWindows = laneWindows('graphics');
     const transitionsOn = !!(framing.transitions?.cutCrossfade || framing.transitions?.cutStyle);
 
     const audioBlocks = audioItems.map((item) => {
@@ -1066,6 +1070,7 @@ export default function EditorTimeline({
     // --- Tracks (top → bottom, CapCut order: text, overlays, main, audio) ---
     const tracks = [];
     if (textWindows.length) tracks.push({ id: 'text', badge: 'T1', label: 'Text', h: 30 });
+    if (graphicsWindows.length) tracks.push({ id: 'graphics', badge: 'G1', label: 'Graphics', h: 30 });
     if (overlayWindows.length) tracks.push({ id: 'overlay', badge: 'V2', label: 'Overlays', h: 34 });
     tracks.push({ id: 'main', badge: 'V1', label: 'Main', h: 62 });
     tracks.push({ id: 'source', badge: 'A1', label: 'Audio', h: 38, mute: true });
@@ -1085,17 +1090,18 @@ export default function EditorTimeline({
         const isLocked = isLaneLocked(t.id);
         switch (t.id) {
             case 'text':
+            case 'graphics':
             case 'overlay': {
-                const wins = t.id === 'text' ? textWindows : overlayWindows;
+                const wins = { text: textWindows, graphics: graphicsWindows, overlay: overlayWindows }[t.id];
                 return wins.map(({ item, w, wi }) => (
                     <LaneBlock
                         key={`${item.id}-${wi}`}
                         lane={t.id}
                         itemId={item.id}
-                        label={t.id === 'text' ? (item.text || 'Text') : item.kind === 'image' ? 'Image' : 'B-roll'}
-                        maskLabel={t.id === 'text'}
-                        Icon={t.id === 'text' ? Type : item.kind === 'image' ? ImageIcon : Clapperboard}
-                        color={t.id === 'text' ? C.text : C.overlay}
+                        label={t.id === 'graphics' ? momentLabel(item) : t.id === 'text' ? (item.text || 'Text') : item.kind === 'image' ? 'Image' : 'B-roll'}
+                        maskLabel={t.id !== 'overlay'}
+                        Icon={t.id === 'graphics' ? Wand2 : t.id === 'text' ? Type : item.kind === 'image' ? ImageIcon : Clapperboard}
+                        color={{ text: C.text, graphics: C.graphics, overlay: C.overlay }[t.id]}
                         left={LANE_PAD + w.outStart * pxPerFrame}
                         width={blockWidth(w)}
                         echo={wi !== 0}

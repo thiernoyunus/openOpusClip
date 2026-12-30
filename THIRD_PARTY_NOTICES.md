@@ -1,0 +1,39 @@
+# Third-party notices
+
+## AI Video Library
+
+https://github.com/Aaryan6/ai-video-library
+
+The "Editorial Grid" editing style (`remotion/src/compositions/EditorialGrid.tsx`,
+`remotion/src/lib/editingStyle.ts`) follows that library's theme of the same name, and its
+preview (`dashboard/src/assets/style-editorial-grid.mp4`) shows the library's generated,
+fictional presenter.
+
+```
+MIT License
+
+Copyright (c) 2026 Aaryan6
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## Inter Tight
+
+`remotion/public/fonts/InterTight-latin.woff2`, Copyright 2022 The Inter Project Authors
+(https://github.com/rsms/inter), SIL Open Font License 1.1 (https://openfontlicense.org).

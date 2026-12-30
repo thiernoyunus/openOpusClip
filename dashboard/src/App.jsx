@@ -1,12 +1,13 @@
 import { startFailure } from './lib/startProcessing';
 import { useState, useEffect, useRef } from 'react';
-import { Scissors, Youtube, Instagram, Check, Settings, ArrowLeft, X, Terminal, Shield, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, Trash2, Film, Captions, Compass, Languages } from 'lucide-react';
+import { Scissors, Youtube, Instagram, Check, Settings, ArrowLeft, X, Terminal, Shield, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, Trash2, Film, Captions, Compass, Languages, Wand2 } from 'lucide-react';
 import KeyInput from './components/KeyInput';
 import MediaInput from './components/MediaInput';
 import ResultCard from './components/ResultCard';
 import { GhostClipCard, SkeletonClipCard } from './components/GenerateMoreCards';
 import ScheduleWeekModal from './components/ScheduleWeekModal';
 import SocialCalendar from './components/SocialCalendar';
+import EditStylesPage from './EditStylesPage';
 import TrailerPage from './TrailerPage';
 import TranslatePage from './TranslatePage';
 import ProcessingModal from './components/ProcessingModal';
@@ -50,6 +51,7 @@ const Sidebar = ({ activeTab, onNavigate, onOpenSettings }) => (
     <nav className="flex-1 flex flex-col gap-1.5 w-full">
       <RailItem icon={Scissors} label="Clip Generator" active={activeTab === 'dashboard'} onClick={() => onNavigate('dashboard')} />
       <RailItem icon={Film} label="Podcast Trailer" active={activeTab === 'trailer'} onClick={() => onNavigate('trailer')} />
+      <RailItem icon={Wand2} label="Edit Styles" active={activeTab === 'styles'} onClick={() => onNavigate('styles')} />
       <RailItem icon={Languages} label="Translate" active={activeTab === 'translate'} onClick={() => onNavigate('translate')} />
       <RailItem icon={Calendar} label="Calendar" active={activeTab === 'calendar'} onClick={() => onNavigate('calendar')} />
     </nav>
@@ -215,7 +217,7 @@ function App() {
   // dashboard, settings, trailer.
   // #trailer is a legacy deep link from when the trailer tool was its own page.
   const [activeTab, setActiveTab] = useState(() => (
-    window.location.hash === '#trailer' ? 'trailer' : window.location.hash === '#translate' ? 'translate' : 'dashboard'
+    { '#trailer': 'trailer', '#translate': 'translate', '#styles': 'styles' }[window.location.hash] || 'dashboard'
   ));
 
   const [sessionRecovered, setSessionRecovered] = useState(false);
@@ -337,6 +339,7 @@ function App() {
       const h = window.location.hash;
       if (h === '#trailer') setActiveTab('trailer');
       else if (h === '#translate') setActiveTab('translate');
+      else if (h === '#styles') setActiveTab('styles');
       else if (!h || h === '#app') setActiveTab('dashboard');
     };
     applyHash();
@@ -1430,6 +1433,13 @@ function App() {
           {activeTab === 'trailer' && (
             <div className="h-full overflow-y-auto custom-scrollbar p-6 md:p-10 animate-[fadeIn_0.3s_ease-out]">
               <TrailerPage onGoToSettings={() => setActiveTab('settings')} />
+            </div>
+          )}
+
+          {/* View: Edit Styles */}
+          {activeTab === 'styles' && (
+            <div className="h-full overflow-y-auto custom-scrollbar p-6 md:p-10 animate-[fadeIn_0.3s_ease-out]">
+              <EditStylesPage onGoToSettings={() => setActiveTab('settings')} />
             </div>
           )}
 

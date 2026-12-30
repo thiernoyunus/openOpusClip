@@ -364,6 +364,28 @@ export const editorReducer = (state, action) => {
                 ...state.framing,
                 textOverlays: state.framing.textOverlays.filter((o) => o.id !== action.id),
             });
+        // The graphics of an editing style (framing.look, see lib/editingStyle.ts).
+        case 'SET_LOOK':
+            return withHistory({ ...state.framing, look: { ...state.framing.look, ...action.patch } });
+        case 'ADD_MOMENT':
+            return withHistory({ ...state.framing, look: { ...state.framing.look, moments: [...state.framing.look.moments, action.moment] } });
+        case 'UPDATE_MOMENT':
+            return withHistory({
+                ...state.framing,
+                look: {
+                    ...state.framing.look,
+                    moments: state.framing.look.moments.map((m) => {
+                        if (m.id !== action.id) return m;
+                        const next = { ...m, ...action.patch };
+                        // A graphic moved as a whole takes the timing of its parts along.
+                        const by = next.startFrame - m.startFrame;
+                        if (by && next.endFrame - m.endFrame === by) next.cues = (m.cues || []).map((c) => c + by);
+                        return next;
+                    }),
+                },
+            });
+        case 'REMOVE_MOMENT':
+            return withHistory({ ...state.framing, look: { ...state.framing.look, moments: state.framing.look.moments.filter((m) => m.id !== action.id) } });
         case 'ADD_OVERLAY':
             return withHistory({
                 ...state.framing,

@@ -320,7 +320,7 @@ rm -rf "${BACKEND}"
 mkdir -p "${BACKEND}"
 # Exact set of local modules the app imports (grep-verified in app.py/main.py/etc.).
 for f in app.py main.py failures.py editor.py gemini_models.py llm.py chatgpt_auth.py translate.py reburn.py \
-         transcription.py transcription_worker.py word_align.py trailer_story.py ffmpeg_utils.py keep_awake.py requirements-runtime.txt; do
+         transcription.py transcription_worker.py word_align.py trailer_story.py edit_style.py ffmpeg_utils.py keep_awake.py requirements-runtime.txt; do
   cp "${REPO_ROOT}/${f}" "${BACKEND}/${f}"
 done
 # app.py mounts <module dir>/dashboard/dist as the SPA root.
@@ -353,6 +353,8 @@ file "${STAGE}/bin/ffprobe" | grep -q "${MACHO_ARCH}" || die "staged ffprobe is 
 "${EMULATE[@]}" "${STAGE}/bin/ffmpeg" -version >/dev/null || die "staged ffmpeg not runnable"
 "${EMULATE[@]}" "${STAGE}/bin/ffprobe" -version >/dev/null || die "staged ffprobe not runnable"
 "${EMULATE[@]}" "${STAGE}/bin/ffmpeg" -hide_banner -encoders 2>/dev/null | grep -q "libx264" || die "staged ffmpeg lacks libx264"
+# Edit Styles writes the cut-out speaker as VP9 with transparency.
+"${EMULATE[@]}" "${STAGE}/bin/ffmpeg" -hide_banner -encoders 2>/dev/null | grep -q "libvpx-vp9" || die "staged ffmpeg lacks libvpx-vp9"
 if otool -L "${STAGE}/bin/ffmpeg" | grep -qi "/opt/homebrew"; then
   die "staged ffmpeg links Homebrew dylibs (not self-contained)"
 fi

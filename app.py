@@ -106,7 +106,7 @@ PIPELINE_FAILURE_CODES = frozenset({
     "source_unreadable", "reframe_error", "ffmpeg_cut_error",
     "ffmpeg_reframe_error", "ffmpeg_concat_error", "ffmpeg_merge_error",
     "metadata_missing", "youtube_auth_required", "process_exit",
-    "backend_execution_error", "unknown",
+    "backend_execution_error", "no_speaker", "video_too_long", "unknown",
 })
 _PIPELINE_PROVIDER_VALUE = r"[A-Za-z0-9][A-Za-z0-9._/-]{0,63}"
 _PIPELINE_MODEL_VALUE = r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}"
@@ -1104,7 +1104,7 @@ def _retry_point(job_id: str, job: dict):
     resume = _read_resume(output_dir)
     if _resume_source(output_dir, resume):
         options = spec.get("option_args") or []
-        if "trailer" not in options and "translate" not in options \
+        if not {"trailer", "translate", "style"} & set(options) \
                 and glob.glob(os.path.join(glob.escape(output_dir), "*_metadata.json")):
             return "clips"
         if _retry_has_saved_data(output_dir, job):
@@ -1246,6 +1246,7 @@ async def process_endpoint(
     target_language: Optional[str] = Form("English"),
     translate_notes: Optional[str] = Form(None),
     translate_clips: Optional[str] = Form(None),
+    editing_style: Optional[str] = Form("editorial-grid"),
 ):
     """Validate a media job request and enqueue its isolated worker process."""
     ai = _request_ai(request)
@@ -1276,6 +1277,7 @@ async def process_endpoint(
         target_language = body.get("target_language", target_language)
         translate_notes = body.get("translate_notes", translate_notes)
         translate_clips = body.get("translate_clips", translate_clips)
+        editing_style = body.get("editing_style", editing_style)
 
     skip_flag = str(skip_analysis).lower() in ("1", "true", "yes")
     # Keep in sync with main.ASPECT_PRESETS. Intentionally NOT importing main here:
@@ -1286,13 +1288,17 @@ async def process_endpoint(
 
     # Keep in sync with main.py's --mode choices.
     mode = str(mode or "normal").strip().lower()
-    if mode not in {"normal", "trailer", "translate"}:
+    if mode not in {"normal", "trailer", "translate", "style"}:
         mode = "normal"
 
     # Keep in sync with main.TRAILER_PACE_PRESETS keys.
     trailer_pace = str(trailer_pace or "standard").strip().lower()
     if trailer_pace not in {"punchy", "standard", "extended"}:
         trailer_pace = "standard"
+
+    # Keep in sync with edit_style.STYLES.
+    if editing_style not in ("editorial-grid",):
+        editing_style = "editorial-grid"
 
     smart_placement_flag = str(smart_placement).lower() in ("1", "true", "yes", "on")
     # Clip generator: translate each clip's captions (moments are still found
@@ -1390,6 +1396,8 @@ async def process_endpoint(
         cmd.extend(["--trailers", str(trailer_count).strip()])
     if mode == "trailer" and trailer_title and str(trailer_title).strip():
         cmd.extend(["--trailer-title", str(trailer_title).strip()[:200]])
+    if mode == "style":
+        cmd.extend(["--editing-style", editing_style])
     if mode == "translate":
         # The editor plays and exports from original.mp4, so always keep it.
         env["OPENSHORTS_KEEP_ORIGINAL"] = "1"
@@ -2087,7 +2095,7 @@ def _retry_has_saved_data(output_dir: str, job: dict) -> bool:
 # What main.py may leave behind of a clip it did not finish.
 _UNFINISHED_CLIP_FILES = (".mp4", "_source.mp4", "_temp_video.mp4", "_temp_audio.aac",
                           "_temp_merged.mp4", "_temp_framing.json", "_temp_framing.json.tmp",
-                          ".finish.json", ".cover.jpg")
+                          ".finish.json", ".cover.jpg", "_cutout.webm", "_room.jpg")
 
 
 def _clips_to_make(output_dir: str):
@@ -2762,6 +2770,9 @@ async def extend_clip(job_id: str, clip_index: int, req: ExtendClipRequest, back
             status_code=409,
             detail="Original video not available for this project — process the video again to enable Extend.",
         )
+    if glob.glob(os.path.join(output_dir, f"*_clip_{clip_index + 1}_cutout.webm")):
+        # The whole video is in the project already, and the cut-out speaker would stop short.
+        raise HTTPException(status_code=409, detail="A video made with an editing style cannot be extended.")
     start_sec, end_sec = float(req.start_sec), float(req.end_sec)
     duration = (await asyncio.to_thread(_probe_media, original_path))["duration"] or 0.0
     if not (0 <= start_sec < end_sec):
