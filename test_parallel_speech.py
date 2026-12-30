@@ -117,21 +117,21 @@ def test_a_sentence_made_up_where_a_part_stops_is_dropped(run, monkeypatch):
 @pytest.mark.parametrize("second", [10, 1000])  # in the first and in a later part
 def test_a_failing_part_fails_the_job_and_stops_the_others(run, second):
     model = Model(fail_at=second, delay=0.02)
-    before = threading.active_count()
+    before = set(threading.enumerate())
     with pytest.raises(RuntimeError, match="out of memory"):
         run(model, 2000)
-    assert threading.active_count() == before
+    assert set(threading.enumerate()) <= before  # earlier tests' threads may end meanwhile
     assert model.heard < 90  # of about 330
 
 
 def test_a_cancelled_job_stops_all_parts(run):
     model = Model(delay=0.02)
-    before = threading.active_count()
+    before = set(threading.enumerate())
 
     def hang_up(segment):
         raise ConnectionError("cancelled")
 
     with pytest.raises(ConnectionError):
         run(model, 2000, on_segment=hang_up)
-    assert threading.active_count() == before
+    assert set(threading.enumerate()) <= before  # earlier tests' threads may end meanwhile
     assert model.heard < 20
