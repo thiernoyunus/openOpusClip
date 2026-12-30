@@ -21,7 +21,7 @@ jobs:
       - run: pip -q install -r before/requirements-runtime.txt static-ffmpeg pytest
       - shell: bash {0}
         run: |
-          export PATH="$(python -c "import static_ffmpeg.run as r,os; print(os.path.dirname(r.get_or_fetch_platform_executables_else_raise()[0]))"):$PATH"; ffprobe -version | head -1
+          export PATH="$(python -c "import static_ffmpeg.run as r,os; print(os.path.dirname(r.get_or_fetch_platform_executables_else_raise()[0]))" | tail -1):$PATH"; ffprobe -version | head -1 && ffmpeg -version | head -1 || exit 1
           curl -sL -o c.mp3 https://archive.org/download/adventures_sherlock_holmes_rg_librivox/adventuresholmes_02_doyle_64kb.mp3
           curl -sL -o book.txt https://www.gutenberg.org/files/1661/1661-0.txt
           ffmpeg -y -v error -i c.mp3 -t 1200 -ac 1 -ar 16000 c.wav; ffmpeg -y -v error -i c.mp3 -t 30 -ac 1 -ar 16000 s.wav
