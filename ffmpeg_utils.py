@@ -55,10 +55,14 @@ def video_codec_args(quality='intermediate', keyframe_interval=None):
         return args
     # ponytail: CPU fallback. veryfast for both: at crf17 a final looks the same
     # as the old medium/crf18 (within 0.5 dB, ~10-18% bigger) for under half the CPU.
+    # Every clip gets an intermediate, so those skip some searches: a third less CPU
+    # than plain veryfast at the same size (within 0.7 dB, at about 50 dB). Extend
+    # joins new cuts to older ones by copying, so the stream header must not change.
     if quality == 'final':
         args = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '17', '-pix_fmt', 'yuv420p']
     else:
-        args = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16', '-pix_fmt', 'yuv420p']
+        args = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16', '-pix_fmt', 'yuv420p',
+                '-x264-params', 'aq-strength=0.7:subme=1:partitions=none:b-adapt=0']
     if keyframe_interval:
         args += ['-g', str(keyframe_interval), '-keyint_min', str(keyframe_interval), '-sc_threshold', '0']
     return args
