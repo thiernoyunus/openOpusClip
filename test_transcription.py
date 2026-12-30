@@ -1,4 +1,6 @@
 """Checks for picking a speech engine and for the local Cohere engine's pure parts."""
+import builtins
+import sys
 import transcription as tr
 
 
@@ -49,3 +51,15 @@ def test_offline_model_check_does_not_need_the_optional_file(tmp_path):
     assert tr._snapshot_complete(str(tmp_path), tr._FASTER_WHISPER_FILES)
     (tmp_path / "model.bin").unlink()
     assert not tr._snapshot_complete(str(tmp_path), tr._FASTER_WHISPER_FILES)
+
+
+def test_whisper_does_not_load_torch_on_a_mac(monkeypatch):
+    """Two copies of OpenMP in one process crash Whisper on Intel Macs."""
+    monkeypatch.delenv("WHISPER_DEVICE", raising=False)
+    monkeypatch.delenv("WHISPER_COMPUTE_TYPE", raising=False)
+    monkeypatch.setattr(tr.platform, "system", lambda: "Darwin")
+    monkeypatch.setitem(sys.modules, "torch", None)
+    real, loaded = builtins.__import__, []
+    monkeypatch.setattr(builtins, "__import__", lambda name, *a, **k: loaded.append(name) or real(name, *a, **k))
+    assert tr._faster_whisper_device() == ("cpu", "int8")
+    assert "torch" not in loaded

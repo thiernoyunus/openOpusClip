@@ -73,6 +73,11 @@ def _faster_whisper_device():
     if device:
         return device, compute_type or ("float16" if device == "cuda" else "int8")
 
+    # Macs have no CUDA. On Intel ones, loading torch only to hear that brings a
+    # second copy of the OpenMP library, and Whisper's engine then crashes.
+    if platform.system() == "Darwin":
+        return "cpu", compute_type or "int8"
+
     try:
         import torch
 
