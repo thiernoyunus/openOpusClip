@@ -49,7 +49,9 @@ export default function EditorTopBar({
                     className="ph-mask h-8 w-[126px] rounded-md bg-[#17171a] border border-white/[0.08] px-2 text-[12px] text-zinc-300 hover:text-white"
                 >
                     {siblings.map((s, k) => (
-                        <option key={s.index} value={s.index}>{`Trailer ${k + 1} of ${siblings.length}: ${s.name}`}</option>
+                        <option key={s.index} value={s.index}>
+                            {s.index === currentIndex ? `Trailer ${k + 1} of ${siblings.length}` : `Trailer ${k + 1}: ${s.name}`}
+                        </option>
                     ))}
                 </select>
             )}
