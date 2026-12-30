@@ -33,7 +33,7 @@ SENTENCE_END = ('.', '!', '…', '۔', '؛', '。', '！') + QUESTION_MARKS
 MAX_GAP = 0.25           # a longer silence between two kept words is cut out
 PAD_BEFORE = 0.05        # kept before the first word of a piece
 PAD_AFTER = 0.08         # ...and after its last word
-MAX_REPLY = 6.0          # seconds the last reply may run
+MAX_REPLY = 5.5          # seconds the last reply may run
 PAD_ENDING = 0.35        # ...and after the very last word, before the cut to black
 PAD_SENTENCE = 0.14      # ...a little more after a full stop, so it lands
 PAUSE_ENDS_SENTENCE = 1.2
@@ -226,6 +226,7 @@ RULES
 - Read it in order as a script: a stranger with no video must never get lost. A line with "this", "that", "he" or "it" is only allowed when the line before says what is meant.
 - {lead_rule}
 - THE FIRST LINE is the most surprising, specific sentence, clear on its own. Not a question, not a definition, not a greeting.
+- FLIP WHAT THEY EXPECT. Ask what a viewer expects this person to say, and open on the line that goes the other way.
 - EVERYONE WHO ARGUES IS INTRODUCED. Someone who speaks twice needs a line that says who they are, or gives their place to someone who has one.
 - EVERY MOMENT IS A FINISHED THOUGHT: it starts where a sentence starts and stops where one ends. Only the very last may stop earlier.
 - An answer only ever follows the question it really replied to.
