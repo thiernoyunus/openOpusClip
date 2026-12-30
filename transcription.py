@@ -270,6 +270,7 @@ def _segment_dict(segment):
 
 
 LEAD_SECONDS = 60       # speech a part hears again before its start, for context
+TAIL_SECONDS = 3        # and after its end, so its last word isn't cut short
 PART_SECONDS = 600      # long enough that hearing the lead again costs little
 MIN_PART_SECONDS = 180
 
@@ -307,23 +308,27 @@ def _parallel_segments(model, audio, workers, language, options):
 
     def run(cut, end, out):
         # Whisper writes better with the sentences before in view, so a part
-        # starts early and drops what the part before it already covers.
+        # starts early, and drops the words that belong to the parts beside it.
         begin = max(0, cut - LEAD_SECONDS * 16000)
         offset, cut_s, end_s = begin / 16000, cut / 16000, end / 16000
+        last = end == len(audio)
         try:
-            for segment in model.transcribe(audio[begin:end], language=language, **options)[0]:
+            for segment in model.transcribe(audio[begin:end + TAIL_SECONDS * 16000], language=language, **options)[0]:
                 if stop.is_set():
                     return
                 seg = _segment_dict(segment)
                 for item in (seg, *seg["words"]):
                     item["start"] += offset
-                    item["end"] = min(item["end"] + offset, end_s)
-                if seg["start"] < cut_s:
-                    words = [w for w in seg["words"] if (w["start"] + w["end"]) / 2 >= cut_s]
+                    item["end"] += offset
+                if seg["start"] < cut_s or (seg["end"] > end_s and not last):
+                    words = [w for w in seg["words"]
+                             if cut_s <= (w["start"] + w["end"]) / 2 and (last or (w["start"] + w["end"]) / 2 < end_s)]
                     if not words:
                         continue
                     words[0]["start"] = max(words[0]["start"], cut_s)
-                    seg.update(words=words, start=words[0]["start"], text="".join(w["word"] for w in words))
+                    words[-1]["end"] = min(words[-1]["end"], end_s)
+                    seg.update(words=words, start=words[0]["start"], end=words[-1]["end"],
+                               text="".join(w["word"] for w in words))
                 out.put(seg)
             out.put(None)
         except BaseException as e:  # raised again by the caller
