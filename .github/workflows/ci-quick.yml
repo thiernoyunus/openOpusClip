@@ -1,4 +1,4 @@
-# Temporary: 10WH Whisper on an Intel Mac, crash fix and speech in parts. Never merge.
+# Temporary: 10WH number format of the default speech model on Apple chips. Never merge.
 name: CI quick
 on:
   push:
@@ -6,29 +6,27 @@ on:
 permissions:
   contents: read
 jobs:
-  intelmac:
-    runs-on: macos-15-intel
-    timeout-minutes: 50
+  mlx:
+    strategy:
+      fail-fast: false
+      matrix: { os: [macos-14, macos-15, macos-26] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with: { path: ci }
       - uses: actions/checkout@v4
-        with: { ref: claude/project-thread-ev3w7q-intelmac, path: before }
-      - uses: actions/checkout@v4
-        with: { ref: claude/project-thread-ev3w7q-speech, path: after }
+        with: { ref: main, path: before }
       - uses: actions/setup-python@v5
         with: { python-version: '3.11' }
-      - run: pip -q install -r before/requirements-runtime.txt static-ffmpeg pytest
+      - run: pip -q install "mlx-audio>=0.6.10" numpy huggingface_hub imageio-ffmpeg httpx
       - shell: bash {0}
         run: |
-          export PATH="$(python -c "import static_ffmpeg.run as r,os; print(os.path.dirname(r.get_or_fetch_platform_executables_else_raise()[0]))" | tail -1):$PATH"; ffprobe -version | head -1 && ffmpeg -version | head -1 || exit 1
+          sysctl -n machdep.cpu.brand_string hw.ncpu; sw_vers -productVersion
+          mkdir -p bin; cp "$(python -c "import imageio_ffmpeg as i; print(i.get_ffmpeg_exe())")" bin/ffmpeg; export PATH="$PWD/bin:$PATH"
           curl -sL -o c.mp3 https://archive.org/download/adventures_sherlock_holmes_rg_librivox/adventuresholmes_02_doyle_64kb.mp3
           curl -sL -o book.txt https://www.gutenberg.org/files/1661/1661-0.txt
-          ffmpeg -y -v error -i c.mp3 -t 1200 -ac 1 -ar 16000 c.wav; ffmpeg -y -v error -i c.mp3 -t 30 -ac 1 -ar 16000 s.wav
-          cd before; python -c "import transcription as t; t.ensure_model_downloaded('faster-whisper','base'); t.ensure_model_downloaded('faster-whisper','small')" >/dev/null 2>&1; cd ..
-          go() { (cd $1 && python -X faulthandler ../ci/ci-proof/run.py ../$2 $3 ../$4.json > /tmp/o 2>&1; echo "RESULT exit $? $1 $5"; grep -E "RESULT|OMP: Error|Fatal|File .*line" /tmp/o | head -12 ); }
-          go before s.wav base x "with the fix, nothing set"
-          export WHISPER_DEVICE=cpu
-          for m in base small; do for v in after before; do go $v c.wav $m $v.$m "$m"; done; done
-          python ci/ci-proof/book.py book.txt after.base.json before.base.json after.small.json before.small.json
-          cd before && python -m pytest -q test_transcription.py test_whisper_worker.py 2>&1 | tail -3
+          ffmpeg -y -v error -i c.mp3 -t 300 -ac 1 -ar 16000 c.wav
+          cd before
+          for f in asis float16 float32 asis float16; do python ../ci/ci-proof/mlx.py $f ../c.wav ../$f.json > /tmp/o 2>&1; echo "RESULT exit $?"; grep -E "RESULT|Error" /tmp/o; done
+          cd ..; python ci/ci-proof/book.py book.txt asis.json float16.json float32.json; python ci/ci-proof/cmp.py asis.json float16.json
