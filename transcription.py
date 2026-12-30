@@ -602,10 +602,11 @@ COHERE_MODELS = {
     "cohere": "CohereLabs/cohere-transcribe-2.0",
     "cohere-nano": "CohereLabs/cohere-transcribe-2.0-nano",
 }
-# PyTorch path transcribes in windows of up to 5 minutes cut at pauses, so a
-# long episode never sits in memory as one giant batch. The model itself
+# PyTorch path transcribes in windows of up to 2.5 minutes cut at pauses, so a
+# long episode never sits in memory as one giant batch. 5 minutes is no faster
+# and needs 1.4 GB more. The model itself
 # splits each window into ~35 s pieces at quiet points.
-COHERE_WINDOW_S = 300.0
+COHERE_WINDOW_S = 150.0
 COHERE_CUT_WINDOW_S = 30.0  # look this far back from a window edge for a pause
 
 
@@ -716,11 +717,11 @@ def _container_memory(folder="/sys/fs/cgroup"):
 
 def _float32_memory(repo):
     """Bytes that must be free to run a Cohere model as float32: twice its file,
-    plus the work: 3.9 GB for a 39 minute recording, most of it for a second per
-    window. Windows moves idle programs to disk for that; elsewhere it has to
-    fit, or the job is killed."""
+    plus the work: 2.3 GB for a 39 minute recording, more for longer ones, most
+    of it for a second per window. Windows moves idle programs to disk for that;
+    elsewhere it has to fit, or the job is killed."""
     from transformers.utils import cached_file
-    work = 1 if platform.system() == "Windows" else 5
+    work = 2 if platform.system() == "Windows" else 4
     return 2 * os.path.getsize(cached_file(repo, "model.safetensors")) + work * 1024 ** 3
 
 
