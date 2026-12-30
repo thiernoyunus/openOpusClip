@@ -716,10 +716,11 @@ def _container_memory(folder="/sys/fs/cgroup"):
 
 def _float32_memory(repo):
     """Bytes that must be free to run a Cohere model as float32: twice its file,
-    plus the work. That peaks at 2.5 GB for a second per window; Windows moves
-    idle programs to disk for it, elsewhere it has to fit."""
+    plus the work: 3.9 GB for a 39 minute recording, most of it for a second per
+    window. Windows moves idle programs to disk for that; elsewhere it has to
+    fit, or the job is killed."""
     from transformers.utils import cached_file
-    work = 1 if platform.system() == "Windows" else 3
+    work = 1 if platform.system() == "Windows" else 5
     return 2 * os.path.getsize(cached_file(repo, "model.safetensors")) + work * 1024 ** 3
 
 
