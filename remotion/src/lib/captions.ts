@@ -244,3 +244,8 @@ export function getActiveWordIndex(
   }
   return active;
 }
+
+/** Words too common to carry a caption: never picked as its key word. */
+export const CAPTION_STOPWORDS = new Set(
+  "the a an and or but so to of in on at for with from by as is are was were be been being it its this that these those there their they them i you he she we me my your our his her not no do does did have has had just really very about into than then what when where which who how why can could would should will because actually providing through however whether another already basically literally something someone everyone everything anything between before".split(" ")
+);

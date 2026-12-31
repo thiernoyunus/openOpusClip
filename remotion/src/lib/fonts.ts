@@ -25,6 +25,10 @@ const FONT_FILES: [family: string, file: string, weight: string, style?: string]
   ["IM Fell English", "IMFellEnglish-Regular.ttf", "100 900"],
   ["Shantell Sans", "ShantellSans-Variable.ttf", "300 800"],
   ["Luckiest Guy", "LuckiestGuy-Regular.ttf", "100 900"], // comic caps for the MrBeast style
+  ["Permanent Marker", "PermanentMarker-Regular.ttf", "100 900"],
+  ["Bowlby One", "BowlbyOne-Regular.ttf", "100 900"],
+  ["Barlow Condensed", "BarlowCondensed-Bold.ttf", "100 900"],
+  ["Pinyon Script", "PinyonScript-Regular.ttf", "100 900"],
   // Not user-selectable: getFontStack appends it as the RTL fallback. The bold
   // static file stands in for every weight.
   ["Noto Sans Arabic", "NotoSansArabic-Bold.ttf", "100 900"],
@@ -69,6 +73,10 @@ export const SUBTITLE_FONTS: Record<string, string> = {
   "Bebas Neue": "'Bebas Neue', Impact, sans-serif",
   "IM Fell English": "'IM Fell English', Georgia, serif",
   "Shantell Sans": "'Shantell Sans', 'Comic Sans MS', sans-serif",
+  "Permanent Marker": "'Permanent Marker', 'Comic Sans MS', cursive",
+  "Bowlby One": "'Bowlby One', Impact, sans-serif",
+  "Barlow Condensed": "'Barlow Condensed', Impact, sans-serif",
+  "Pinyon Script": "'Pinyon Script', 'Snell Roundhand', cursive",
   Verdana: "Verdana, Geneva, sans-serif",
   Arial: "Arial, Helvetica, sans-serif",
   Impact: "Impact, Haettenschweiler, sans-serif",
