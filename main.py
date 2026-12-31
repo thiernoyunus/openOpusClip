@@ -27,6 +27,7 @@ from ffmpeg_utils import concat_command, lock_folder, video_codec_args, write_co
 from gemini_models import DEFAULT_GEMINI_MODEL
 import failures
 import llm
+import edit_style
 import trailer_story
 from llm import classify_provider_error, get_gemini_retry_delay, is_temporary_error
 
@@ -58,7 +59,7 @@ PIPELINE_FAILURE_CODES = frozenset({
     'clip_processing_error', 'source_unreadable', 'reframe_error',
     'ffmpeg_cut_error', 'ffmpeg_reframe_error', 'ffmpeg_concat_error',
     'ffmpeg_merge_error', 'metadata_missing', 'youtube_auth_required', 'process_exit',
-    'backend_execution_error', 'unknown',
+    'backend_execution_error', 'no_speaker', 'video_too_long', 'unknown',
 })
 _DIAGNOSTIC_VALUE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$')
 
@@ -2778,6 +2779,14 @@ def get_trailers(transcript_result, video_duration, pace='standard', title='', n
     which says what this yields). Raises ClipAnalysisError when the episode could
     not be read (no silent fallback)."""
     lo, hi, target = TRAILER_PACE_PRESETS.get(pace, TRAILER_PACE_PRESETS['standard'])
+    return trailer_story.make_trailers(
+        _json_asker(max_retries, debug_dir), _timed_words(transcript_result), video_duration, target, lo, hi,
+        title=title, notes=notes, language=transcript_result.get('language'), count=count, made=made)
+
+
+def _json_asker(max_retries=3, debug_dir=None):
+    """ask(prompt, parse, goal) with the chosen AI. parse gets the decoded JSON and
+    may raise ValueError for a reply that cannot be used."""
     ai, client = _open_ai()
 
     def ask(prompt, parse, goal):
@@ -2790,9 +2799,7 @@ def get_trailers(transcript_result, video_duration, pace='standard', title='', n
                 raise ReplyShapeError(str(e))
         return _ask_ai_json(ai, client, prompt, read, goal, max_retries, debug_dir)
 
-    return trailer_story.make_trailers(
-        ask, _timed_words(transcript_result), video_duration, target, lo, hi,
-        title=title, notes=notes, language=transcript_result.get('language'), count=count, made=made)
+    return ask
 
 
 def snap_pieces(pieces, fps):
@@ -3107,6 +3114,114 @@ def build_trailer(input_video, output_dir, base, trailer, fps, aspect_ratio, sma
     }
 
 
+# Small captions on the speaker's chest, below the style's own big words.
+_CAPTIONS = {
+    'template': 'dynamic-minimal',
+    'animation': 'none',
+    'captionAnimation': 'none',
+    'fontFamily': 'Inter Tight',
+    'fontSize': 50,
+    'fontWeight': 800,
+    'fontColor': '#FFFFFF',
+    'highlightColor': '#9BFF00',
+    'borderColor': '#0C0907',
+    'borderWidth': 0,
+    'bgColor': '#000000',
+    'bgOpacity': 0,
+}
+# style: (how high the captions stand, what differs from the ones above)
+STYLE_CAPTIONS = {
+    'editorial-grid': (0.73, {}),
+    'amber-studio': (0.79, {'fontFamily': 'Inter', 'fontWeight': 700, 'highlightColor': '#FF9A3C'}),
+    'teal-dusk': (0.79, {'fontWeight': 700, 'fontSize': 46, 'fontColor': '#FBF3E6', 'highlightColor': '#FFC562', 'bgColor': '#0B2E33', 'bgOpacity': 0.94}),
+    'crimson-noir': (0.79, {'fontFamily': 'Inter', 'fontSize': 56, 'highlightColor': '#FFFFFF', 'bgColor': '#E8152E', 'bgOpacity': 1, 'maxWords': 1}),
+    'marigold': (0.79, {'fontWeight': 700, 'highlightColor': '#FFCD30'}),
+}
+
+
+def make_styled_video(input_video, output_dir, video_title, transcript, duration, style, aspect_ratio, notes=''):
+    """Edit the whole video in an editing style. It becomes clip 1 of the project:
+    the editor's source, the cut-out speaker, the empty room and a framing.json
+    that holds the cuts and the graphics. Nothing is baked in."""
+    base = os.path.join(output_dir, f"{video_title}_clip_1")
+    source, cutout, room = f"{base}_source.mp4", f"{base}_cutout.webm", f"{base}_room.jpg"
+    if duration > edit_style.MAX_SECONDS:
+        raise PipelineFailure('analyze', 'video_too_long', f"The video is {duration / 60:.0f} minutes long.")
+
+    report_stage("analyze", "start")
+    words = _timed_words(transcript)
+    if not words:
+        raise PipelineFailure('analyze', 'no_speech', "The transcript has no words.")
+    plan = edit_style.plan(_json_asker(debug_dir=output_dir), words, duration, notes=notes, language=transcript.get('language'))
+    kept = sum(e - s for s, e in plan['keep'])
+    print(f"🎨 {len(plan['moments'])} graphics; {duration - kept:.1f}s of pauses and retakes cut out of {duration:.1f}s.")
+    report_stage("analyze", "done")
+
+    report_stage("extract", "start")
+    # 1080p at up to 30 frames a second is all a phone video shows, and every
+    # frame has to be cut out. A steady frame rate keeps the two files in step.
+    fps = cv2.VideoCapture(input_video).get(cv2.CAP_PROP_FPS) or 30.0
+    fps = fps if fps <= 31 else fps / 2 if fps <= 62 else 30.0
+    command = _cut_command(input_video, 0, duration, source)
+    command[command.index('-vf') + 1] = (
+        f"fps={fps:.6f},scale=w='if(gt(iw,ih),-2,trunc(min(1080,iw)/2)*2)':h='if(gt(iw,ih),trunc(min(1080,ih)/2)*2,-2)'")
+    run_logged_command(command, "Preparing the video", source, check=True,
+                       failure_stage='extract', failure_code='ffmpeg_cut_error')
+    print("✂️  Cutting you out of the background...")
+    try:
+        person = edit_style.cut_out(source, cutout, room, style, progress=lambda n, total: print(f"   {n} of {total} frames", flush=True))
+    except edit_style.NoSpeaker as e:
+        raise PipelineFailure('extract', 'no_speaker', str(e)) from e
+    report_stage("extract", "done")
+
+    # The usual framing too: it is what shows when the style is switched off.
+    draft, plan_path = f"{base}_temp_framing.json", f"{base}.finish.json"
+    process_video_to_vertical(source, f"{base}.mp4", framing_output_path=draft, aspect_ratio=aspect_ratio,
+                              analysis_only=True, finish_plan_path=plan_path)
+    with open(plan_path) as f:
+        save_cover(source, json.load(f), f"{base}.cover.jpg")
+    with open(draft) as f:
+        framing = json.load(f)
+    fps, total = framing['source']['fps'], framing['source']['durationFrames']
+
+    def frame(seconds):
+        return min(total, max(0, int(round(seconds * fps))))
+
+    edges = [0] + [x for s, e in plan['keep'] for x in (frame(s), frame(e))] + [total]
+    framing['cuts'] = [{'startFrame': a, 'endFrame': b} for a, b in zip(edges[::2], edges[1::2]) if b > a]
+    framing['look'] = {
+        'style': style, 'cutout': os.path.basename(cutout), 'room': os.path.basename(room), 'person': person,
+        'moments': [
+            {'id': f"m{n + 1}", 'startFrame': frame(m['start']), 'endFrame': frame(m['end']), 'cues': [frame(c) for c in m['cues']],
+             **{k: v for k, v in m.items() if k not in ('from', 'to', 'start', 'end', 'cues')}}
+            for n, m in enumerate(plan['moments'])],
+    }
+    framing['subtitles'] = {
+        'captions': [
+            {'text': w['word'].strip(), 'startMs': round(float(w['start']) * 1000), 'endMs': round(float(w['end']) * 1000)}
+            for i, w in enumerate(plan['words']) if i not in plan['dropped'] and not w.get('filler')],
+        'position': 'bottom', 'x': 0.5, 'y': STYLE_CAPTIONS[style][0], 'style': {**_CAPTIONS, **STYLE_CAPTIONS[style][1]},
+    }
+    framing['transitions'] = {'fadeIn': False, 'fadeOut': False, 'cutCrossfade': False}
+    # An edited clip is always drawn by the render service, never the plain finish plan.
+    framing['editedAt'] = time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime())
+
+    metadata_file = os.path.join(output_dir, f"{video_title}_metadata.json")
+    with open(metadata_file + '.tmp', 'w') as f:
+        json.dump({
+            'shorts': [{'start': 0, 'end': duration, 'viral_hook_text': '', 'video_title_for_youtube_short': video_title,
+                        'video_description_for_tiktok': '', 'video_description_for_instagram': ''}],
+            'transcript': transcript, 'cost_analysis': _trailer_cost(plan['costs']),
+            'editing_style': {'style': style, 'notes': notes},
+        }, f, indent=2)
+    os.replace(metadata_file + '.tmp', metadata_file)
+    with open(draft, 'w') as f:
+        json.dump(framing, f)
+    for path in (source, cutout, room, draft):
+        flush_to_disk(path)
+    os.replace(draft, f"{base}.framing.json")  # last: a clip with a framing file is finished
+
+
 RESUME_FILE = "resume.json"
 RESUME_TRANSCRIPT_FILE = "resume_transcript.json"
 
@@ -3286,7 +3401,8 @@ if __name__ == '__main__':
     parser.add_argument('--trim-start', type=float, default=None, help="Don't-clip mode: start of the range to process (seconds).")
     parser.add_argument('--trim-end', type=float, default=None, help="Don't-clip mode: end of the range to process (seconds).")
     parser.add_argument('--aspect-ratio', choices=sorted(ASPECT_PRESETS), default='9:16', help="Output aspect ratio.")
-    parser.add_argument('--mode', choices=['normal', 'trailer', 'translate'], default='normal', help="Processing mode: 'normal' viral clips, 'trailer' (Diary-of-a-CEO cold-open), or 'translate' (whole video, translated TV-style subtitles; no clipping).")
+    parser.add_argument('--mode', choices=['normal', 'trailer', 'translate', 'style'], default='normal', help="Processing mode: 'normal' viral clips, 'trailer' (Diary-of-a-CEO cold-open), 'translate' (whole video, translated TV-style subtitles; no clipping), or 'style' (whole video, edited in an editing style).")
+    parser.add_argument('--editing-style', choices=edit_style.STYLES, default=edit_style.STYLES[0], help="Style mode: the look of the edit.")
     parser.add_argument('--source-language', type=str, default='auto', help="Translate mode: the spoken language ('auto' to detect).")
     parser.add_argument('--target-language', type=str, default='English', help="Translate mode: the language to translate the subtitles into.")
     parser.add_argument('--translate-notes', type=str, default='', help="Translate mode: extra instructions or a glossary for the translator.")
@@ -3341,6 +3457,8 @@ if __name__ == '__main__':
     if args.mode == 'translate':
         # Lets the dashboard show the translate checklist (no clip steps).
         print("📍 OPENSHORTS_MODE:translate", flush=True)
+    elif args.mode == 'style':
+        print("📍 OPENSHORTS_MODE:style", flush=True)
     
     output_dir = args.output or os.path.dirname(args.input or '') or '.'
     os.makedirs(output_dir, exist_ok=True)
@@ -3529,6 +3647,24 @@ if __name__ == '__main__':
 
         total_time = time.time() - script_start_time
         print(f"\n⏱️  Total execution time: {total_time:.2f}s")
+        report_stage("finalize", "done")
+        sys.exit(0)
+
+    # Style mode: the whole video, edited in one look.
+    if args.mode == 'style':
+        try:
+            make_styled_video(input_video, output_dir, video_title, transcript, duration,
+                              args.editing_style, args.aspect_ratio, notes=args.moment_prompt.strip())
+        except PipelineFailure as e:
+            report_failure(e.stage, e.code, e.provider, e.model)
+            print(f"❌ The edit failed: {e}")
+            sys.exit(2)
+        except Exception as e:
+            fail_analysis(e, "The edit")
+        report_stage("finalize", "start")
+        retain_or_cleanup_original(input_video, output_dir, source_owned)
+        clear_resume_checkpoint(output_dir)
+        print(f"\n⏱️  Total execution time: {time.time() - script_start_time:.2f}s")
         report_stage("finalize", "done")
         sys.exit(0)
 

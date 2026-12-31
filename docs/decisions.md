@@ -33,6 +33,26 @@ How things work today is in the code.
 - **Emotion scoring was never built.** The plan was to run `emotion2vec+ large` locally on
   3-second windows and pass the peaks to the prompt as hints. Hume's API has shut down.
 
+## Edit Styles
+
+- **A style is one whole look**: set, type, graphics and where the speaker stands. In AI Video
+  Library, where Editorial Grid comes from, that is a "theme" and one graphic is an
+  "animation". The user picks a style; the AI only picks which graphic goes where and its words.
+- **Redrawn in Remotion instead of shipping the library's GSAP pages.** GSAP's licence limits
+  use in some no-code animation tools, and one renderer keeps preview and export the same.
+- **Graphics are data** (`framing.look.moments`), so a word can be fixed without a new AI run.
+- **The speaker's shadow and grade are in the cut-out file.** As CSS filters they took 60% of
+  the export time (795 ms a frame before, 237 ms after).
+- **The cut-out model sees a square around the speaker.** On the whole wide picture it left
+  pieces of the chair behind.
+- **Amber Studio, Teal Dusk, Crimson Noir and Marigold keep the speaker's own room**, blurred and
+  moving with them: a wall that stood still while they moved showed their chair without them.
+- **The style's light is in the cut-out and the room file**, so a finished project keeps its style;
+  another style is a new run.
+- **Every second short headline stands behind the speaker's head** in those four. Which ones is
+  saved per graphic, so deleting one doesn't move the others.
+- **A figure is only shown when it was said.** The code turns any other into a headline.
+
 ## Podcast trailer
 
 Lessons from comparing our output with three real *Diary of a CEO* intros:

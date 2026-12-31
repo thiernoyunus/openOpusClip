@@ -51,9 +51,14 @@ export function isTranslateProject(p) {
   return p?.kind === 'translate';
 }
 
-// Projects owned by a tool page (Trailer, Translate), not the Clip Generator.
+// A project belongs to the Edit Styles page when tagged kind:'style'.
+export function isStyleProject(p) {
+  return p?.kind === 'style';
+}
+
+// Projects owned by a tool page (Trailer, Translate, Edit Styles), not the Clip Generator.
 export function isToolProject(p) {
-  return isTrailerProject(p) || isTranslateProject(p);
+  return isTrailerProject(p) || isTranslateProject(p) || isStyleProject(p);
 }
 
 export function updateProject(id, patch) {
@@ -107,6 +112,8 @@ const STAGES = [
   { key: 'extract', label: 'Cutting and reframing clips', clipsOnly: true },
   { key: 'finalize', label: 'Finalizing' },
 ];
+// What two of the steps do in an Edit Styles job.
+const STYLE_LABELS = { analyze: 'Planning the edit', extract: 'Cutting you out of the background' };
 const STAGE_RE = /OPENSHORTS_STAGE:([a-z]+):(start|done)/i;
 const MODEL_RE = /OPENSHORTS_MODEL_DOWNLOAD:(start|done)/i;
 
@@ -182,11 +189,12 @@ export function stagesFromLogs(logs, status) {
   // Translate jobs announce themselves (OPENSHORTS_MODE:translate): they have
   // no clip steps, and a translate step instead.
   const translating = (logs || []).some((l) => String(l || '').includes('OPENSHORTS_MODE:translate'));
+  const styling = (logs || []).some((l) => String(l || '').includes('OPENSHORTS_MODE:style'));
   const rows = STAGES
     .filter((s) => !s.optional || started.has(s.key))
     // Clip jobs with "Translate captions" on also run the translate step.
     .filter((s) => (translating ? !s.clipsOnly : !s.translateOnly || started.has(s.key)))
-    .map((s) => ({ ...s }));
+    .map((s) => ({ ...s, label: (styling && STYLE_LABELS[s.key]) || s.label }));
 
   // The furthest row the job has touched.
   let reached = -1;
@@ -205,7 +213,7 @@ export function stagesFromLogs(logs, status) {
     rows[reached + 1].state = status === 'error' ? 'failed' : 'active';
   }
   const clips = rows.find((r) => r.key === 'extract');
-  if (clips && reframed > 0 && clips.state === 'active') {
+  if (clips && !styling && reframed > 0 && clips.state === 'active') {
     clips.label = `${clips.label} (${reframed} done)`;
   }
   return rows;

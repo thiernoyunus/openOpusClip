@@ -3,8 +3,8 @@ import { getApiUrl } from '../config';
 
 // The video someone picked: a link or local files. Draw it with VideoSourcePicker.
 // `source` is what submitJob takes (the first file), or null when nothing is picked.
-export function useVideoSource() {
-  const [mode, setMode] = useState('url'); // 'url' | 'file'
+export function useVideoSource(startMode = 'url') {
+  const [mode, setMode] = useState(startMode); // 'url' | 'file'
   const [url, setUrl] = useState('');
   const [files, setFiles] = useState([]);
   const [urlEnabled, setUrlEnabled] = useState(true);

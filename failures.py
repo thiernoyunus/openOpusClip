@@ -73,6 +73,13 @@ _MESSAGES = {
                               "This video needs a signed-in YouTube viewer. Your sign-in stays on this computer."),
     "input_missing": ("The video file is gone",
                       "It was moved or deleted. Start again with the original video."),
+    # Editing styles
+    "no_speaker": ("No one was found facing the camera",
+                   "Editing styles work on a video of one person talking to the camera. "
+                   "Use a video where their face is clear most of the time."),
+    "video_too_long": ("This video is too long for an editing style",
+                       "Editing styles take videos of up to 20 minutes. Use a shorter video, or make clips "
+                       "of this one first."),
     # Turning speech into text
     "transcription_error": ("The speech could not be turned into text",
                             "Try again. If it keeps happening, start again with another transcription choice."),

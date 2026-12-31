@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
-import { Loader2, AlertCircle, Captions, Crosshair, Sparkles, Type, Clapperboard, ChevronRight, ChevronDown, Check, Smartphone } from 'lucide-react';
+import { Loader2, AlertCircle, Captions, Crosshair, Sparkles, Type, Clapperboard, ChevronRight, ChevronDown, Check, Smartphone, Wand2 } from 'lucide-react';
 import { getApiUrl } from '../../config';
 import useEditorState, { defaultSubtitleConfig, loadDefaultCaptionStyle, LAYOUT_LABEL, LAYOUT_PANELS } from './useEditorState';
 import { tracksInClip } from './clipTracks';
-import { outputDurationFrames, outputToSource, placedClips } from '@remotion-src/lib/edl';
+import { outputDurationFrames, outputToSource, placedClips, sourceToOutputAll } from '@remotion-src/lib/edl';
 import EditorTopBar from './EditorTopBar';
 import EditorCanvas, { EDITOR_FPS } from './EditorCanvas';
 import useEscape from './useEscape';
@@ -14,6 +14,7 @@ import TranscriptPanel from './TranscriptPanel';
 import CaptionsPanel from './CaptionsPanel';
 import TransitionsPanel from './TransitionsPanel';
 import TextPanel from './TextPanel';
+import GraphicsPanel from './GraphicsPanel';
 import MediaPanel from './MediaPanel';
 import ExtendClipModal from './ExtendClipModal';
 import { getPhase, runTourPhase, stopTour } from '../../lib/platformTour.js';
@@ -39,6 +40,8 @@ const TABS = [
     { id: 'transitions', label: 'Transitions', icon: Sparkles },
     { id: 'text', label: 'Text', icon: Type },
 ];
+// Only for a video made with an editing style.
+const STYLED_TABS = [{ id: 'graphics', label: 'Graphics', icon: Wand2 }, ...TABS];
 
 
 const SOCIAL_PREVIEW_KEY = 'editor_social_preview';
@@ -339,7 +342,10 @@ export default function EditorView({ clip, index, jobId, onClose, onExported, si
         const subCaptions = state.framing?.subtitles?.captions;
         if (subCaptions) setCaptions(subCaptions);
     }, [state.framing?.subtitles?.captions]);
-    const [activeTab, setActiveTab] = useState('captions');
+    const [chosenTab, setActiveTab] = useState(null);
+    // A video made with an editing style opens on its graphics.
+    const activeTab = chosenTab ?? (state.framing?.look ? 'graphics' : 'captions');
+    const [graphicFocus, setGraphicFocus] = useState(null);
     // Which media asset a timeline click asked the Media panel to focus.
     const [mediaFocus, setMediaFocus] = useState(null);
     // Right tool panel is collapsed by default (max canvas space); a rail click
@@ -499,11 +505,12 @@ export default function EditorView({ clip, index, jobId, onClose, onExported, si
     // for a specific media block, focus its inspector directly. A fresh object
     // each call so re-clicking the same asset still re-triggers the panel.
     const handleSelectTrackItem = useCallback((kind, id = null) => {
-        const tab = { text: 'text', broll: 'media', audio: 'media', transitions: 'transitions' }[kind];
+        const tab = { text: 'text', graphics: 'graphics', broll: 'media', audio: 'media', transitions: 'transitions' }[kind];
         if (!tab) return;
         if (tab === 'media') {
             setMediaFocus(id ? { track: kind === 'audio' ? 'audio' : 'overlay', id, nonce: Date.now() } : null);
         }
+        if (tab === 'graphics') setGraphicFocus(id);
         setActiveTab(tab);
         setPanelOpen(true);
     }, []);
@@ -642,6 +649,12 @@ export default function EditorView({ clip, index, jobId, onClose, onExported, si
         () => (framing ? outputToSource(framing, playerRef.current?.getCurrentFrame() ?? 0, EDITOR_FPS) : 0),
         [framing]
     );
+
+    const seekToSourceFrame = useCallback((frame) => {
+        const [at] = sourceToOutputAll(framing, frame, EDITOR_FPS);
+        if (at !== undefined) playerRef.current?.seekTo(at);
+    }, [framing]);
+    const tabs = framing?.look ? STYLED_TABS : TABS;
 
     // The clip currently under the playhead (output frame) — used by the per-clip
     // caption-placement controls. Falls back to the first clip.
@@ -807,7 +820,7 @@ export default function EditorView({ clip, index, jobId, onClose, onExported, si
                                 <div data-editor-tool-panel className="w-[320px] shrink-0 my-2 mr-1.5 rounded-xl border border-white/[0.06] bg-[#121214] shadow-2xl shadow-black/60 flex flex-col min-h-0 overflow-hidden">
                                     <div className="flex items-center justify-between h-10 pl-3.5 pr-1.5 border-b border-white/[0.06] shrink-0">
                                         <span className="text-[12px] font-semibold text-zinc-100 tracking-tight">
-                                            {(TABS.find((t) => t.id === activeTab) || {}).label}
+                                            {(tabs.find((t) => t.id === activeTab) || {}).label}
                                         </span>
                                         <button
                                             type="button"
@@ -822,6 +835,9 @@ export default function EditorView({ clip, index, jobId, onClose, onExported, si
                                     <div className="flex-1 overflow-y-auto custom-scrollbar">
                                         {activeTab === 'captions' && (
                                             <CaptionsPanel framing={framing} captions={captions} dispatch={dispatch} captionScope={captionScope} setCaptionScope={setCaptionScope} getCurrentClipId={getCurrentClipId} playerRef={playerRef} />
+                                        )}
+                                        {activeTab === 'graphics' && framing.look && (
+                                            <GraphicsPanel framing={framing} dispatch={dispatch} getCurrentSourceFrame={getCurrentSourceFrame} seekToSourceFrame={seekToSourceFrame} focusId={graphicFocus} />
                                         )}
                                         {activeTab === 'text' && (
                                             <TextPanel framing={framing} dispatch={dispatch} getCurrentSourceFrame={getCurrentSourceFrame} />
@@ -840,7 +856,7 @@ export default function EditorView({ clip, index, jobId, onClose, onExported, si
                         {/* Vertical icon-only rail (far right edge). Clicking the
                             active tool collapses the panel; any other opens it. */}
                         <EditorToolRail
-                            tabs={TABS}
+                            tabs={tabs}
                             activeId={panelOpen ? activeTab : null}
                             onSelect={handleToolSelect}
                         />

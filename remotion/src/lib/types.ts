@@ -419,6 +419,48 @@ export interface AudioItem {
   fadeOutSec?: number; // default 0
 }
 
+// --- Editing styles (see lib/editingStyle.ts) ---
+export type StyleMomentKind =
+  | "headline" | "list" | "card" | "number" | "steps" | "compare" | "radar" | "follow";
+
+/** One graphic of an editing style, tied to the words spoken under it. */
+export interface StyleMoment {
+  id: string;
+  kind: StyleMomentKind;
+  startFrame: number; // SOURCE frames, EDL-mapped
+  endFrame: number;
+  /** Source frames at which the parts come on: the accent, or each item. */
+  cues?: number[];
+  title?: string;
+  accent?: string; // the key word, in the style's colour
+  detail?: string;
+  button?: string;
+  value?: string; // "$4.5M"
+  items?: string[];
+  /** Headline: the first words stand behind the speaker (not in Editorial Grid, where they always do). */
+  behind?: boolean;
+  /** "bad" turns the picture red: something went wrong. */
+  tone?: "good" | "bad" | "neutral";
+}
+
+/** Where the speaker's head is in the source, 0-1 of its width and height. */
+export interface LookPerson {
+  cx: number;
+  top: number;
+  headHeight: number;
+}
+
+export interface EditingLook {
+  style: "editorial-grid" | "amber-studio" | "teal-dusk" | "crimson-noir" | "marigold";
+  /** Files next to the clip's source: the cut-out speaker and the empty room. */
+  cutout: string;
+  room: string;
+  person: LookPerson;
+  moments: StyleMoment[];
+  /** Switched off in the editor: show the plain video. */
+  hidden?: boolean;
+}
+
 export interface FramingConfig {
   version: number;
   source: FramingSource;
@@ -464,6 +506,8 @@ export interface FramingConfig {
    * migration would otherwise silently drop.
    */
   sourceVolume?: number;
+  /** An editing style. While set, it draws the picture instead of the layouts. */
+  look?: EditingLook | null;
 }
 
 // --- Main composition props ---
