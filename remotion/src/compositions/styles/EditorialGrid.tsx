@@ -1,14 +1,11 @@
 import React from "react";
-import { AbsoluteFill, Sequence, useCurrentFrame, useVideoConfig } from "remotion";
-import { Audio, Video } from "@remotion/media";
-import type { EditingLook, FramingConfig, StyleMoment } from "../lib/types";
-import { placedClips } from "../lib/edl";
-import { PREMOUNT_FRAMES, useNearPlayhead } from "../lib/nearPlayhead";
-import { isRTL } from "../lib/rtl";
+import { AbsoluteFill } from "remotion";
+import { isRTL } from "../../lib/rtl";
 import {
-  CAP, CAP_TOP, FRAME, STAGE_H, STAGE_W, backOut, clamp, cueTime, expoOut, fitLine, hasWidths, inOut, isStacked, listAbove,
-  letterWidth, lineWidth, mix, mixShot, momentAt, placeMoments, ramp, rawShot, shotBox, shotFor, smooth, type PlacedMoment,
-} from "../lib/editingStyle";
+  CAP, CAP_TOP, FRAME, backOut, clamp, cueTime, fitLine, hasWidths, inOut, isStacked, listAbove, letterWidth, lineWidth, mix, ramp,
+  shotFor, smooth,
+} from "../../lib/editingStyle";
+import { Cross, Pointer, Tick, at, leaving, pressing, shake, upper, type Box, type RoomProps, type SceneProps, type Scenes, type StyleDef } from "./kit";
 
 /**
  * The "Editorial Grid" editing style: the speaker, cut out of their room, in a
@@ -27,15 +24,7 @@ const INK = "#141004";
 const ANTON = "'Anton', 'Noto Sans Arabic', Impact, sans-serif";
 const TIGHT = "'Inter Tight', 'Inter', 'Noto Sans Arabic', Arial, sans-serif";
 
-type Box = { x: number; y: number; w: number; h: number };
 type Tone = "white" | "lime" | "red";
-interface SceneProps { m: StyleMoment; cues: number[]; t: number; dur: number; aspect: number }
-
-const at = (b: Box): React.CSSProperties => ({ position: "absolute", left: b.x, top: b.y, width: b.w, height: b.h });
-const upper = (s?: string) => (s ?? "").trim().toLocaleUpperCase();
-/** 1 while the moment is on, falling to 0 over its last 0.18 s. */
-const leaving = (t: number, dur: number) => clamp((dur - t) / 0.18);
-
 const GRADIENT: Record<Tone, string> = {
   white: "linear-gradient(180deg, #fff 21%, #fbf7f2 52%, #d9d0c7 78%)",
   lime: "linear-gradient(180deg, #a6ff14 21%, #8cf000 78%)",
@@ -128,20 +117,6 @@ const Glass: React.FC<React.PropsWithChildren<{ box: Box; bad?: number; radius?:
   </div>
 );
 
-const Tick: React.FC<{ size: number; color?: string; draw?: number }> = ({ size, color = INK, draw = 1 }) => (
-  <svg viewBox="0 0 24 24" width={size} height={size} fill="none" stroke={color} strokeWidth={4} strokeLinecap="round" strokeLinejoin="round">
-    <path d="m4 13 5 5L20 6" pathLength={1} strokeDasharray="1 1" strokeDashoffset={1 - draw} />
-  </svg>
-);
-const Cross: React.FC<{ size: number; color?: string }> = ({ size, color = "#fff" }) => (
-  <svg viewBox="0 0 24 24" width={size} height={size} fill="none" stroke={color} strokeWidth={4} strokeLinecap="round">
-    <path d="M5 5l14 14M19 5 5 19" />
-  </svg>
-);
-
-/** One shake, for a card that just got blocked. */
-const shake = (t: number, hit: number) => (t < hit || t > hit + 0.35 ? 0 : Math.sin((t - hit) * 55) * 12 * (1 - (t - hit) / 0.35));
-
 // ------------------------------------------------------------- the moments
 const Headline: React.FC<SceneProps> = ({ m, cues, t, dur }) => {
   const stacked = isStacked(m);
@@ -180,7 +155,7 @@ const List: React.FC<SceneProps> = ({ m, cues, t, dur, aspect }) => {
           <div key={i} style={{ position: "absolute", left: above ? 150 : 54, top: first + i * pitch, opacity: clamp(k * 1.4) * on, transform: `translateX(${(1 - k) * -260}px)` }}>
             <Glass box={{ x: 0, y: 0, w: width, h }} radius={30}>
               <div style={{ position: "absolute", left: 22, top: (h - 72) / 2, width: 72, height: 72, borderRadius: 20, display: "grid", placeItems: "center", background: m.tone === "bad" ? RED : LIME, transform: `scale(${backOut(lit)})` }}>
-                {m.tone === "bad" ? <Cross size={40} /> : <Tick size={44} draw={lit} />}
+                {m.tone === "bad" ? <Cross size={40} /> : <Tick size={44} color={INK} draw={lit} />}
               </div>
               <div style={{ position: "absolute", left: 118, right: 24, top: 0, bottom: 0, display: "flex", alignItems: "center" }}>
                 <Fit text={item} width={width - 150} size={50} />
@@ -217,7 +192,7 @@ const Card: React.FC<SceneProps> = ({ m, cues, t, dur }) => {
               background: bad > 0.5 ? RED : LIME, color: bad > 0.5 ? "#fff" : INK, transform: `scale(${backOut(ramp(t, m.tone === "bad" ? 0.35 : turn, 0.35, (x) => x))})`, transformOrigin: "0 50%",
             }}
           >
-            {bad > 0.5 ? <Cross size={46} /> : <Tick size={50} draw={ramp(t, m.tone === "bad" ? 0.45 : turn + 0.1, 0.3)} />}
+            {bad > 0.5 ? <Cross size={46} /> : <Tick size={50} color={INK} draw={ramp(t, m.tone === "bad" ? 0.45 : turn + 0.1, 0.3)} />}
             <Fit text={upper(pill)} width={640} size={62} font="anton" />
           </div>
         )}
@@ -320,7 +295,7 @@ const Compare: React.FC<SceneProps> = ({ m, cues, t, dur }) => {
           <div key={i} style={{ position: "absolute", left: 72, top: 310 + i * 290, opacity: clamp(k * 1.5), transform: `translateX(${(1 - k) * (good ? 300 : -300)}px)` }}>
             <Glass box={{ x: 0, y: 0, w: 936, h: 250 }} bad={good ? 0 : mark}>
               <div style={{ position: "absolute", left: 40, top: 55, width: 140, height: 140, borderRadius: 40, display: "grid", placeItems: "center", background: good ? LIME : RED, transform: `scale(${backOut(mark)})` }}>
-                {good ? <Tick size={88} draw={mark} /> : <Cross size={78} />}
+                {good ? <Tick size={88} color={INK} draw={mark} /> : <Cross size={78} />}
               </div>
               <div style={{ position: "absolute", left: 220, right: 36, top: 0, bottom: 0, display: "flex", alignItems: "center" }}>
                 <Fit text={upper(item)} width={670} size={112} font="anton" />
@@ -377,14 +352,7 @@ const Radar: React.FC<SceneProps> = ({ m, cues, t, dur }) => {
 
 const Follow: React.FC<SceneProps> = ({ m, cues, t, dur }) => {
   const k = ramp(t, 0.05, 0.5);
-  const click = Math.max(0.9, cueTime(cues, 0, 1, dur));
-  const pressed = t >= click;
-  const travel = ramp(t, Math.max(0.3, click - 0.65), 0.6, inOut);
-  const press = pressed ? 1 - 0.08 * Math.max(0, 1 - (t - click) / 0.22) : 1;
-  const ring = clamp((t - click) / 0.6);
-  const button = m.button || "Subscribe";
-  // English gets its own second state; other languages keep their word with a tick.
-  const label = pressed && /^subscribe$/i.test(button) ? "Subscribed" : pressed && /^follow$/i.test(button) ? "Following" : button;
+  const { pressed, travel, squeeze, ring, draw, label } = pressing(t, cues, dur, m.button || "Subscribe");
   return (
     <div style={{ position: "absolute", inset: 0, opacity: clamp(k * 1.5) * leaving(t, dur) }}>
       <div style={{ position: "absolute", inset: 0, transform: `translateY(${(1 - k) * -260}px)` }}>
@@ -399,27 +367,22 @@ const Follow: React.FC<SceneProps> = ({ m, cues, t, dur }) => {
         <div
           style={{
             ...at({ x: 138, y: 526, w: 804, h: 116 }), borderRadius: 60, display: "flex", alignItems: "center", justifyContent: "center", gap: 20,
-            background: pressed ? LIME : "#fff", color: INK, transform: `scale(${press})`, boxShadow: pressed ? "0 0 60px rgba(140,240,0,.5)" : "none",
+            background: pressed ? LIME : "#fff", color: INK, transform: `scale(${squeeze})`, boxShadow: pressed ? "0 0 60px rgba(140,240,0,.5)" : "none",
           }}
         >
-          {pressed && <Tick size={58} draw={ramp(t, click, 0.3)} />}
+          {pressed && <Tick size={58} color={INK} draw={draw} />}
           <Fit text={upper(label)} width={640} size={68} font="anton" />
         </div>
         {ring > 0 && ring < 1 && (
           <div style={{ ...at({ x: 138 - ring * 60, y: 526 - ring * 60, w: 804 + ring * 120, h: 116 + ring * 120 }), borderRadius: 120, border: `5px solid ${LIME}`, opacity: 1 - ring }} />
         )}
-        <svg
-          viewBox="0 0 24 24" width={96} height={96}
-          style={{ position: "absolute", left: mix(1010, 760, travel), top: mix(980, 590, travel), opacity: clamp(travel * 4), transform: `scale(${press})`, filter: "drop-shadow(0 8px 14px rgba(0,0,0,.6))" }}
-        >
-          <path d="M5 2.5 19.5 14l-6.4.7 3.7 6.6-2.8 1.5-3.6-6.7L5.6 21z" fill="#fff" stroke="#141004" strokeWidth={1.4} strokeLinejoin="round" />
-        </svg>
+        <Pointer size={96} style={{ left: mix(1010, 760, travel), top: mix(980, 590, travel), opacity: clamp(travel * 4), transform: `scale(${squeeze})` }} />
       </div>
     </div>
   );
 };
 
-const SCENES: Record<StyleMoment["kind"], React.FC<SceneProps>> = {
+const SCENES: Scenes = {
   headline: Headline, list: List, card: Card, number: Figure, steps: Steps, compare: Compare, radar: Radar, follow: Follow,
 };
 
@@ -427,7 +390,7 @@ const SCENES: Record<StyleMoment["kind"], React.FC<SceneProps>> = {
 const GRID = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='72' height='72'%3E%3Cpath d='M36 0v72M0 36h72' stroke='%23fff0de' stroke-opacity='.13' stroke-width='1.4'/%3E%3Cpath d='M29.5 36h13M36 29.5v13' stroke='%23fff0de' stroke-opacity='.30' stroke-width='2.4'/%3E%3C/svg%3E")`;
 const GRAIN = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='300'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.8' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .5 0 0 0 0 .5 0 0 0 0 .5 0 0 0 1.4 -.35'/%3E%3C/filter%3E%3Crect width='300' height='300' filter='url(%23n)'/%3E%3C/svg%3E")`;
 
-const Room: React.FC<{ room: string; time: number; bad: number; open: number }> = ({ room, time, bad, open }) => {
+const Room: React.FC<RoomProps> = ({ room, time, bad, open }) => {
   const reach = open * 2400;
   const mask = open < 1 ? `radial-gradient(circle at 48% 34%, #000 ${reach - 420}px, transparent ${reach}px)` : undefined;
   // The room keeps drifting for the whole video, however long it is.
@@ -455,101 +418,30 @@ const Room: React.FC<{ room: string; time: number; bad: number; open: number }> 
   );
 };
 
-/** A file that lies next to the clip's source video. */
-const besideSource = (src: string, file: string) => src.replace(/[^/]*$/, "") + encodeURIComponent(file);
-
-/** Seconds of the untouched recording before the set opens up. */
-const RAW = 0.5;
-
-export const EditorialGrid: React.FC<{ src: string; framing: FramingConfig; look: EditingLook }> = ({ src, framing, look }) => {
-  const frame = useCurrentFrame();
-  const { fps, width, height } = useVideoConfig();
-  const isNear = useNearPlayhead();
-  const clips = React.useMemo(() => placedClips(framing, fps), [framing, fps]);
-  const placed: PlacedMoment[] = React.useMemo(() => placeMoments(framing, look, fps), [framing, look, fps]);
-
-  const time = frame / fps;
-  const { now, since, before } = momentAt(placed, frame);
-  const t = (frame - since) / fps;
-  const dur = now ? (now.to - now.from) / fps : 1;
-
-  // The speaker eases from the last moment's place to this one's, then drifts in.
-  const person = look.person;
-  const aspect = framing.source.width / framing.source.height;
-  const drift = (shot: ReturnType<typeof shotFor>, k: number) => ({ ...shot, h: shot.h * (1 + 0.035 * k) });
-  const target = drift(shotFor(now?.moment ?? null, person, aspect), now ? clamp(t / dur) : 0);
-  const from = before && before.moment !== now?.moment ? drift(shotFor(before.moment, person, aspect), 1) : since > 0 && now ? shotFor(null, person, aspect) : target;
-  const opened = ramp(time, RAW + 0.12, 0.55, inOut); // once the recording has faded, its edge can't show
-  const shot = mixShot(rawShot(person, aspect), mixShot(from, target, ramp(t, 0, 0.45, inOut)), opened);
-  const box = shotBox(shot, person, aspect);
-  const framed = shot.framed;
-
-  const graded = ramp(time, RAW, 0.3, smooth);
-  const badAt = now?.moment.tone === "bad" ? cueTime(now.cues, 0, 1, dur) : Infinity;
-  const bad = ramp(t, badAt, 0.25, smooth) * (now ? leaving(t, dur) : 0);
-
-  // ponytail: laid out for 9:16. Other shapes get the same tall stage, centred, with the room filling the sides.
-  const scale = Math.min(width / STAGE_W, height / STAGE_H);
-  const stage: React.CSSProperties = {
-    position: "absolute", left: (width - STAGE_W * scale) / 2, top: (height - STAGE_H * scale) / 2, width: STAGE_W, height: STAGE_H, transform: `scale(${scale})`, transformOrigin: "0 0",
-  };
-  const Scene = now ? SCENES[now.moment.kind] : null;
-  const grainStep = Math.floor(time * 12);
-  const picture: React.CSSProperties = { position: "absolute", left: box.left, top: box.top, width: box.width, height: box.height, maxWidth: "none", maxHeight: "none" };
-  const room = besideSource(src, look.room);
-  const cutout = besideSource(src, look.cutout);
-  // The framed speaker is cut at the card's sides and foot; the head may stick out of its top.
-  const cutAt = framed > 0.001
-    ? `inset(0px ${mix(0, STAGE_W - FRAME.x - FRAME.w, framed)}px ${mix(0, STAGE_H - FRAME.y - FRAME.h, framed)}px ${mix(0, FRAME.x, framed)}px round ${FRAME.r * framed}px)`
-    : undefined;
-  const volume = framing.sourceVolume ?? 1;
-
+const Overlay: StyleDef["Overlay"] = ({ time }) => {
+  const step = Math.floor(time * 12);
   return (
-    <AbsoluteFill style={{ backgroundColor: "#0c0907", overflow: "hidden", color: "#fff" }}>
-      <Room room={room} time={time} bad={bad} open={ramp(time, RAW, 0.8, (x) => 1 - (1 - x) ** 2)} />
-
-      <div style={stage}>
-        {framed > 0.001 && (
-          <div style={{ ...at(FRAME), borderRadius: FRAME.r, overflow: "hidden", opacity: framed, boxShadow: "0 44px 90px 10px rgba(0,0,0,.7)" }}>
-            <AbsoluteFill style={{ backgroundImage: `url("${room}")`, backgroundSize: "cover", filter: "brightness(2.1)" }} />
-          </div>
-        )}
-        {Scene && now && time > RAW - 0.1 && <Scene aspect={aspect} key={`${now.moment.id}-${now.from}`} m={now.moment} cues={now.cues} t={now.from === 0 ? t - RAW : t} dur={now.from === 0 ? dur - RAW : dur} />}
-      </div>
-
-      {/* The speaker, on their own transparent layer, in front of the words. Their
-          grade and shadow are in the file: as CSS filters they were 60% of an export. */}
-      <div style={{ ...stage, clipPath: cutAt }}>
-        {clips.filter((c) => isNear(c.outStart, c.outDuration)).map((c) => {
-          const trimBefore = Math.round((c.sourceStart / framing.source.fps) * fps);
-          return (
-            <Sequence key={`${c.sourceStart}-${c.outStart}`} from={c.outStart} durationInFrames={c.outDuration} premountFor={PREMOUNT_FRAMES}>
-              <Audio src={src} trimBefore={trimBefore} volume={volume} />
-              <Video
-                src={cutout} muted trimBefore={trimBefore} _experimentalInitiallyDrawCachedFrame
-                style={picture}
-              />
-              {/* The untouched recording, only while the set opens up. */}
-              {c.outStart < (RAW + 0.4) * fps && graded < 1 && (
-                <Video src={src} muted trimBefore={trimBefore} _experimentalInitiallyDrawCachedFrame style={{ ...picture, opacity: 1 - graded }} />
-              )}
-            </Sequence>
-          );
-        })}
-      </div>
-
-      <div style={{ ...stage, pointerEvents: "none" }}>
-        {framed > 0.001 && (
-          <div style={{ ...at(FRAME), borderRadius: FRAME.r, opacity: framed, boxShadow: "inset 0 0 0 3px rgba(255,245,232,.8)", clipPath: `inset(${FRAME.h * 0.42}px 0 0 0)` }} />
-        )}
-      </div>
-
-      <AbsoluteFill style={{ opacity: graded, pointerEvents: "none" }}>
-        <AbsoluteFill style={{ background: "radial-gradient(ellipse 83% 69% at 50% 47%, transparent 46%, rgba(6,4,3,.46)), linear-gradient(180deg, transparent 70%, rgba(8,5,4,.80))" }} />
-        <AbsoluteFill
-          style={{ inset: -260, width: "auto", height: "auto", opacity: 0.13, mixBlendMode: "overlay", backgroundImage: GRAIN, transform: `translate(${((grainStep * 97) % 240) - 120}px, ${((grainStep * 61) % 240) - 120}px)` }}
-        />
-      </AbsoluteFill>
-    </AbsoluteFill>
+    <>
+      <AbsoluteFill style={{ background: "radial-gradient(ellipse 83% 69% at 50% 47%, transparent 46%, rgba(6,4,3,.46)), linear-gradient(180deg, transparent 70%, rgba(8,5,4,.80))" }} />
+      <AbsoluteFill
+        style={{ inset: -260, width: "auto", height: "auto", opacity: 0.13, mixBlendMode: "overlay", backgroundImage: GRAIN, transform: `translate(${((step * 97) % 240) - 120}px, ${((step * 61) % 240) - 120}px)` }}
+      />
+    </>
   );
+};
+
+export const editorialGrid: StyleDef = {
+  ground: "#0c0907",
+  raw: 0.5,
+  shot: shotFor,
+  Room,
+  roomFollows: false,
+  frame: FRAME,
+  frameStyle: {
+    shadow: "0 44px 90px 10px rgba(0,0,0,.7)", ring: "inset 0 0 0 3px rgba(255,245,232,.8)", ringClip: `inset(${FRAME.h * 0.42}px 0 0 0)`,
+    roomFilter: "brightness(2.1)",
+  },
+  behind: SCENES,
+  front: {},
+  Overlay,
 };

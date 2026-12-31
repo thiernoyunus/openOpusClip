@@ -3115,7 +3115,7 @@ def build_trailer(input_video, output_dir, base, trailer, fps, aspect_ratio, sma
 
 
 # Small captions on the speaker's chest, below the style's own big words.
-STYLE_CAPTIONS = {
+_CAPTIONS = {
     'template': 'dynamic-minimal',
     'animation': 'none',
     'captionAnimation': 'none',
@@ -3128,6 +3128,14 @@ STYLE_CAPTIONS = {
     'borderWidth': 0,
     'bgColor': '#000000',
     'bgOpacity': 0,
+}
+# style: (how high the captions stand, what differs from the ones above)
+STYLE_CAPTIONS = {
+    'editorial-grid': (0.73, {}),
+    'amber-studio': (0.79, {'fontFamily': 'Inter', 'fontWeight': 700, 'highlightColor': '#FF9A3C'}),
+    'teal-dusk': (0.79, {'fontWeight': 700, 'fontSize': 46, 'fontColor': '#FBF3E6', 'highlightColor': '#FFC562', 'bgColor': '#0B2E33', 'bgOpacity': 0.94}),
+    'crimson-noir': (0.79, {'fontFamily': 'Inter', 'fontSize': 56, 'highlightColor': '#FFFFFF', 'bgColor': '#E8152E', 'bgOpacity': 1, 'maxWords': 1}),
+    'marigold': (0.79, {'fontWeight': 700, 'highlightColor': '#FFCD30'}),
 }
 
 
@@ -3161,7 +3169,7 @@ def make_styled_video(input_video, output_dir, video_title, transcript, duration
                        failure_stage='extract', failure_code='ffmpeg_cut_error')
     print("✂️  Cutting you out of the background...")
     try:
-        person = edit_style.cut_out(source, cutout, room, progress=lambda n, total: print(f"   {n} of {total} frames", flush=True))
+        person = edit_style.cut_out(source, cutout, room, style, progress=lambda n, total: print(f"   {n} of {total} frames", flush=True))
     except edit_style.NoSpeaker as e:
         raise PipelineFailure('extract', 'no_speaker', str(e)) from e
     report_stage("extract", "done")
@@ -3192,7 +3200,7 @@ def make_styled_video(input_video, output_dir, video_title, transcript, duration
         'captions': [
             {'text': w['word'].strip(), 'startMs': round(float(w['start']) * 1000), 'endMs': round(float(w['end']) * 1000)}
             for i, w in enumerate(plan['words']) if i not in plan['dropped'] and not w.get('filler')],
-        'position': 'bottom', 'x': 0.5, 'y': 0.73, 'style': STYLE_CAPTIONS,
+        'position': 'bottom', 'x': 0.5, 'y': STYLE_CAPTIONS[style][0], 'style': {**_CAPTIONS, **STYLE_CAPTIONS[style][1]},
     }
     framing['transitions'] = {'fadeIn': False, 'fadeOut': False, 'cutCrossfade': False}
     # An edited clip is always drawn by the render service, never the plain finish plan.

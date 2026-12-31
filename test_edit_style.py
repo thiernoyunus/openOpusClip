@@ -86,6 +86,20 @@ def test_everything_dropped_is_not_a_retake():
     assert dropped == set()
 
 
+def test_every_second_short_headline_stands_behind_the_speaker():
+    words = speech('one two three. words right behind me here. four five six seven eight')
+    made = es.vary_headlines([
+        {'kind': 'headline', 'title': 'Behind', 'from': 3, 'to': 7}, {'kind': 'card', 'title': 'Card', 'from': 8, 'to': 8},
+        {'kind': 'headline', 'title': 'Front', 'from': 0, 'to': 1}, {'kind': 'headline', 'title': 'Far too long to read', 'from': 8, 'to': 9},
+        {'kind': 'headline', 'title': 'Back', 'from': 9, 'to': 11}], words)
+    assert [m['title'] for m in made if m.get('behind')] == ['Behind', 'Back']
+
+
+def test_every_style_has_its_light_and_its_captions():
+    import main
+    assert set(es.GRADES) == set(main.STYLE_CAPTIONS) == set(es.STYLES)
+
+
 def test_a_long_speech_is_planned_in_parts_that_end_with_a_sentence():
     words = speech('This is a sentence of exactly eight words. ' * 250)
     parts = es._parts(words)

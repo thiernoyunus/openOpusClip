@@ -8,7 +8,7 @@ Two jobs live here:
 - `cut_out` separates the speaker from their room, so graphics can go behind
   their head: a transparent video of the speaker and a still of the empty room.
 
-How a moment is drawn is up to remotion/src/compositions/EditorialGrid.tsx.
+How a moment is drawn is up to remotion/src/compositions/styles/.
 Nothing is baked in: main.py writes it all into the clip's framing.json, where
 the editor can change it.
 
@@ -21,7 +21,7 @@ import threading
 
 import trailer_story as ts
 
-STYLES = ('editorial-grid',)
+STYLES = ('editorial-grid', 'amber-studio', 'teal-dusk', 'crimson-noir', 'marigold')
 MAX_SECONDS = 20 * 60
 # The transcript goes to the AI in parts of about this many words, so that the
 # reply for a long video still fits in one answer.
@@ -269,7 +269,7 @@ def plan(ask, words, duration, notes='', language=None):
         if reply.get('cost_analysis'):
             costs.append(reply['cost_analysis'])
     keep = kept_stretches(words, dropped, duration)
-    return {'keep': keep, 'moments': time_moments(moments, words, dropped, keep), 'words': words, 'dropped': dropped, 'costs': costs}
+    return {'keep': keep, 'moments': vary_headlines(time_moments(moments, words, dropped, keep), words), 'words': words, 'dropped': dropped, 'costs': costs}
 
 
 def _shown(start, end, keep):
@@ -304,6 +304,20 @@ def time_moments(moments, words, dropped, keep):
     return out
 
 
+def vary_headlines(moments, words):
+    """Put every second headline behind the speaker's head, and always one that
+    says so. A long line would disappear behind them, so it stays in front."""
+    last = True
+    for m in moments:
+        if m['kind'] != 'headline' or len(m['title']) > 14:
+            continue
+        said = ' '.join(ts.norm(w['word']) for w in words[m['from']:m['to'] + 1])
+        last = not last or 'behind me' in said
+        if last:
+            m['behind'] = True
+    return moments
+
+
 # ------------------------------------------------------------- the speaker
 class NoSpeaker(Exception):
     """No single person facing the camera was found."""
@@ -327,7 +341,7 @@ def _guided(guide, mask, r, eps):
     return cv2.add(cv2.multiply(a, guide), b)
 
 
-def _finished(frame, alpha, rim):
+def _finished(frame, alpha, rim, shade=0.72):
     """The speaker with a soft dark shadow behind them, as one transparent picture."""
     import cv2
     height, width = alpha.shape
@@ -335,20 +349,54 @@ def _finished(frame, alpha, rim):
     small = cv2.GaussianBlur(small, (0, 0), max(0.5, height / 8 / 60))
     shadow = cv2.resize(small, (width, height), interpolation=cv2.INTER_LINEAR)
     # Over each other: the speaker covers the shadow, which is black.
-    clear = cv2.multiply(255 - alpha, 255 - cv2.convertScaleAbs(shadow, alpha=0.72), scale=1 / 255)
+    clear = cv2.multiply(255 - alpha, 255 - cv2.convertScaleAbs(shadow, alpha=shade), scale=1 / 255)
     whole = 255 - clear
     share = cv2.divide(cv2.multiply(alpha, cv2.LUT(alpha, rim), scale=1 / 255), whole, scale=255)
     dark = cv2.multiply(frame, cv2.merge([share] * 3), scale=1 / 255)
     return cv2.merge([*cv2.split(dark), whole])
 
 
-def _graded_room(room):
-    """The room pulled down to a warm charcoal (a BGR float picture, 0-255)."""
+# How each style lights the room and the speaker. In the four newer ones the
+# speaker stays in their own room, only out of focus.
+#   room: gain, contrast, saturation, how much of its own colour stays, then a tint
+#         (blue, green, red) and how much of that goes in
+#   blur: the room's softness, a share of its longer side
+#   speaker: gain, contrast, saturation, (blue, green, red) balance
+#   shade, rim: the soft shadow behind them and how light the edge of the hair stays
+GRADES = {
+    'editorial-grid': {'room': (0.40, 1.32, 1.25, 0.80, (0.62, 0.86, 1.05), 0.22), 'blur': 1 / 55,
+                       'speaker': (0.95, 1.06, 1.0, (1.0, 1.0, 1.0)), 'shade': 0.72, 'rim': 0.45},
+    'amber-studio': {'room': (0.62, 1.12, 1.15, 0.45, (0.38, 0.72, 1.18), 0.55), 'blur': 1 / 75,
+                     'speaker': (0.97, 1.05, 1.0, (0.94, 0.99, 1.02)), 'shade': 0.45, 'rim': 0.6},
+    'teal-dusk': {'room': (0.94, 1.02, 1.05, 1.0, (1.0, 1.0, 1.0), 0.0), 'blur': 1 / 95,
+                  'speaker': (1.0, 1.0, 1.0, (1.0, 1.0, 1.0)), 'shade': 0.22, 'rim': 0.8},
+    'crimson-noir': {'room': (0.36, 1.18, 0.75, 0.55, (1.20, 1.02, 0.86), 0.45), 'blur': 1 / 60,
+                     'speaker': (0.96, 1.08, 0.92, (1.0, 1.0, 1.0)), 'shade': 0.6, 'rim': 0.5},
+    'marigold': {'room': (0.64, 1.10, 1.08, 1.0, (1.0, 1.0, 1.0), 0.0), 'blur': 1 / 80,
+                 'speaker': (1.0, 1.03, 1.02, (1.0, 1.0, 1.0)), 'shade': 0.4, 'rim': 0.65},
+}
+
+
+def _graded_room(room, grade):
+    """The room in the light of its style (a BGR float picture, 0-255)."""
     import numpy as np
-    x = np.clip((room / 255 * 0.40 - 0.5) * 1.32 + 0.5, 0, 1)
-    gray = x @ np.array([0.072, 0.715, 0.213])
-    x = np.clip(gray[..., None] + (x - gray[..., None]) * 1.25, 0, 1)
-    return (x * 0.80 + gray[..., None] * np.array([0.62, 0.86, 1.05]) * 0.22) * 255
+    gain, contrast, saturation, keep, tint, share = grade
+    x = np.clip((room / 255 * gain - 0.5) * contrast + 0.5, 0, 1)
+    gray = (x @ np.array([0.072, 0.715, 0.213]))[..., None]
+    x = np.clip(gray + (x - gray) * saturation, 0, 1)
+    return np.clip(x * keep + gray * np.array(tint) * share, 0, 1) * 255
+
+
+def _speaker_light(grade):
+    """(brightness table, colour matrix or None) for the speaker's own picture."""
+    import numpy as np
+    gain, contrast, saturation, balance = grade
+    table = np.clip((np.arange(256) * gain - 127.5) * contrast + 127.5, 0, 255).astype(np.uint8)
+    if saturation == 1.0 and set(balance) == {1.0}:
+        return table, None
+    weights = np.array([0.072, 0.715, 0.213], np.float32)
+    matrix = np.eye(3, dtype=np.float32) * saturation + (1 - saturation) * np.tile(weights, (3, 1))
+    return table, np.asarray(matrix * np.array(balance, np.float32)[:, None], np.float32)
 
 
 def _faces(capture, count):
@@ -368,7 +416,7 @@ def _faces(capture, count):
             yield n, frame, max(boxes, key=lambda x: x.width * x.height, default=None)
 
 
-def cut_out(source, cutout_path, room_path, progress=None):
+def cut_out(source, cutout_path, room_path, style=STYLES[0], progress=None):
     """Write the transparent video of the speaker and the still of their room.
 
     Both match `source` frame for frame. Returns where the head is, 0-1 of the
@@ -382,6 +430,7 @@ def cut_out(source, cutout_path, room_path, progress=None):
     import mediapipe as mp
     import numpy as np
 
+    grade = GRADES[style]
     capture = cv2.VideoCapture(source)
     width, height = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)), int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
     fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
@@ -434,8 +483,8 @@ def cut_out(source, cutout_path, room_path, progress=None):
         todo = hidden & (weight > 0.02)
         filled[todo] = spread[todo]
         hidden = hidden & ~todo
-    room = cv2.GaussianBlur(filled, (0, 0), blur / 55)
-    room = _graded_room(room)
+    room = cv2.GaussianBlur(filled, (0, 0), blur * grade['blur'])
+    room = _graded_room(room, grade['room'])
     ok, jpg = cv2.imencode('.jpg', np.clip(room, 0, 255).astype(np.uint8), [cv2.IMWRITE_JPEG_QUALITY, 88])
     with open(room_path, 'wb') as f:
         f.write(jpg.tobytes())
@@ -470,16 +519,18 @@ def cut_out(source, cutout_path, room_path, progress=None):
     capture = cv2.VideoCapture(source)
     done = 0
     # The wall shines through at the edge of the hair: darken that rim.
-    rim = (255 * (0.45 + 0.55 * np.clip(np.arange(256) / 255 * 1.6 - 0.6, 0, 1))).astype(np.uint8)
-    # A little darker and crisper, to sit in the dark set.
-    tone = np.clip((np.arange(256) * 0.95 - 127.5) * 1.06 + 127.5, 0, 255).astype(np.uint8)
+    rim = (255 * (grade['rim'] + (1 - grade['rim']) * np.clip(np.arange(256) / 255 * 1.6 - 0.6, 0, 1))).astype(np.uint8)
+    tone, colour = _speaker_light(grade['speaker'])
     try:
         while True:
             ok, frame = capture.read()
             if not ok:
                 break
             alpha = cv2.convertScaleAbs(mask_of(done, frame), alpha=255)
-            encoder.stdin.write(_finished(cv2.LUT(frame, tone), alpha, rim).tobytes())
+            frame = cv2.LUT(frame, tone)
+            if colour is not None:
+                frame = cv2.transform(frame, colour)
+            encoder.stdin.write(_finished(frame, alpha, rim, grade['shade']).tobytes())
             done += 1
             if progress and done % 100 == 0:
                 progress(done, total)

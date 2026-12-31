@@ -1,6 +1,8 @@
 // Run: node src/lib/editingStyle.selfcheck.ts (see scripts/check.sh)
 import assert from "node:assert";
-import { FRAME, STAGE_H, STAGE_W, fitLine, lineWidth, listAbove, momentAt, placeMoments, rawShot, shotBox, shotFor, MOMENT_KINDS } from "./editingStyle.ts";
+import {
+  FRAME, STAGE_H, STAGE_W, closeShot, fitLine, fitText, lineWidth, listAbove, momentAt, placeMoments, rawShot, shotBox, shotFor, textWidth, MOMENT_KINDS,
+} from "./editingStyle.ts";
 import type { EditingLook, FramingConfig, StyleMoment } from "./types.ts";
 
 const moment = (kind: string, startFrame = 0, endFrame = 30, more = {}) => ({ id: kind + startFrame, kind, startFrame, endFrame, ...more }) as StyleMoment;
@@ -17,6 +19,12 @@ for (const person of people) {
       assert(box.top + box.height >= (shot.framed ? FRAME.y + FRAME.h : STAGE_H) - 0.01, `${kind} reaches the foot`);
       if (listAbove(aspect) && !shot.framed) assert(box.left <= 0.01 && box.left + box.width >= STAGE_W - 0.01, `${kind} hides the cut-off sides`);
     }
+    for (const [kind, behind] of [...Object.keys(MOMENT_KINDS).map((k) => [k, false] as const), ["headline", true] as const]) {
+      const shot = closeShot(moment(kind, 0, 30, { behind }), person, aspect, FRAME);
+      const box = shotBox(shot, person, aspect);
+      assert(box.top + box.height >= (shot.framed ? FRAME.y + FRAME.h : STAGE_H) - 0.01, `close ${kind} reaches the foot`);
+      if (listAbove(aspect) && !shot.framed) assert(box.left <= 0.01 && box.left + box.width >= STAGE_W - 0.01, `close ${kind} hides the cut-off sides`);
+    }
   }
 }
 
@@ -29,6 +37,11 @@ for (const word of ["AI", "BEHIND ME", "A VERY LONG HEADLINE HERE", "ÉTÉ"]) {
 }
 
 // Graphics follow the cuts: 1 s of the source (frames 30-60) is cut out.
+for (const word of ["AI", "PEOPLE DON'T", "A VERY LONG HEADLINE HERE", "ÉTÉ"]) {
+  const f = fitText(word, "black", { w: 1000, h: 300 });
+  assert(textWidth(word, "black", f.size) * f.stretch <= 1000.01 && f.h <= 300.01, word);
+}
+
 const framing = {
   version: 2, source: { file: "", fps: 30, width: 1920, height: 1080, durationFrames: 120 }, faceTracks: [],
   cuts: [{ startFrame: 30, endFrame: 60 }], segments: [{ startFrame: 0, endFrame: 120, layout: "fill", trackedFaceIds: [] }],

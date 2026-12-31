@@ -87,6 +87,12 @@ function GraphicsPanel({ framing, dispatch, getCurrentSourceFrame, seekToSourceF
                                     <input data-posthog-sensitive="true" value={m[name] || ''} maxLength={60} onChange={(e) => update(m.id, { [name]: e.target.value })} className={INPUT} />
                                 </label>
                             ))}
+                            {m.kind === 'headline' && look.style !== 'editorial-grid' && (
+                                <label className="flex items-center gap-2 text-[10px] text-muted cursor-pointer">
+                                    <input type="checkbox" checked={!!m.behind} onChange={(e) => update(m.id, { behind: e.target.checked })} />
+                                    Words behind your head
+                                </label>
+                            )}
                             {maxItems > 0 && items.map((text, i) => (
                                 <div key={i} className="flex items-center gap-2 text-[10px] text-muted">
                                     <span className="w-14 shrink-0">{i + 1}</span>

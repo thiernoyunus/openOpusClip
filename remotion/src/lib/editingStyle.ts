@@ -4,8 +4,8 @@ import { sourceRangeToOutputRuns, sourceToOutputAll } from "./edl.ts";
 /**
  * Editing styles: a finished look for a whole video (set, type, graphics and
  * where the speaker stands). The AI only fills in `framing.look.moments`; how a
- * moment is drawn lives in compositions/EditorialGrid.tsx. This file holds the
- * arithmetic, on a 1080x1920 stage. No React in here.
+ * moment is drawn lives in compositions/styles, one file per style. This file
+ * holds the arithmetic, on a 1080x1920 stage. No React in here.
  */
 
 export const STAGE_W = 1080;
@@ -32,8 +32,16 @@ export interface Shot {
   framed: number;
 }
 
-/** The card a framed speaker sits in; the head sticks out of its top. */
-export const FRAME = { x: 216, y: 1032, w: 648, h: 600, r: 26 };
+/** The card a framed speaker sits in. */
+export interface Frame {
+  x: number; y: number; w: number; h: number; r: number;
+  /** Where the top of the head goes and how tall it is; above `y` it sticks out of the card. */
+  top: number;
+  head: number;
+}
+
+/** Editorial Grid's card. */
+export const FRAME: Frame = { x: 216, y: 1032, w: 648, h: 600, r: 26, top: 928, head: 330 };
 
 const place = (p: LookPerson, top: number, cx: number, headHeight: number, foot: number, framed = 0): Shot => ({
   // A person cut off by the bottom of the source has to reach the stage's foot
@@ -77,6 +85,37 @@ const placeFor = (m: StyleMoment | null, p: LookPerson, aspect: number): Shot =>
       return m && isStacked(m) ? place(p, 650, 540, 440, STAGE_H) : place(p, 440, 488, 440, STAGE_H);
   }
 };
+
+/** The speaker inside a style's card. A tall recording also has to be as wide as the card, as long as the head fits. */
+const framedShot = (p: LookPerson, aspect: number, f: Frame) => {
+  const shot = place(p, f.top, f.x + f.w / 2, f.head, f.y + f.h, 1);
+  const widest = (0.85 * (f.y + f.h - f.top)) / p.headHeight;
+  return { ...shot, h: Math.max(shot.h, Math.min(f.w / aspect, widest)) };
+};
+
+/**
+ * Where the speaker stands in the styles that keep them in their own room: close
+ * to the camera, words on the chest. `alsoFramed` are the kinds a style gives a
+ * full scene besides the usual ones.
+ */
+export const closeShot = (
+  m: StyleMoment | null, p: LookPerson, aspect: number, frame: Frame, alsoFramed: StyleMomentKind[] = []
+): Shot => {
+  const kind = m?.kind;
+  if (kind && (["number", "steps", "compare", ...alsoFramed].includes(kind) || (kind === "list" && listAbove(aspect)))) {
+    return framedShot(p, aspect, frame);
+  }
+  // A small head isn't blown up past what the recording can take.
+  const head = (px: number) => Math.min(px, 2100 * p.headHeight);
+  const shot = kind === "card" || kind === "radar" || kind === "follow" ? place(p, 760, 540, head(400), STAGE_H)
+    : kind === "list" ? place(p, 620, 800, head(420), STAGE_H)
+    : m && isBehind(m) ? place(p, 480, 540, head(600), STAGE_H)
+    : place(p, 330, 540, head(740), STAGE_H);
+  return aspect < 1 ? { ...shot, h: Math.max(shot.h, STAGE_W / aspect) } : shot;
+};
+
+/** A headline whose first words stand tall behind the speaker's head. */
+export const isBehind = (m: Pick<StyleMoment, "kind" | "behind">) => m.kind === "headline" && !!m.behind;
 
 /** The untouched recording at the start, filling the whole frame. */
 export const rawShot = (p: LookPerson, aspect: number): Shot => {
@@ -178,9 +217,41 @@ export const fitLine = (
   return { x: box.x + (align === "left" ? 0 : align === "right" ? spare : spare / 2), y: box.y + (box.h - h), w, h, stretch };
 };
 
+// The other styles' fonts: advance widths in hundredths of an em, measured in
+// Chrome at the weight they are used in.
+const CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .,:!?'-+$%/&";
+const widths = (row: string) => new Map(row.split(" ").map((w, i) => [CHARS[i], Number(w) / 100]));
+const INTER = widths("71 64 73 70 60 58 73 72 25 56 68 55 89 72 75 63 75 65 65 63 70 71 100 69 68 63 55 59 55 59 56 32 59 58 24 24 54 24 88 58 58 59 59 37 51 32 58 55 81 53 55 52 64 39 59 62 65 60 61 56 61 61 22 24 24 24 24 56 27 44 65 65 92 36 64");
+const TABLES = {
+  black: { of: widths("78 65 73 71 63 60 74 73 28 59 73 58 92 74 75 65 75 67 69 66 71 76 105 74 73 65 58 63 58 63 58 36 63 62 28 28 59 28 92 62 61 63 63 43 56 37 62 59 88 56 59 56 68 41 63 64 69 62 65 60 64 65 25 27 27 27 27 60 29 46 68 69 102 40 68"), spacing: -0.03 }, // its space is widened by .07em in the kit
+  inter: { of: INTER, spacing: -0.02 },
+  thin: { of: INTER, spacing: -0.02 }, // a little narrower than that
+  tight: { of: widths("71 63 72 69 58 55 73 71 25 54 66 54 88 70 75 61 75 62 62 64 70 71 100 68 69 63 55 60 55 60 56 35 60 59 24 24 55 24 88 59 58 60 60 38 53 36 59 55 82 54 55 54 66 40 60 63 65 61 63 57 63 63 20 30 32 30 31 53 31 44 65 62 83 36 64"), spacing: -0.015 },
+  serif: { of: widths("44 47 46 53 45 41 51 55 25 25 49 41 67 54 54 47 54 51 42 46 54 44 65 47 48 43 47 43 35 47 35 25 40 48 29 27 45 24 75 52 41 45 43 37 30 27 51 41 61 45 42 39 46 25 40 37 39 39 41 37 44 41 17 22 22 30 28 36 24 43 53 42 59 26 53"), spacing: 0 },
+};
+export type StyleFont = keyof typeof TABLES | "anton";
+/** Width in pixels of a line set at `size`. */
+export const textWidth = (s: string, font: StyleFont, size: number) => {
+  if (font === "anton") return lineWidth(s, size * CAP);
+  const { of, spacing } = TABLES[font];
+  return [...s].reduce((a, g) => a + (of.get(g) ?? of.get(g.normalize("NFD")[0]) ?? 0.66) + spacing, 0) * size;
+};
+export const textFits = hasWidths;
+/** The font size and sideways stretch at which capitals fill a box as tall as `h`, like fitLine. */
+export const fitText = (s: string, font: StyleFont, box: { w: number; h: number }, narrowest = 0.62, widest = 1.15) => {
+  const cap = font === "anton" ? CAP : 0.727;
+  let size = box.h / cap;
+  let stretch = box.w / Math.max(1, textWidth(s, font, size));
+  if (stretch < narrowest) {
+    size *= stretch / narrowest;
+    stretch = narrowest;
+  }
+  return { size, stretch: Math.min(stretch, widest), h: size * cap };
+};
+
 /** What each kind of moment is called in the editor and which words it shows. */
 export const MOMENT_KINDS: Record<StyleMomentKind, { label: string; fields: ("title" | "accent" | "detail" | "button" | "value")[]; items: number }> = {
-  headline: { label: "Big words behind you", fields: ["title", "accent"], items: 0 },
+  headline: { label: "Big words", fields: ["title", "accent"], items: 0 },
   list: { label: "You on the side, list beside you", fields: ["title"], items: 4 },
   card: { label: "Card above you", fields: ["title", "accent", "detail", "button"], items: 0 },
   number: { label: "Big number", fields: ["value", "title"], items: 0 },

@@ -437,6 +437,8 @@ export interface StyleMoment {
   button?: string;
   value?: string; // "$4.5M"
   items?: string[];
+  /** Headline: the first words stand behind the speaker (not in Editorial Grid, where they always do). */
+  behind?: boolean;
   /** "bad" turns the picture red: something went wrong. */
   tone?: "good" | "bad" | "neutral";
 }
@@ -449,7 +451,7 @@ export interface LookPerson {
 }
 
 export interface EditingLook {
-  style: "editorial-grid";
+  style: "editorial-grid" | "amber-studio" | "teal-dusk" | "crimson-noir" | "marigold";
   /** Files next to the clip's source: the cut-out speaker and the empty room. */
   cutout: string;
   room: string;

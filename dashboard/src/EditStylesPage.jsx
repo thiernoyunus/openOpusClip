@@ -1,6 +1,10 @@
 import { useState } from 'react';
 import { Wand2 } from 'lucide-react';
+import amberStudioPreview from './assets/style-amber-studio.mp4';
+import crimsonNoirPreview from './assets/style-crimson-noir.mp4';
 import editorialGridPreview from './assets/style-editorial-grid.mp4';
+import marigoldPreview from './assets/style-marigold.mp4';
+import tealDuskPreview from './assets/style-teal-dusk.mp4';
 import AiKeyBanner from './components/AiKeyBanner';
 import AiModelPicker from './components/AiModelPicker';
 import ProcessingModal from './components/ProcessingModal';
@@ -21,6 +25,30 @@ const STYLES = [
     label: 'Editorial Grid',
     text: 'Dark set, giant words behind your head, lime for the key word.',
     preview: editorialGridPreview,
+  },
+  {
+    id: 'amber-studio',
+    label: 'Amber Studio',
+    text: 'Warm lamp light, one glowing orange word on your chest. Coaching and advice.',
+    preview: amberStudioPreview,
+  },
+  {
+    id: 'teal-dusk',
+    label: 'Teal Dusk',
+    text: 'Your own bright room, calm cream cards. Selling, health and services.',
+    preview: tealDuskPreview,
+  },
+  {
+    id: 'crimson-noir',
+    label: 'Crimson Noir',
+    text: 'Dark cinema, heavy white words, red captions. Personal stories.',
+    preview: crimsonNoirPreview,
+  },
+  {
+    id: 'marigold',
+    label: 'Marigold',
+    text: 'Big yellow words behind your head, handwriting on top. Online shops and results.',
+    preview: marigoldPreview,
   },
 ];
 

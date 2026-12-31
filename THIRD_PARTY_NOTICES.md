@@ -4,10 +4,10 @@
 
 https://github.com/Aaryan6/ai-video-library
 
-The "Editorial Grid" editing style (`remotion/src/compositions/EditorialGrid.tsx`,
-`remotion/src/lib/editingStyle.ts`) follows that library's theme of the same name, and its
-preview (`dashboard/src/assets/style-editorial-grid.mp4`) shows the library's generated,
-fictional presenter.
+The editing styles Editorial Grid, Amber Studio, Teal Dusk, Crimson Noir and Marigold
+(`remotion/src/compositions/styles/`, `remotion/src/lib/editingStyle.ts`) follow that
+library's themes of the same names, and their previews (`dashboard/src/assets/style-*.mp4`)
+show the library's generated, fictional presenters.
 
 ```
 MIT License

@@ -1297,7 +1297,7 @@ async def process_endpoint(
         trailer_pace = "standard"
 
     # Keep in sync with edit_style.STYLES.
-    if editing_style not in ("editorial-grid",):
+    if editing_style not in ("editorial-grid", "amber-studio", "teal-dusk", "crimson-noir", "marigold"):
         editing_style = "editorial-grid"
 
     smart_placement_flag = str(smart_placement).lower() in ("1", "true", "yes", "on")

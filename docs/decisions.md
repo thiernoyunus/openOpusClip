@@ -45,6 +45,12 @@ How things work today is in the code.
   the export time (795 ms a frame before, 237 ms after).
 - **The cut-out model sees a square around the speaker.** On the whole wide picture it left
   pieces of the chair behind.
+- **Amber Studio, Teal Dusk, Crimson Noir and Marigold keep the speaker's own room**, blurred and
+  moving with them: a wall that stood still while they moved showed their chair without them.
+- **The style's light is in the cut-out and the room file**, so a finished project keeps its style;
+  another style is a new run.
+- **Every second short headline stands behind the speaker's head** in those four. Which ones is
+  saved per graphic, so deleting one doesn't move the others.
 - **A figure is only shown when it was said.** The code turns any other into a headline.
 
 ## Podcast trailer
